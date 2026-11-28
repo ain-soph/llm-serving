@@ -9,7 +9,7 @@
 | --- | --- | --- | --- | --- | --- | ---: |
 | 文本／视觉 | `qwen3.8-flash-next` | Strata Metal fork | AD-4.27 混合（3.57 bpw 主体） | prefill 3,105–3,111 tok/s（26–28K）／3,055–3,058（104–116K）；decode 154.0–154.4（单路）／172.6–180.5（双路合计）tok/s（2026-11-24，`a21ef5378` + prompt chunk 2048） | wired +68,468–68,489 MiB（262K × 2 槽，2026-11-24） | 96.94 GB |
 | 文本／视觉 | `qwen3.8-flash-next-uncensored` | Strata Metal fork | 同上 | prefill 2,762 tok/s（26K）／2,701（116K）；decode 148.9（单路）／154.3（双路合计）tok/s；260K 续问 TTFT 0.25–0.49 s（2026-11-22，chunk 2048 之前，之后未重测；已归档） | wired +65,684 MiB（262K × 2 槽，同上） | 96.95 GB |
-| 文本／视觉 | `hy4-flash`（按需） | Strata Hy4 Metal（fork `4a6415f4e`） | SQ-64：路由专家约 3.0 bpw，主干 5.92 GB，Engram Q8（页缓存，不 wired）；KV fp16 MLA 潜向量 | prefill 2,010 tok/s（32K）／1,952（128K）；decode DFly2 102–133（短提示）／81（32K）／68（128K）tok/s，单路 | wired +67,409 MiB（128K）；服务峰值 +68,037 | 130.5 GB |
+| 文本／视觉 | `hy4-flash`（按需） | Strata Hy4 Metal 0.1.67 | SQ-64：路由专家约 3.0 bpw，主干 5.92 GB，Engram Q8（页缓存，不 wired）；KV fp16 MLA 潜向量 | prefill 2,010 tok/s（32K）／1,952（128K）；decode DFly2 102–133（短提示）／81（32K）／68（128K）tok/s，单路 | wired +67,409 MiB（128K）；服务峰值 +68,037 | 130.5 GB |
 | 文本嵌入 | `embeddinggemma-2` | MLX，M5 TensorOps | BF16 权重，FP32 激活 | 16-token 查询 5.6 ms，64 × 400 token 达 57,814–58,226 tok/s（独占 GPU 内核验收） | 服务 wired 峰值增量 2680 MiB，常驻预留 3160 MiB | 0.558 GB + 32 MB 分词器 |
 | 多模态嵌入 | `embeddinggemma-2-multimodal` | llama.cpp + 适配层 | BF16 | 图片 0.04–0.12 s；5 s 音频 0.035 s；4 s 视频 0.34 s | wired +2996 MiB | 1.540 GB |
 | 文本嵌入 | `qwen3-embedding-0.6b`／`-4b` | MLX，自写服务 | FP16 | 64 × 450 token 0.39／2.50 s | wired 峰值 +2705／+10323 MiB（32K 输入） | 1.21／8.06 GB |
@@ -38,6 +38,13 @@
 
 ## 文本：Qwen3.8 Flash-Next（Strata）
 
+**Strata v0.2.23，2026-11-28**。同场独占对照使用 262144 × 2 槽、INT8 KV、Q2_0 MTP，采样设置固定为温度 0。两个入口各 34/34 项输出与旧版逐字节相同。线上请求省略采样参数时用上游模型卡采样。
+
+| 权重 | prefill 26–28K / 104–116K tok/s | 单路 decode tok/s | 双路合计 tok/s | wired 峰值增量 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| AtomicChat AD-4.27 | 3,093 → 3,094 / 3,049 → 3,050 | 154.12 → 154.34 | 179.98 → 180.07 | 68,448 → 68,525 |
+| Navin AD-4.27 | 3,108 → 3,101 / 3,057 → 3,050 | 151.68 → 151.69 | 178.69 → 179.61 | 68,506 → 68,491 |
+
 **对话缓存用上游默认，2026-11-23**。去掉自设的 `--conversation-cache-mib 1024`，引擎按空闲内存自动定大小（现网 8192 MiB）。之前快照超过 1 GiB（约 35–40K token 以上）的会话既不停放也不溢出到 SSD；现在都能停放和溢出。同场对比（独占）：
 
 | 指标 | 1024 MiB（旧） | 上游默认（测试时自动取 6912 MiB） |
@@ -48,7 +55,7 @@
 
 - 固定输出 43/43 相同，wired 不变。代价：缓存装满时停放的会话占约 6.7–7.4 GiB 主机内存；此时同时生成 Z-Image，第二张图最多慢 21%，没有失败。
 
-**现行：Strata `a21ef5378`（QSA indexer tail undo），2026-11-24 04:56**。修正长上下文 decode 里被拒草稿行盖掉 indexer key 的问题（并发 MTP 后续 B 项），配置和 env 不变。同场对比在独占锁下进行，配置同下，交替各测两次：
+**上一版：Strata `a21ef5378`（QSA indexer tail undo），2026-11-24 04:56**。修正长上下文 decode 里被拒草稿行盖掉 indexer key 的问题（并发 MTP 后续 B 项），配置和 env 不变。同场对比在独占锁下进行，配置同下，交替各测两次：
 
 | 版本 | c=1 decode tok/s | c=2 合计 tok/s | c=4 合计 | prefill 26–28K／104–116K 中位 tok/s | wired 峰值增量 MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -143,6 +150,8 @@
 - 换后端的历史对比（S4，不计入 fork 收益，两边槽位、上下文、KV 精度不同）：llama.cpp → Strata 单流 59.9 → 123.2 tok/s（2.06×），长提示词 1197 → 2058 tok/s（1.72×）。
 
 ## 文本：Tencent Hy4-Flash（Strata Hy4 Metal，按需入口）
+
+**2026-11-28，Metal 0.1.66 → 0.1.67**。SQ-64、FP16 MLA KV、131072 × 1 槽，DFly2 开启。短文本、图片和长文本共 6 项贪心输出逐字节相同。130815 token 用例的 prefill 从 1,950.8 到 1,951.8 tok/s，wired 峰值增量从 67,721 到 67,675 MiB。
 
 2026-11-23，独占 GPU，单路，131072 ctx，DFly2 投机解码（服务默认），KV 为 fp16 MLA 潜向量；引擎 ain-soph/Strata `serving`
 `4a6415f4e`；权重 Hy4-Flash-SQ-64（路由专家约 3.0 bpw）+ Engram-Q8 + Vision。与 Flash-Next 不能同驻，llama-swap 自动换出。

@@ -1,14 +1,9 @@
 # Prompt chunk 2048 (2026-11-23, user-approved, deliberately NOT the upstream default of --prefill auto = 1024-row Metal chunks):
 # env STRATA_METAL_PROMPT_CHUNK=2048 in configs/*-c262k-p2-compact.json.in; prefill +13% at 32K/128K, outputs bit-identical, peak wired +1.9 GiB (<= 68,486 MiB); rollback: drop the env. See services/text/strata/chunk2048-20261123/.
-# Flash-Next via ain-soph/Strata serving at a21ef5378 (upstream main 73d4f4196 = v0.2.20+13, + our 9 + README + the Metal
-# down+combine dispatch and --dump-routing (64091c8e2) + Metal concurrent MTP, STRATA_METAL_BATCH_MTP=1 in configs/*-c262k-p2-compact.json.in
-# (4a6415f4e) + the QSA indexer tail undo: rejected draft rows no longer leave their indexer keys in the tail ring, so long-context
-# decode is the same for every window size and run); release worktree serving-20261124, 2026-11-24.  Long-context (> 2051 cells)
-# outputs change from serving-20261123c (spec 3 now = spec 2 token for token); short contexts, c=2/c=4 and speed unchanged; rollback:
-# STRATA_METAL_QSA_UNDO=0 in the two templates, or the release serving-20261123c at 4a6415f4e via .local/serving-values.json, see
-# services/text/strata/concurrent-mtp-followup-20261124/deploy/.
-# Upstream defaults kept (user 2026-11-23): a request with no sampling field is decoded
-# greedily with MTP drafts (d35353903; before: the model card's sampling); a 'model' naming another Strata catalogue id gets
+# Flash-Next via ain-soph/Strata serving at 37e3c5abf (upstream v0.2.23 plus our Metal serving patches).
+# The release keeps compact batching, concurrent MTP, and the QSA indexer tail undo.
+# Rollback: use the previous Flash-Next release (a21ef5378) in .local/serving-values.json and render the templates again.
+# Requests with no sampling fields use the upstream Flash-Next model-card settings. A 'model' naming another Strata catalogue id gets
 # 404 model_not_found (#6621; our IDs are aliases in the configs); the conversation cache has no --conversation-cache-mib
 # (user 2026-11-23: upstream default, #3493): the engine sizes it once the model is loaded, 40% of the RAM left above 2560 MiB,
 # at most 8192 MiB (the engine log says the value); without the flag the server does not add --conversation-cache-min-tokens
@@ -23,7 +18,7 @@
 # /v1/messages, Codex /v1/responses, both always ask for thinking). setParamsByID "?" keys fill the model card's
 # thinking sampling (Strata MODEL_CARD_SAMPLING qwen4exp "thinking": 1.0 / 0.95 / 20) only where the request has no value;
 # any missing field (presence_penalty on a non-thinking turn) the server still takes from the card. The plain IDs are
-# unchanged (no sampling field = greedy). useModelName: Strata 404s an unknown qwen3.8-flash-next* name (#6621), so
+# use the upstream model-card defaults. useModelName: Strata 404s an unknown qwen3.8-flash-next* name (#6621), so
 # the alias reaches it as the plain ID (a no-op for requests to the plain ID). Not listed in /v1/models.
 models:
   "qwen3.8-flash-next":

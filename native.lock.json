@@ -3,7 +3,7 @@
   "sources": {
     "strata": {
       "url": "https://github.com/ain-soph/Strata.git",
-      "revision": "a21ef5378eaa621980435e2473c5286f67e17cce",
+      "revision": "37e3c5abf46c398c8180a1fb65da5e4eb56dd417",
       "license": "MIT"
     },
     "h3": {

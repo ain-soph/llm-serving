@@ -85,9 +85,15 @@ def build(name, jobs):
         if not (hy4 / "wt").exists():
             (hy4 / "wt").symlink_to(src)
         run(["bash", src / "engine/src/hy4flash/metal/build_mac.sh", "run"], src, env={**os.environ, "HY4_DIR": str(hy4)})
+        # The Inkling component's CMake target links its Metal backend on macOS.
+        inkling = src / "build-inkling-serving"
+        cmake(src / "engine/src/inkling2", inkling, [], ["strata-inkling"], jobs)
         products = [src / "build-metal-serving/strata", src / "build-vision/bin/strata-vision",
-                    hy4 / "bin/strata-hy4-metal"]
-        commands = [flags, vision_flags, ["HY4_DIR=build-hy4", "engine/src/hy4flash/metal/build_mac.sh", "run"]]
+                    hy4 / "bin/strata-hy4-metal", inkling / "strata-inkling"]
+        commands = [flags, vision_flags, ["HY4_DIR=build-hy4", "engine/src/hy4flash/metal/build_mac.sh", "run"],
+                    ["cmake", "-S", "engine/src/inkling2", "-B", "build-inkling-serving", "-G", "Ninja",
+                     "-DCMAKE_BUILD_TYPE=Release"],
+                    ["cmake", "--build", "build-inkling-serving", "--target", "strata-inkling"]]
     elif name == "h3":
         run(["make", "-j", jobs, "h3", "h3_pack_int8"], src)
         products = [src / "h3", src / "h3_pack_int8"]
