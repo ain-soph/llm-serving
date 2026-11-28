@@ -7,8 +7,12 @@
 	<array>
 		<string>/usr/bin/python3</string><string>@SERVING_ROOT@/bin/health-check</string>
 	</array>
-	<key>StartInterval</key><integer>600</integer>
-	<key>RunAtLoad</key><true/>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Weekday</key><integer>1</integer>
+		<key>Hour</key><integer>9</integer>
+		<key>Minute</key><integer>0</integer>
+	</dict>
 	<key>StandardOutPath</key><string>@SERVING_ROOT@/logs/health/launchd.out</string>
 	<key>StandardErrorPath</key><string>@SERVING_ROOT@/logs/health/launchd.err</string>
 </dict>

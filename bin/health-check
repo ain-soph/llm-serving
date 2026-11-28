@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""One health-check round for the Mac Studio model server; run every 10 minutes by LaunchAgent com.local.health.
+"""One health-check round for the Mac Studio model server, run Mondays at 09:00 by LaunchAgent com.local.health.
 
 Logs only (nobody watches this machine): one JSON line per round is appended to logs/health/health.jsonl
 (rotated daily to health-YYYYMMDD.jsonl, 30 days kept), and logs/health/STATUS holds a short summary of the latest

@@ -252,7 +252,7 @@
 - **回归检查**：每次升级或改动后跑 `~/llm-serving/bin/regress --quick`（每个线上入口一条固定请求，经 :8080 和黄金输出比对）；
   大改（MLX / Python 环境 / 引擎升级、目录整理）跑完整模式 `bin/regress`。结果在 `logs/regress/`，有 FAIL 就退出码 1。
   有意改变输出的改动（换量化、换内核）上线后用 `bin/regress --record --only <入口>` 重新录黄金输出，并在报告里写明。
-- **服务状态**：LaunchAgent `com.local.health` 每 10 分钟检查一次，摘要在 `logs/health/STATUS`，明细在 `logs/health/health.jsonl`。
+- **服务状态**：本机 LaunchAgent `com.local.health` 每周一 09:00（本机时间）检查一次，摘要在 `logs/health/STATUS`，明细在 `logs/health/health.jsonl`。
 - **备份只放 `~/llm-serving/.backup/`**（用户 2026-11-17）：改文件前复制到 `.backup/<相同相对路径>.<日期>-<标签>`，不要在原文件旁边留 `.bak`。
 - **测试进程一律用 `bin/memguard` 包起来**（2026-11-17 09:58 内核 panic：一个测速进程在同一进程里加载 8B 的多个变体，常驻 79.7 GB，
   空闲页耗尽、看门狗重启）：`memguard --max-gb <预约 GB> -- 命令`；一个进程只放一个大模型变体；MLX 脚本设 `mx.set_memory_limit()`。
