@@ -33,6 +33,9 @@
 | 图片 | `qwen-image-2.1` | mflux fork | 同上 | 1024² 约 28 s（40 步） | 同上 | 同上¹ |
 | 图片 | `qwen-image-2.1-turbo-pe` | mflux fork | 同 Turbo | 先由聊天模型改写提示词：文生图 36.3 s、编辑 27.6 s（中位） | 同上 | 同上¹ |
 | 图片 | `z-image-turbo` | mflux fork | W8A8 DiT（注意力＋前馈），文本编码器／VAE BF16 | 1024² 5.6 s；2048² 36.1 s（经 API，9 步） | 生成期 wired 8.0–8.8 GiB | 14.51 GB |
+| 图片 | `moss-image-sft` | mflux fork | Q8（DiT + Qwen3.5-9B TE），页对齐零拷贝逐层流式 + 低内存 VAE + 512 MiB 缓存上限 | 512² 16.8 s（`:8080` ~20 s）；1024² 63.2 s | 生成期 wired +8.2 GiB | 13 GB |
+| 图片 | `moss-image-base` | mflux fork | Q8，页对齐零拷贝逐层流式 + 低内存 VAE（共享 TE/VAE） | 512² 17.2 s（`:8080` ~19 s） | 生成期 wired +8.2 GiB（512²） | 5.0 GB（DiT 增量） |
+| 图片 | `flux-3-image-klein` | mflux fork | Q8（DiT + Qwen3-VL-4B TE），页对齐零拷贝逐层流式 + 512 MiB 缓存上限 | 512² 4.4 s；1024² 10.1 s（编辑 13.7 s）；2048² 69.2 s | 生成期 wired +5.7–8.5 GiB | 9.3 GB |
 | 视频＋音频 | `minimax-h3-video`（旧名 `-stream` 为别名） | h3.c fork | INT8 DiT（零拷贝）、W8A16 文本编码器、BF16 VAE 计算 | fast 768p：5 s 片段 165–170 s；15 s 片段 758 s | standard 768p wired +14.3 GB（按 block 释放）；DiT GPU 峰值 22.20／33.00 GiB（fast） | 58.90 GB² |
 
 ¹ 三个 Qwen-Image 入口共用一套文件；另有 ControlNet W8A8 控制分支 4.06 GB（2026-11-24，按请求 `control_image` 才映射）。² FL2VA 与 Ref2VA 两个检查点合计，共享 VAE；文本编码器链接到 H3 图片的 INT8 文件，不另计。³ 2026-11-18 起一个入口（原 FP16 文本、`-multimodal`、`-int8` 合并），预量化副本由 `services/decisions/decider/save_mix.py` 生成，官方检查点（9.63 GB）已删。⁴ 三个变体合计，语音编解码器硬链接成一份；2026-11-23 起为 `services/tts/save_q8.py` 写出的 8 位副本，官方 BF16（12.22 GB）只在重新生成时需要。⁵ 2026-11-18 起每个模型一个入口：按层类量化的结果由 `services/decisions/jev/save_mix.py` 存盘（与加载时量化逐位相同），官方 BF16 检查点（18.84／54.73 GB）已删。⁶ 2026-11-18（pa1b）起每个尺寸一个入口：原精确入口与 `-int8` 入口合并为 `shared/common/qwen3_w8a8.py mix` 写出的预量化混合副本（`mix.json`，零拷贝），见 [w8a8.md](w8a8.md)；下文 11-16／11-17 的 `-int8` 数据保留作记录。
@@ -873,6 +876,22 @@ M5 Ultra，独占 GPU，9 步，seed 0；部署 = DiT 注意力＋前馈 W8A8（
 - mflux BF16 对官方 diffusers FP32：文本嵌入 0.11 %，首步速度场均值 3.09 %（6 个提示词；diffusers 自己换 BF16 在 2 个提示词上为 2.0 / 2.4 %）。
 - 官方 FP32 DiT 的数值全部能精确用 BF16 表示；W8A8 由转换器直接从 FP32 张量量化，权重相对 L2 误差均值 0.889 %。
 - 流式下峰值在文本编码阶段（8 GB BF16 文本编码器），不在去噪阶段。
+
+## 图片：MOSS-Image（SFT / Base）
+
+详细测量与回滚：[reports/moss-image.md](../reports/moss-image.md) · 服务实现：[services/image/moss-image/server.py](../services/image/moss-image/server.py)。
+
+- **线上规格**：8-bit 量化 ＋ 16 KiB 页对齐＋逐层零拷贝流式（`MFLUX_ZERO_COPY=1`、`MFLUX_ZERO_COPY_STREAM=1`、`Flux2VAE.DECODE_LOW_MEMORY`、`MOSS_IMAGE_CACHE_MB=512`）。`moss-image-sft` 占 13 GB，`moss-image-base` 通过 symlink 共享文本编码器／VAE／分词器仅增 5.0 GB。
+- **质量与内存**：512² Q8 对比 BF16，SFT PSNR **38.703 dB / SSIM 0.99927**，Base PSNR **35.740 dB / SSIM 0.99842**。1024² 若不开低内存 VAE 与 512 MiB 缓存上限，wired 峰值增量达 **+17,070.6–17,074.7 MiB**；开启后降至 **+8,366.2 MiB**（中文手写用例 **+8,381.6 MiB**），耗时仅从 62.63 s 增至 **63.16 s**，按 `capacities.gpu: 10000` 可与 Flash-Next 同驻。
+- **`:8080` 回归**：512² SFT **19.5–20.6 s**、Base **18.9–19.5 s**，1024² SFT **62.2 s**，全部与录制样本逐字节相同。
+
+## 图片：FLUX 3 Image Klein
+
+详细测量与回滚：[reports/flux-3-image-klein.md](../reports/flux-3-image-klein.md) · 服务实现：[services/image/flux3/server.py](../services/image/flux3/server.py)。
+
+- **线上规格**：5.6B DiT + Qwen3-VL-4B 文本编码器 + FLUX.2 VAE（16 步蒸馏），全 8-bit 16 KiB 页对齐＋逐层零拷贝流式（9.3 GB，单实例兼承文生图与最多 10 张参考图编辑），`FLUX3_CACHE_MB=512`，`capacities.gpu: 10000`。
+- **质量与速度**：512² Q8 对比 BF16 PSNR **40.323 dB / SSIM 0.99907**（4.37 s vs BF16 4.48 s）；1024² 文生图热态 **10.06 s**（wired +8,712.4 MiB），2048² **69.18 s**（+5,799.0 MiB），1024² 编辑 **13.66 s**（+7,772.5 MiB）。
+- **`:8080` 共驻与回归**：与 `qwen3.8-flash-next`、`embeddinggemma-2` 同驻时 `/v1/images/edits` 1024² HTTP 200 耗时 13.66 s 且三者均未重载；512² 5.7–6.1 s、1024² 10.8 s 逐字节通过。
 
 ## 视频＋音频：MiniMax H3 Video
 

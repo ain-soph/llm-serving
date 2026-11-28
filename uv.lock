@@ -439,7 +439,7 @@ requires-dist = [
     { name = "h3-image-mlx", git = "https://github.com/ain-soph/h3-image-mlx?rev=4ada520192980f85663b2da128206e142e592eeb" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "jiwer", specifier = ">=4.0.0" },
-    { name = "mflux", git = "https://github.com/ain-soph/mflux?rev=0b2825106e68396d24aa26863c6fa13d45ab2f33" },
+    { name = "mflux", git = "https://github.com/ain-soph/mflux?rev=c239ff03e8b9c950941b28d62d04e411ead72ad9" },
     { name = "mlx", url = "https://github.com/ain-soph/mlx/releases/download/serving-0.32.4-484b1275/mlx-0.32.4%2Bserving.484b1275-cp315-cp315-macosx_26_0_arm64.whl" },
     { name = "mlx-audio", git = "https://github.com/ain-soph/mlx-audio?rev=fc3820aa4d3405249a2de92695eca1e8d2cc407a" },
     { name = "mlx-lm", specifier = ">=0.32.2" },
@@ -530,7 +530,7 @@ wheels = [
 [[package]]
 name = "mflux"
 version = "0.24.0"
-source = { git = "https://github.com/ain-soph/mflux?rev=0b2825106e68396d24aa26863c6fa13d45ab2f33#0b2825106e68396d24aa26863c6fa13d45ab2f33" }
+source = { git = "https://github.com/ain-soph/mflux?rev=c239ff03e8b9c950941b28d62d04e411ead72ad9#c239ff03e8b9c950941b28d62d04e411ead72ad9" }
 dependencies = [
     { name = "anyio" },
     { name = "filelock" },

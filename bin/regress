@@ -309,6 +309,13 @@ def cases():
     out.append(case("image-z-image-turbo", "image", "z-image-turbo", img, order=1))
     out.append(case("image1024-z-image-turbo", "image", "z-image-turbo", {**img, "size": "1024x1024"},
                     quick=False, order=1))
+    out.append(case("image-moss-image-sft", "image", "moss-image-sft", img, order=1))
+    out.append(case("image1024-moss-image-sft", "image", "moss-image-sft", {**img, "size": "1024x1024"},
+                    quick=False, order=1))
+    out.append(case("image-moss-image-base", "image", "moss-image-base", img, order=1))
+    out.append(case("image-flux-3-image-klein", "image", "flux-3-image-klein", img, order=1))
+    out.append(case("image1024-flux-3-image-klein", "image", "flux-3-image-klein", {**img, "size": "1024x1024"},
+                    quick=False, order=1))
     vid = {"prompt": "A paper boat drifting on a calm pond, gentle ripples", "size": "512x512", "seconds": 1,
            "seed": 42, "response_format": "mp4"}
     out.append(case("video-minimax-h3-video", "video", "minimax-h3-video", vid, order=4))

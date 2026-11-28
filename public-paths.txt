@@ -66,6 +66,8 @@ services/image/qwen-image/eval/judge.py
 services/image/qwen-image/eval/prompts.jsonl
 services/image/qwen-image/eval/run_eval.py
 services/image/qwen-image/eval/summarize.py
+services/image/flux3/server.py
+services/image/moss-image/server.py
 services/image/qwen-image/server.py
 services/image/z-image/server.py
 services/rerank/prompts.py

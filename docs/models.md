@@ -60,6 +60,9 @@
 | `minimax-h3-image-pe-expander` | 上一项内部用的扩写模型 | mlx-vlm | NVFP4（约 4.5 bit），BF16 KV | 30,000 | +23.2 GB（单路）／+28.5 GB（8 路） | 按需 | **否** |
 | `qwen-image-2.1-turbo`／`-turbo-pe`／`qwen-image-2.1` | 图片生成／编辑，LoRA、ControlNet | mflux fork | DiT W8A8，文本编码器 W8A16，VAE FP32；ControlNet 分支 W8A8 | 11,000 | 6.7–9.0 GB；带 `control_image` 最高 +9,617 MiB | 按需 | 是 |
 | `z-image-turbo` | 文生图 | mflux fork | DiT W8A8（注意力＋前馈），文本编码器／VAE BF16 | 11,000 | 8.0–8.8 GiB | 按需 | 是 |
+| `moss-image-sft` | 文生图 | mflux fork | 全 8-bit 页对齐零拷贝逐层流式 + 低内存 VAE | 10,000 | 8.2 GiB（`1024²`） | 按需 | 是 |
+| `moss-image-base` | 文生图 | mflux fork | 全 8-bit 页对齐零拷贝逐层流式 + 低内存 VAE（共享 TE/VAE） | 10,000 | ~8.2 GiB（`1024²` 预估） | 按需 | 是 |
+| `flux-3-image-klein` | 文生图＋多图编辑（≤10 张） | mflux fork | 全 8-bit 页对齐零拷贝逐层流式 | 10,000 | 8.5 GiB（`1024²`） | 按需 | 是 |
 | `minimax-h3-video` | 视频＋立体声 | h3.c fork | DiT INT8（Hadamard 旋转 W8A8），文本编码器 W8A16，VAE BF16 计算 | 整个池 | 768p standard +14.3 GB；fast DiT 分配峰值 22.2 GiB（5 s）／33.0 GiB（15 s） | **独占** | **否** |
 
 - 只有 `qwen3.8-flash-next-uncensored` 的服务权重归档在另一台机器（90.3 GiB）。按归档报告的实测拷回速度（约 157–201 MiB/s）估计要 8–10 分钟，
@@ -76,6 +79,8 @@
 | + `minimax-h3-image`（任意尺寸） | 79,500 | 可以（实测 4096²、2160p 与聊天交替使用，不重载） |
 | + `qwen-image-2.1-turbo`（含 ControlNet） | 80,500 | 可以（`-turbo-pe` 改写时回调的就是这个 Flash-Next） |
 | + `z-image-turbo` | 80,500 | 可以（实测；对话缓存装满时第二张图最多慢 21%） |
+| + `moss-image-sft` / `-base` | 79,500 | 可以（实测 wired +8.2 GiB，低内存 VAE + 512 MiB 缓存） |
+| + `flux-3-image-klein` | 79,500 | 可以（实测与 Flash-Next 同驻并完成 1024² HTTP 编辑） |
 | + `qwen3-asr-1.7b` 或 `whisper-large-v3` | 76,000／74,000 | 可以 |
 | + `qwen3-tts` | 76,000 | 可以（实测 1449 字合成 + 11.6 万 token 提示同时计算） |
 | + `qwen3-asr-1.7b` + `whisper-large-v3` | 80,500 | 可以 |
@@ -92,7 +97,7 @@
 
 **Flash-Next 不在时**（池 82,032 MiB 全空）：
 
-- `hy4-flash`（71,000）旁边剩 11,032：可以带一个图片入口（H3 10,000，Qwen-Image／Z-Image 11,000）、ASR、TTS、≤ 10,000 的决策和重排；
+- `hy4-flash`（71,000）旁边剩 11,032：可以带一个图片入口（H3／MOSS-Image／FLUX 3 Klein 10,000，Qwen-Image／Z-Image 11,000）、ASR、TTS、≤ 10,000 的决策和重排；
   `qwen3-embedding-4b`、`drex-v1.5`（12,000）放不下。
 - `inkling-2-mini`（39,000）旁边剩 43,032：除聊天模型、HY-4、独占入口外，可同时带任意图片／音频／嵌入／重排／`mammoth-1`。
 - `mammoth-1`（28,500）与其他按需入口基本都能同驻（除了两个聊天模型、PE 扩写器和独占入口）。
@@ -141,6 +146,9 @@
 | `qwen-image-2.1-turbo-pe` | 文生图 36.3 s、编辑 27.6 s（中位） | — | 含 Flash-Next 改写 18–31 s | 11-17（旧 Flash-Next 版本） |
 | `qwen-image-2.1`（40 步） | 约 28 s | — | 带 ControlNet + CFG 69.8 s | 11-17、11-24 |
 | `z-image-turbo`（9 步） | 5.6 s | 36.1 s | 冷启动首张 7.5 s | 11-22 |
+| `moss-image-sft`（50 步） | ~63.2 s（512² 16.8–20.6 s） | — | 8-bit 流式 + 低内存 VAE + 512 MiB 缓存 | 11-28 |
+| `moss-image-base`（50 步） | ~62.5 s（512² 17.2–19.5 s） | — | 共享 SFT TE/VAE，8-bit 流式 | 11-28 |
+| `flux-3-image-klein`（16 步） | 10.1 s（512² 4.4–6.1 s；编辑 13.7 s） | 69.2 s | 同一实例兼做文生图与参考编辑 | 11-28 |
 
 ### 视频（`minimax-h3-video`，独占）
 

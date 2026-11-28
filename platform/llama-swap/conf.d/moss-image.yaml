@@ -1,0 +1,41 @@
+# MOSS-Image SFT & Base through ain-soph/mflux serving (upstream v0.24.0+86245d33 + zero-copy mflux-save streaming).
+# Report: ~/llm-serving/reports/moss-image.md.
+# Serving checkpoints ~/models/moss-image/{sft-q8,base-q8} (8-bit page-aligned; base symlinks shared TE/VAE/tokenizer).
+# With MFLUX_ZERO_COPY=1, MFLUX_ZERO_COPY_STREAM=1, Flux2VAE.DECODE_LOW_MEMORY, and 512 MiB MLX cache limit:
+#   512² Q8 vs BF16: SFT PSNR 38.703 dB / SSIM 0.99927, Base PSNR 35.740 dB / SSIM 0.99842.
+#   1024² wired peak delta: +8,366 MiB (English) / +8,382 MiB (Chinese) vs +17,071 MiB without low-mem VAE & cache cap -> capacity 10000 fits beside Flash-Next.
+macros:
+  moss-image-cmd: >
+    ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/image/moss-image/server.py
+    --port ${PORT}
+
+models:
+  "moss-image-sft":
+    name: "MOSS-Image SFT"
+    description: "4.9B text-to-image (OpenMOSS-Team/MOSS-Image-SFT, Qwen3.5-9B TE, 8-bit zero-copy streamed, 50 steps, CFG 3.0, Apache-2.0)"
+    cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model moss-image -- ${moss-image-cmd} --model ${env.LLM_MODELS}/moss-image/sft-q8 --base-model moss-image-sft --model-id moss-image-sft
+    env:
+      - "MFLUX_ZERO_COPY=1"
+      - "MFLUX_ZERO_COPY_STREAM=1"
+      - "MOSS_IMAGE_CACHE_MB=512"
+    checkEndpoint: /health
+    concurrencyLimit: 4
+    capacities:
+      gpu: 10000
+    evict_cost: 0
+    ttl: 600
+
+  "moss-image-base":
+    name: "MOSS-Image Base"
+    description: "4.9B text-to-image base (OpenMOSS-Team/MOSS-Image-Base, Qwen3.5-9B TE, 8-bit zero-copy streamed, 50 steps, CFG 3.0, Apache-2.0)"
+    cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model moss-image -- ${moss-image-cmd} --model ${env.LLM_MODELS}/moss-image/base-q8 --base-model moss-image-base --model-id moss-image-base
+    env:
+      - "MFLUX_ZERO_COPY=1"
+      - "MFLUX_ZERO_COPY_STREAM=1"
+      - "MOSS_IMAGE_CACHE_MB=512"
+    checkEndpoint: /health
+    concurrencyLimit: 4
+    capacities:
+      gpu: 10000
+    evict_cost: 0
+    ttl: 600

@@ -35,6 +35,9 @@
 | 图片生成／编辑 | `minimax-h3-image-pe` | 同上 + mlx-vlm 跑官方 [MiniMax-H3-Image-PE](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image-PE) | 可选：先用官方提示词扩写，返回 `revised_prompt`；扩写时卸下聊天模型² |
 | 图片生成／编辑 | `qwen-image-2.1-turbo`、`-turbo-pe`、`qwen-image-2.1` | [mflux fork](https://github.com/ain-soph/mflux/tree/serving) | 8／40 步；最多 10 张参考图、遮罩、透明 PNG、提示词增强；非商用许可 |
 | 图片生成 | `z-image-turbo` | [mflux fork](https://github.com/ain-soph/mflux/tree/serving) | 9 步文生图；与聊天模型共存；Apache-2.0 |
+| 图片生成 | `moss-image-sft` | [mflux fork](https://github.com/ain-soph/mflux/tree/serving) | 50 步文生图（Qwen3.5-9B 文本编码器，8-bit 流式）；与聊天模型共存；Apache-2.0 |
+| 图片生成 | `moss-image-base` | [mflux fork](https://github.com/ain-soph/mflux/tree/serving) | 50 步文生图底模（共享 SFT 文本编码器／VAE，8-bit 流式）；与聊天模型共存；Apache-2.0 |
+| 图片生成＋编辑 | `flux-3-image-klein` | [mflux fork](https://github.com/ain-soph/mflux/tree/serving) | 16 步蒸馏文生图＋多图参考编辑（≤10 张，8-bit 流式）；与聊天模型共存；FLUX Kommunity License v1.0 |
 | 视频＋音频 | `minimax-h3-video` | [h3.c fork](https://github.com/ain-soph/h3.c/tree/serving) | `best`／`standard`／`turbo`／`fast` 四档，最长 15 s（`turbo` 限 8 s）；首尾帧、参考视频续写；渲染时独占 GPU |
 
 ¹ 权重归档在另一台机器，第一次请求时由 `bin/archive-restore` 拷回并校验，之后与其他模型相同。
@@ -54,6 +57,9 @@ GPU 调度池 **82,032 MiB**（wired 上限 88,064 − 系统 2,872 − 常驻�
 | `minimax-h3-image` | 10,000 | 是（这时不能再加其他入口） | 1024² 3.2 s；2048² 约 10 s；4096² 约 60 s |
 | `qwen-image-2.1-turbo`／`-turbo-pe`／`qwen-image-2.1` | 11,000 | 是（同上） | Turbo 1024² 约 8–9 s、2048² 约 43 s；带 ControlNet 1024² 约 10 s；base 1024² 约 28 s |
 | `z-image-turbo` | 11,000 | 是（同上） | 1024² 5.6 s；2048² 36 s |
+| `moss-image-sft` | 10,000 | 是（同上） | 512² 19.5–20.6 s；1024² 62.2–63.2 s |
+| `moss-image-base` | 10,000 | 是（同上） | 512² 18.9–19.5 s |
+| `flux-3-image-klein` | 10,000 | 是（实测与 Flash-Next 同驻） | 512² 5.7–6.1 s；1024² 10.8 s（编辑 13.7 s）；2048² 69.2 s |
 | `qwen3-asr-1.7b`／`whisper-large-v3` | 6,500／4,500 | 是（两者可同时） | 约 60 倍实时（长音频约 220–290 倍）／约 35 倍实时 |
 | `qwen3-tts`（三个变体） | 6,500–7,000 | 是（与 ASR 二选一，与 Whisper 可同时） | 首段 0.1 s，约 6 倍实时 |
 | 嵌入、重排、决策（除 `mammoth-1`） | 3,000–12,000 | 是（两三个小的可同时） | 毫秒到数秒，见一览 |
@@ -129,6 +135,13 @@ GPU 调度池 **82,032 MiB**（wired 上限 88,064 − 系统 2,872 − 常驻�
 - W8A8 DiT（从官方 FP32 量化）：1024² 6.97 → 5.31 s，DiT 内存 12.3 → 6.3 GB。
 - 文本编码器与 DiT 分别流式：wired 峰值 15.9 → 8.8 GiB，逐字节相同。
 
+**图片：MOSS-Image（SFT / Base）** · [评测](reports/moss-image.md)
+- 全 8-bit 16 KiB 页对齐 ＋ 逐层零拷贝流式（TE/DiT 只在计算当前层时映射）：512² PSNR 38.70 dB（SFT）/ 35.74 dB（Base）。
+- 开启 `Flux2VAE.DECODE_LOW_MEMORY` ＋ `MOSS_IMAGE_CACHE_MB=512`：1024² wired 峰值 +17,071 → +8,366 MiB（63.2 s），可与 Flash-Next 同驻。
+
+**图片：FLUX 3 Image Klein** · [评测](reports/flux-3-image-klein.md)
+- 全 8-bit 16 KiB 页对齐 ＋ 逐层零拷贝流式（文生图＋最多 10 张参考图编辑共用实例）：512² 4.4 s（PSNR 40.32 dB）、1024² 10.1 s（wired +8,712 MiB）、1024² 编辑 13.7 s（+7,773 MiB）、2048² 69.2 s（+5,799 MiB）。
+
 **视频：MiniMax H3 Video** · [说明](docs/h3-video.md)
 - INT8 DiT 预打包：每份 66.3 → 23.9 GB；零拷贝常驻，按 block 释放：768p wired 21.9 → 14.3 GB。
 - Hadamard 旋转 W8A8 DiT（含 `turbo`）：对官方 BF16 的速度场误差 4.05e-2 → 2.96e-2。
@@ -151,9 +164,9 @@ fork 里能独立成立的改动已向上游提交。状态为 2026-11-23 查询
 | mflux-community/mflux | [#998](https://github.com/mflux-community/mflux/pull/998) | 文生图提示词增强 | 已合并 |
 | mflux-community/mflux | [#999](https://github.com/mflux-community/mflux/pull/999) | Qwen-Image W8A8 DiT | 已合并 |
 | mflux-community/mflux | [#1000](https://github.com/mflux-community/mflux/pull/1000) | VAE 分条解码 | 已合并 |
-| mflux-community/mflux | [#1018](https://github.com/mflux-community/mflux/pull/1018) | W8A8 输入检查 | 开放 |
-| mflux-community/mflux | [#1020](https://github.com/mflux-community/mflux/pull/1020) | 去噪 block 逐元素融合 | 开放 |
-| mflux-community/mflux | [#1022](https://github.com/mflux-community/mflux/pull/1022)、issue [#1019](https://github.com/mflux-community/mflux/issues/1019) | 零拷贝、逐层流式 | 开放 |
+| mflux-community/mflux | [#1018](https://github.com/mflux-community/mflux/pull/1018) | W8A8 输入检查 | 已合并 |
+| mflux-community/mflux | [#1020](https://github.com/mflux-community/mflux/pull/1020) | 去噪 block 逐元素融合 | 已合并 |
+| mflux-community/mflux | [#1022](https://github.com/mflux-community/mflux/pull/1022)（issue [#1019](https://github.com/mflux-community/mflux/issues/1019)） | 零拷贝、逐层流式 | 已合并（`--ssd-stream`） |
 | ml-explore/mlx-examples | [#1464](https://github.com/ml-explore/mlx-examples/pull/1464) | Whisper 融合注意力 | 开放（不再跟进） |
 | moona3k/mlx-qwen3-asr | [#32](https://github.com/moona3k/mlx-qwen3-asr/pull/32) | 贪心解码流水线 | 开放（搁置） |
 | Neywa-Labs/mlx-audio | [#1206](https://github.com/Neywa-Labs/mlx-audio/pull/1206) | SOV 解码流水线 | 已合并 |
