@@ -2,16 +2,100 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import install_agents
 import privacy_check
+
+
+class FlashNextPrefetchTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        script = runpy.run_path(str(ROOT / "bin/flashnext-prefetch"))
+        self.run_once = script["run_once"]
+        self.state = script["load_state"]
+        self.gib = script["GiB"]
+        self.weight = root / "weights.gguf"
+        self.weight.touch()
+        self.model_log = root / "server.log"
+        self.model_log.touch()
+        self.now = 1000
+        self.mem = {"strict": 10 * self.gib, "level": 95, "total": 96 * self.gib}
+        self.scan = Mock(return_value=self.residency(43))
+        self.read = Mock(return_value=("done", 43 * self.gib, 60))
+        self.running = Mock(return_value=["embeddinggemma-2:ready"])
+        self.args = SimpleNamespace(test=False, status=False)
+        self.run_once.__globals__.update(
+            LOG_DIR=root, STATE=root / "state.json", OFF_FILE=root / "off",
+            LOCKS=root / "locks", MODEL_LOG=self.model_log,
+            log=Mock(), target_files=lambda: [self.weight], running=self.running,
+            gpu_lock_busy=lambda: "", transfer_busy=lambda: "", vm=lambda: self.mem,
+            survey=self.scan, prefetch=self.read, still_ok=lambda args, models: "",
+            time=SimpleNamespace(time=lambda: self.now),
+            subprocess=SimpleNamespace(check_output=lambda *a, **kw: "test-boot"),
+        )
+
+    def residency(self, missing):
+        return [{"path": self.weight, "size": 55 * self.gib, "missing": missing * self.gib}]
+
+    def advance(self, seconds):
+        self.now += seconds
+        self.run_once(self.args)
+
+    def test_retained_pages_are_topped_up_then_left_alone(self):
+        self.scan.side_effect = [self.residency(43), self.residency(12), self.residency(0)]
+        self.read.side_effect = [("done", 43 * self.gib, 60), ("done", 12 * self.gib, 17)]
+        self.run_once(self.args)
+        self.advance(12 * 3600)
+        self.assertEqual(self.state()["parked"]["outcome"], "warm")
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(self.scan.call_count, 3)
+
+    def test_ineffective_read_only_retries_when_memory_can_cover_the_gap(self):
+        self.run_once(self.args)
+        self.advance(24 * 3600)
+        self.assertEqual(self.state()["parked"]["outcome"], "incomplete prefetch")
+        self.assertEqual(self.read.call_count, 1)
+        self.assertEqual(self.scan.call_count, 2)
+        self.mem["strict"] = 20 * self.gib
+        self.advance(3600)
+        self.assertEqual(self.read.call_count, 1)
+        self.mem["strict"] = 60 * self.gib
+        self.advance(15)
+        self.assertEqual(self.read.call_count, 2)
+
+    def test_lifecycle_log_rearms_a_model_transition_between_polls(self):
+        self.run_once(self.args)
+        with self.model_log.open("a") as f:
+            f.write("[INFO] <embeddinggemma-2> Health check passed\n")
+        self.advance(15)
+        self.assertEqual(self.read.call_count, 1)
+        with self.model_log.open("a") as f:
+            f.write("[INFO] <qwen3.8-flash-next> Health check passed\n")
+            f.write("[INFO] <qwen3.8-flash-next> Unloading model, TTL reached\n")
+        self.advance(15)
+        self.advance(3600)
+        self.assertEqual(self.read.call_count, 2)
+
+    def test_aborted_pass_keeps_cooldown_even_if_model_state_changes(self):
+        self.read.return_value = ("aborted: gpu-lock in use", self.gib, 1)
+        self.run_once(self.args)
+        self.running.return_value = []
+        self.advance(299)
+        self.assertEqual(self.read.call_count, 1)
+        self.assertEqual(self.scan.call_count, 2)
+        self.advance(1)
+        self.assertEqual(self.read.call_count, 2)
 
 
 class DeploymentTests(unittest.TestCase):

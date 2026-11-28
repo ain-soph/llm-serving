@@ -3,8 +3,9 @@
 
 Flash-Next (Strata, --mmap-experts) starts in ~9 s when its 56 GB expert GGUF is in the page cache and ~20 s when it
 is not (reports/ops.md OPS2). Video, mammoth and minimax-h3-image-pe (its expander unloads Flash-Next) push those
-pages out. Run every 15 s by the LaunchAgent com.local.flashnext-prefetch; each run is one cheap check, and only when
-all of these hold does it read the missing parts of the files back (sequential reads, throttled background IO):
+pages out. The LaunchAgent checks every 15 s. It warms the cache once per model/lock/file context, with one bounded
+top-up when the first pass made substantial progress. The normal file cache stays reclaimable. Reads use standard
+disk I/O with a bandwidth cap. It reads missing pages only when all of these hold:
   - not disabled: FLASHNEXT_PREFETCH=0 in the environment (e.g. `launchctl setenv FLASHNEXT_PREFETCH 0`) or the file
     <checkout>/.local/flashnext-prefetch.off exists (persistent switch; delete it to turn prefetching back on);
   - no gpu-lock share is held or queued (a holder may be measuring speed; llama-swap is paused then anyway);
@@ -15,7 +16,8 @@ all of these hold does it read the missing parts of the files back (sequential r
     free + speculative + purgeable pages; only when nothing besides the always-loaded embedding runs does the page
     cache of other files count too (macOS kern.memorystatus_level), since then no running model owns it.
 While reading it re-checks every 1 GiB and stops when a gpu-lock share appears, the set of running llama-swap models
-changes, a transfer starts, or kern.memorystatus_level falls below 25%. After a stop it waits 5 min before trying again.
+changes, a transfer starts, or kern.memorystatus_level falls below 25%. An abort imposes a 5-minute cooldown. After
+an ineffective pass it waits for a new context or a material increase in strictly available memory.
 Files: those the engine config names (--native GGUF, the --pack directory, --mtp directory and the mtp-q2_0.gguf
 beside it, --expert-profile, the vision mmproj); the 38 GB --ple-gguf is left out (the engine only touches rows of it, so reading it would only take
 memory). Log: logs/prefetch/flashnext-prefetch.log (one line per decision change and per read).
@@ -47,6 +49,7 @@ LOCKS = Path(os.environ.get("GPU_LOCK_DIR") or ROOT / ".locks")
 ARCHIVE_STATE = Path(os.environ.get("ARCHIVE_RESTORE_MODELS") or Path.home() / "models") / ".model-archive"
 USE_LOCK_MODEL = "strata-ad427"
 KEY_FILE = ROOT / "platform/llama-swap/.api_key"
+MODEL_LOG = KEY_FILE.parent / "logs/server.log"
 LSW = os.environ.get("LLAMA_SWAP_URL", "http://127.0.0.1:8081")
 LOG_DIR = ROOT / "logs/prefetch"
 LOG, STATE = LOG_DIR / "flashnext-prefetch.log", LOG_DIR / "state.json"
@@ -56,9 +59,16 @@ GiB = 2 ** 30
 MARGIN = float(os.environ.get("FLASHNEXT_PREFETCH_MARGIN_GIB", "12")) * GiB
 MIN_MISSING = 512 * 2 ** 20                     # below this the cache counts as warm
 CHUNK = 16 * 2 ** 20
+READ_RATE = 768 * 2 ** 20
 RECHECK = GiB
 MIN_LEVEL_WHILE_READING = 25
 BACKOFF_S = 300
+RECOVERY_HEADROOM = 8 * GiB
+LOG_SCAN_LIMIT = 256 * 2 ** 10
+MODEL_TRANSITION = re.compile(rb"<([^>]+)> (Health check passed|Unloading model|Starting model)")
+IOPOL_TYPE_DISK = 0
+IOPOL_SCOPE_PROCESS = 0
+IOPOL_STANDARD = 5
 
 libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
 libc.mmap.restype = ctypes.c_void_p
@@ -78,9 +88,10 @@ def log(msg):
 
 def load_state():
     try:
-        return json.loads(STATE.read_text())
+        state = json.loads(STATE.read_text())
     except (OSError, ValueError):
         return {}
+    return state if isinstance(state, dict) else {}
 
 
 def save_state(st):
@@ -191,31 +202,68 @@ def transfer_busy():
     return ""
 
 
-def throttle_io():
-    """Background disk IO for this process (IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE)."""
-    try:
-        libc.setiopolicy_np(0, 0, 3)
-    except AttributeError:
-        pass
-    try:
-        os.nice(10)
-    except OSError:
-        pass
+def set_cache_io_policy():
+    # IOPOL_STANDARD puts copied pages in the normal file cache. IOPOL_THROTTLE
+    # can leave them speculative and reclaimed while the read is still running.
+    if libc.setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_STANDARD) != 0:
+        raise OSError(ctypes.get_errno(), "setting IOPOL_STANDARD")
 
 
 def gib(n):
     return f"{n / GiB:.1f} GiB"
 
 
-def decide(args, files_survey=None):
-    """(ok, reason, details). Cheap checks first; the residency survey only when they pass."""
+def file_stamp(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def model_epoch(st):
+    """Notice a load/unload that may have happened between two /running polls."""
+    epoch = st.get("model_epoch", 0)
+    try:
+        with MODEL_LOG.open("rb") as log_file:
+            info = os.fstat(log_file.fileno())
+            identity = [info.st_dev, info.st_ino]
+            previous = st.get("log_cursor")
+            if previous == [*identity, info.st_size]:
+                return epoch
+            if previous and previous[:2] == identity and previous[2] <= info.st_size:
+                log_file.seek(max(previous[2], info.st_size - LOG_SCAN_LIMIT))
+                data = log_file.read(info.st_size - log_file.tell())
+                complete = data.rfind(b"\n") + 1
+                offset = info.st_size - len(data) + complete
+                if any(match[1].decode(errors="replace") not in RESIDENT_ALWAYS
+                       for match in MODEL_TRANSITION.finditer(data[:complete])):
+                    epoch += 1
+            else:
+                offset = info.st_size
+                if previous:
+                    epoch += 1
+    except OSError:
+        return epoch
+    st.update(model_epoch=epoch, log_cursor=[*identity, offset])
+    return epoch
+
+
+def memory_budget(mem, idle, cached):
+    if idle:
+        return max(mem["strict"], mem["level"] * mem["total"] // 100 - cached)
+    return mem["strict"]
+
+
+def decide(args, st):
+    """(ok, reason, details). A parked context skips the residency scan."""
     if os.environ.get("FLASHNEXT_PREFETCH", "1").strip().lower() in ("0", "off", "false", "no"):
         return False, "disabled (FLASHNEXT_PREFETCH=0)", {}
     if OFF_FILE.exists():
         return False, f"disabled ({OFF_FILE} exists)", {}
     busy = gpu_lock_busy()
     if busy and not args.test:
-        return False, f"gpu-lock in use ({busy})", {}
+        return False, f"gpu-lock in use ({busy})", {"rearm": True}
     try:
         run = running()
     except Exception as e:  # noqa: BLE001 - llama-swap down or restarting: try again next round
@@ -223,32 +271,61 @@ def decide(args, files_survey=None):
             return False, f"llama-swap /running unavailable ({type(e).__name__})", {}
         run = []
     if any(r.startswith(STRATA_PREFIX) for r in run):
-        return False, "Flash-Next loaded or loading", {"running": run}
+        return False, "Flash-Next loaded or loading", {"rearm": True}
     t = transfer_busy()
     if t:
-        return False, f"archive transfer of {t} running", {"running": run}
+        return False, f"archive transfer of {t} running", {"rearm": True}
     files = target_files()
     absent = [str(p) for p in files if not p.is_file()]
     if absent:
-        return False, f"files missing ({', '.join(absent)})", {"running": run}
-    sv = files_survey or survey(files)
-    size, missing = sum(f["size"] for f in sv), sum(f["missing"] for f in sv)
-    det = {"running": run, "survey": sv, "size": size, "missing": missing}
-    if missing < MIN_MISSING:
-        return False, f"warm ({gib(size - missing)} of {gib(size)} cached)", det
-    m = vm()
+        return False, f"files missing ({', '.join(absent)})", {"rearm": True}
     idle = all(r.split(":")[0] in RESIDENT_ALWAYS for r in run) and not busy
-    avail = m["strict"]
-    if idle:
-        avail = max(avail, m["level"] * m["total"] // 100 - (size - missing))
-    det.update(mem=m, idle=idle, avail=avail)
+    det = {"running": run, "idle": idle}
+    hold, mem = "", None
+    if not args.test:
+        boot = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], text=True).strip()
+        context = [boot, run, model_epoch(st), [file_stamp(LOCKS / name) for name in ("holders", "queue")],
+                   [[str(path), file_stamp(path)] for path in files]]
+        det["context"] = context
+        parked = st.get("parked", {})
+        if time.time() - st.get("aborted_at", 0) < BACKOFF_S:
+            hold = "backing off after an aborted read"
+        elif parked.get("context") == context:
+            outcome = parked["outcome"]
+            hold = f"{outcome} (waiting for conditions to change)"
+            if outcome != "warm":
+                mem = vm()
+                missing = parked["missing"]
+                if outcome == "insufficient memory":
+                    avail = memory_budget(mem, idle, parked["size"] - missing)
+                    recovered = avail >= missing + MARGIN
+                else:
+                    recovered = mem["strict"] >= max(missing + MARGIN, parked["strict"] + RECOVERY_HEADROOM)
+                if recovered:
+                    hold = ""
+        if hold and not args.status:
+            return False, hold, det
+    sv = survey(files)
+    size, missing = sum(f["size"] for f in sv), sum(f["missing"] for f in sv)
+    det.update(survey=sv, size=size, missing=missing)
+    if hold:
+        return False, hold, det
+    if missing < MIN_MISSING:
+        det["park"] = "warm"
+        return False, f"warm ({gib(size - missing)} of {gib(size)} cached)", det
+    mem = mem or vm()
+    avail = memory_budget(mem, idle, size - missing)
+    det.update(mem=mem, avail=avail)
     if avail < missing + MARGIN:
+        det["park"] = "insufficient memory"
         return False, (f"not enough free memory ({gib(avail)} free{' incl. idle cache' if idle else ''}, "
                        f"need {gib(missing)} + {gib(MARGIN)} margin)"), det
     return True, f"{gib(missing)} of {gib(size)} missing, {gib(avail)} free", det
 
 
 def still_ok(args, run0):
+    if OFF_FILE.exists():
+        return "disabled"
     if gpu_lock_busy() and not args.test:
         return "gpu-lock in use"
     try:
@@ -265,7 +342,7 @@ def still_ok(args, run0):
 
 
 def prefetch(args, det):
-    throttle_io()
+    set_cache_io_policy()
     use = None
     if ARCHIVE_STATE.is_dir():
         use = open(ARCHIVE_STATE / f"{USE_LOCK_MODEL}.use.lock", "a")
@@ -275,7 +352,7 @@ def prefetch(args, det):
             use.close()
             return "aborted: strata-ad427 is being archived", 0, 0.0
     buf = bytearray(CHUNK)
-    done, since_check, t0, why = 0, 0, time.time(), ""
+    done, since_check, t0, why = 0, 0, time.monotonic(), ""
     try:
         for f in det["survey"]:
             fd = os.open(f["path"], os.O_RDONLY)
@@ -285,12 +362,16 @@ def prefetch(args, det):
                     while off < end and not why:
                         n = min(CHUNK, end - off)
                         os.lseek(fd, off, os.SEEK_SET)
+                        started = time.monotonic()
                         got = os.readv(fd, [memoryview(buf)[:n]])
                         if got <= 0:
                             break
                         off += got
                         done += got
                         since_check += got
+                        delay = got / READ_RATE - (time.monotonic() - started)
+                        if delay > 0:
+                            time.sleep(delay)
                         if since_check >= RECHECK:
                             since_check = 0
                             why = still_ok(args, det["running"])
@@ -303,7 +384,7 @@ def prefetch(args, det):
     finally:
         if use:
             use.close()
-    return (f"aborted: {why}" if why else "done"), done, time.time() - t0
+    return (f"aborted: {why}" if why else "done"), done, time.monotonic() - t0
 
 
 def evict(files):
@@ -326,6 +407,79 @@ def evict(files):
             os.close(fd)
 
 
+def warm_cache(args, det):
+    """Read once and top up once only if the first pass retained substantial data."""
+    for attempt in range(2):
+        why = still_ok(args, det["running"])
+        if why:
+            log("aborted: " + why)
+            return "aborted", det
+        try:
+            result, done, secs = prefetch(args, det)
+            after = survey([f["path"] for f in det["survey"]])
+        except OSError as err:
+            log(f"aborted: {err}")
+            return "aborted", det
+        missing = sum(item["missing"] for item in after)
+        size = sum(item["size"] for item in after)
+        cached = size - missing
+        gain = cached - (det["size"] - det["missing"])
+        det = dict(det, survey=after, size=size, missing=missing)
+        log(f"{result}: read {gib(done)} in {secs:.1f} s ({done / GiB / max(secs, 1e-3):.2f} GiB/s), "
+            f"now {gib(cached)} of {gib(size)} cached")
+        if result != "done":
+            return "aborted", det
+        if missing < MIN_MISSING:
+            return "warm", det
+        if attempt or gain < max(MIN_MISSING, done // 2):
+            break
+        mem = vm()
+        if memory_budget(mem, det["idle"], cached) < missing + MARGIN:
+            break
+        log(f"top-up: {gib(missing)} missing after first pass")
+    return "incomplete prefetch", det
+
+
+def park(st, det, outcome):
+    st["parked"] = {"context": det["context"], "outcome": outcome,
+                    "missing": det["missing"], "size": det["size"],
+                    "strict": det.get("mem", {}).get("strict", 0)}
+
+
+def run_once(args):
+    st = load_state()
+    previous = st.copy()
+    ok, reason, det = decide(args, st)
+    if not ok:
+        if det.get("rearm"):
+            st.pop("parked", None)
+        if not args.test and "park" in det:
+            park(st, det, det["park"])
+        kind = reason.split(" (")[0]
+        if st.get("last") != kind:
+            log("skip: " + reason)
+            st["last"] = kind
+        if st != previous and not args.test:
+            save_state(st)
+        return 0
+
+    if not args.test:
+        # Persist before touching weights so a killed worker cannot loop on the same files.
+        park(st, det, "interrupted prefetch")
+        save_state(st)
+    log(f"start: {reason}, disk read cap {READ_RATE // 2 ** 20} MiB/s")
+    outcome, after = warm_cache(args, det)
+    if not args.test:
+        park(st, after, outcome)
+        st.update(last=outcome, finished_at=time.time())
+        if outcome == "aborted":
+            st["aborted_at"] = st["finished_at"]
+        else:
+            st.pop("aborted_at", None)
+        save_state(st)
+    return 0
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -341,8 +495,8 @@ def main():
             print(f"{f['path']}: {gib(f['size'] - f['missing'])} of {gib(f['size'])} cached after evict")
         return 0
 
-    ok, reason, det = decide(args)
     if args.status:
+        ok, reason, det = decide(args, load_state())
         for f in det.get("survey", []):
             print(f"{gib(f['size'] - f['missing']):>9} of {gib(f['size']):>9} cached  {f['path']}")
         if "mem" in det:
@@ -352,28 +506,14 @@ def main():
         print(("would prefetch: " if ok else "skip: ") + reason)
         return 0
 
-    st = load_state()
-    now = time.time()
-    if ok and not args.test and now - st.get("aborted_at", 0) < BACKOFF_S:
-        ok, reason = False, "backing off after an aborted read"
-    if not ok:
-        kind = reason.split(" (")[0]           # log changes of the kind of reason only (not every new holder or number)
-        if st.get("last") != kind:
-            log("skip: " + reason)
-            st["last"] = kind
-            save_state(st)
-        return 0
-    log("start: " + reason)
-    result, done, secs = prefetch(args, det)
-    after = survey([f["path"] for f in det["survey"]])
-    cached, size = sum(f["size"] - f["missing"] for f in after), sum(f["size"] for f in after)
-    log(f"{result}: read {gib(done)} in {secs:.1f} s ({done / GiB / max(secs, 1e-3):.2f} GiB/s); "
-        f"now {gib(cached)} of {gib(size)} cached")
-    st.update(last=result, finished_at=time.time())
-    if result != "done":
-        st["aborted_at"] = time.time()
-    save_state(st)
-    return 0
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with (LOG_DIR / "worker.lock").open("a") as worker:
+        try:
+            lock = fcntl.LOCK_EX if args.test else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(worker, lock)
+        except BlockingIOError:
+            return 0
+        return run_once(args)
 
 
 if __name__ == "__main__":
