@@ -69,7 +69,8 @@ def main():
     binaries = {name: shutil.which(name, path=search) for name in ("llama-swap", "caddy", "ffmpeg", "llama-server")}
     values = install_serving.load_values(Path.home())
     binaries.update({"strata": values["STRATA_EXE"], "strata-vision": values["STRATA_VISION_EXE"],
-                     "strata-hy4-metal": values["HY4_RELEASE"] + "/build-hy4/bin/strata-hy4-metal"})
+                     "strata-hy4-metal": values["HY4_RELEASE"] + "/build-hy4/bin/strata-hy4-metal",
+                     "strata-inkling": values["STRATA_RELEASE"] + "/build-inkling-serving/strata-inkling"})
     if (LSW / "conf.d/indextts.yaml").is_file():
         binaries["indextts-worker"] = str(ROOT / ".local/build/indextts-2.5/out/Products/Release/indextts-worker")
     for name, path in binaries.items():

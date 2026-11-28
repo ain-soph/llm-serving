@@ -130,6 +130,11 @@
 !/services/text/hy4-flash/configs/
 /services/text/hy4-flash/configs/*
 !/services/text/hy4-flash/configs/hy4-flash-sq64-c128k.json.in
+!/services/text/inkling-2-mini/
+/services/text/inkling-2-mini/*
+!/services/text/inkling-2-mini/configs/
+/services/text/inkling-2-mini/configs/*
+!/services/text/inkling-2-mini/configs/inkling-2-mini-sq20-c128k-p2.json.in
 !/services/text/strata/
 /services/text/strata/*
 !/services/text/strata/configs/

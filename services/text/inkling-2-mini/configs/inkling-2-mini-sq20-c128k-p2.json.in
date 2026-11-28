@@ -1,0 +1,29 @@
+{
+ "exe": "@STRATA_RELEASE@/build-inkling-serving/strata-inkling",
+ "arch": "inkling2",
+ "args": [
+  "--native",
+  "@MODELS@/inkling-2-mini/strata/Inkling-2-Mini-SQv2-20.strata",
+  "--vision",
+  "@MODELS@/inkling-2-mini/strata/Inkling-2-Mini-Vision-v2.strata",
+  "--max-context",
+  "131072"
+ ],
+ "cwd": "@STRATA_RELEASE@",
+ "tokenizer": "@MODELS@/inkling-2-mini/strata/tokenizer",
+ "model_name": "inkling-2-mini",
+ "log": "@SERVING_ROOT@/services/text/inkling-2-mini/logs/inkling-2-mini-sq20-c128k-p2.log",
+ "backend": "metal",
+ "parallel": 2,
+ "drafting": "dflash2",
+ "port": 18158,
+ "open_browser": false,
+ "allowed_hosts": [
+  "*"
+ ],
+ "env": {
+  "STRATA_INK_M5MAX": "1",
+  "STRATA_INK_M5MAX_I8_TRUNK": "0",
+  "STRATA_INK_M5MAX_FP8_KV": "0"
+ }
+}

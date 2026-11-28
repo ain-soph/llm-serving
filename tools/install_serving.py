@@ -56,6 +56,7 @@ VERBATIM_DATA = ["platform/llama-swap/env.sh", "platform/llama-swap/config.yaml"
     + sorted(f"platform/llama-swap/conf.d/{p.name}" for p in (ROOT / "platform/llama-swap/conf.d").glob("*.yaml"))
 STRATA = "services/text/strata/configs/"
 HY4 = "services/text/hy4-flash/configs/"
+INKLING = "services/text/inkling-2-mini/configs/"
 AGENTS = ("llama-server", "llm-gateway", "decisions", "h3-video-files", "health", "flashnext-prefetch")
 # destination relative to the target home -> (source relative to this checkout, kind, mode)
 FILES = {S + p: (p, "verbatim", 0o755) for p in VERBATIM}
@@ -63,6 +64,7 @@ FILES.update({S + p: (p, "verbatim", 0o644) for p in VERBATIM_DATA})
 FILES.update({S + STRATA + n: (STRATA + n + ".in", "template", 0o644)
               for n in ("strata-ad427-c262k-p2-compact.json", "strata-uncensored-c262k-p2-compact.json")})
 FILES.update({S + HY4 + n: (HY4 + n + ".in", "template", 0o644) for n in ("hy4-flash-sq64-c128k.json",)})
+FILES.update({S + INKLING + n: (INKLING + n + ".in", "template", 0o644) for n in ("inkling-2-mini-sq20-c128k-p2.json",)})
 FILES.update({LA + f"com.local.{n}.plist": (f"platform/launchd/com.local.{n}.plist.in", "template", 0o644)
               for n in AGENTS})
 FILES[ENV_FILE] = (None, "env", 0o600)

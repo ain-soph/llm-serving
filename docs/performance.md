@@ -10,6 +10,7 @@
 | 文本／视觉 | `qwen3.8-flash-next` | Strata Metal fork | AD-4.27 混合（3.57 bpw 主体） | prefill 3,105–3,111 tok/s（26–28K）／3,055–3,058（104–116K）；decode 154.0–154.4（单路）／172.6–180.5（双路合计）tok/s（2026-11-24，`a21ef5378` + prompt chunk 2048） | wired +68,468–68,489 MiB（262K × 2 槽，2026-11-24） | 96.94 GB |
 | 文本／视觉 | `qwen3.8-flash-next-uncensored` | Strata Metal fork | 同上 | prefill 2,762 tok/s（26K）／2,701（116K）；decode 148.9（单路）／154.3（双路合计）tok/s；260K 续问 TTFT 0.25–0.49 s（2026-11-22，chunk 2048 之前，之后未重测；已归档） | wired +65,684 MiB（262K × 2 槽，同上） | 96.95 GB |
 | 文本／视觉 | `hy4-flash`（按需） | Strata Hy4 Metal 0.1.67 | SQ-64：路由专家约 3.0 bpw，主干 5.92 GB，Engram Q8（页缓存，不 wired）；KV fp16 MLA 潜向量 | prefill 2,010 tok/s（32K）／1,952（128K）；decode DFly2 102–133（短提示）／81（32K）／68（128K）tok/s，单路 | wired +67,409 MiB（128K）；服务峰值 +68,037 | 130.5 GB |
+| 文本／视觉 | `inkling-2-mini`（按需） | Strata Inkling Metal（M5U 白名单 M3） | SQv2-20 + DFlash 2 + Vision v2，F16 trunk，FP16 KV | prefill 5,062（4K）／4,031（32K）／2,486（128K）tok/s；decode rep2 122.1–127.3（短提示）／49.6（32K）／29.1（128K），2 路 99.3 tok/s | wired +35,250 MiB（bench）；服务峰值 +36,694 MiB（118K needle + Vision） | 20.56 GB（weights + tokenizer） |
 | 文本嵌入 | `embeddinggemma-2` | MLX，M5 TensorOps | BF16 权重，FP32 激活 | 16-token 查询 5.6 ms，64 × 400 token 达 57,814–58,226 tok/s（独占 GPU 内核验收） | 服务 wired 峰值增量 2680 MiB，常驻预留 3160 MiB | 0.558 GB + 32 MB 分词器 |
 | 多模态嵌入 | `embeddinggemma-2-multimodal` | llama.cpp + 适配层 | BF16 | 图片 0.04–0.12 s；5 s 音频 0.035 s；4 s 视频 0.34 s | wired +2996 MiB | 1.540 GB |
 | 文本嵌入 | `qwen3-embedding-0.6b`／`-4b` | MLX，自写服务 | FP16 | 64 × 450 token 0.39／2.50 s | wired 峰值 +2705／+10323 MiB（32K 输入） | 1.21／8.06 GB |
@@ -169,6 +170,19 @@
 - 服务（server.py，会话复用 1 槽、不落盘）：空载 +59,400 MiB，130,815 token 提示 + 图片 +67,215，31 题评测峰值 +68,037；
   llama-swap 容量 71,000（2026-11-24 由 69,500 提高）。磁盘 130.5 GB（SQ-64 62.03 + Engram 67.58 + Vision 0.93 GB）。
 - 31 题（T0.9）复核 31/31。详见 `reports/hy4-flash.md`（不公开）。
+
+## 文本：Inkling 2 Mini（Strata Inkling Metal，按需入口）
+
+**2026-11-28，M5 Ultra 白名单上线（`serving-v0.2.23-m5u-20261128`，ain-soph/Strata `d0e0f3115`）**。`827a60320` 将 `M5MaxCfg::hardware_matches` 与 DFlash 2 硬件门槛扩展至 Apple M5 Ultra（Apple10 + Metal 4 + `>=32` GPU core + `>=64 GiB` UMA）。权重 `Inkling-2-Mini-SQv2-20.strata`（19.37 GB）+ `Inkling-2-Mini-Vision-v2.strata`（636.6 MB）+ `dflash2.safetensors`（551.6 MB），`ctx=131072`，`parallel=2`，DFlash 2 开启，KV 为 FP16。独占锁下对比四组环境配置（M5 Ultra）：
+
+| 配置 | 环境变量 | `p1..p5` 对 M0 KL 均值 / top-1（n=509） | `--ring-check`（`swa_win=1024`） | prefill 4K / 32K / 128K tok/s | rep2 `d1/d2/d3` decode tok/s | 128K decode | `c=2` 合计 | wired 增量峰值 |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `M0`（未加白名单默认） | 无（`batch=512`） | 参照 | **FAIL**（中位 0.0458 / top-1 87.0%） | 3,522 / 2,861 / 1,917 | 116.9 / 109.3 / 113.5 | 29.2 | 97.8 | +30.145 GiB |
+| `M2`（FAST：I8 trunk + FP8 KV） | `_M5MAX=1` | `0.0312`（n=573 总体）/ 97.73% | PASS（0.0123 / 98.1%） | 5,243 / 4,019 / 2,338 | 166.5 / 112.9 / 124.8 | 21.7 | 101.8 | +30.991 GiB |
+| `M3`（**上线**：F16 trunk + FP16 KV） | `_M5MAX=1, _I8_TRUNK=0, _FP8_KV=0` | **0.000000 / 100.00%**（含 8 条短/数学/工具/代码） | **PASS（0.00294 / 98.1%）** | **5,062 / 4,031 / 2,486** | **122.1 / 119.9 / 127.3** | **29.1** | **99.3** | +35.250 GiB |
+
+- **功能与长上下文**：`server.py --engine strata`（M3，Metal Vision）`func.py` 全通过，含 118,042 token `needle.json`（53.65 s 正确答 `58213`）、工具调用、双槽 `#7226` 并发、`strata-vision.png`（0.243 s）及 `/v1/messages`、`/v1/responses` SSE；服务含 Vision + 118K needle + c=2 峰值 wired 增量 +35.834 GiB（36,694 MiB），`capacities.gpu` 设 39,000 MiB。
+- **经 `:8080` 切换**：Flash-Next → `inkling-2-mini` **5.145 s**（热态 0.087 s）；`inkling-2-mini` → Flash-Next **5.469 s**。
 
 ## 嵌入：EmbeddingGemma 2
 

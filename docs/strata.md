@@ -1,10 +1,10 @@
 # Strata Metal 部署
 
-主要文本模型通过 Strata Metal 运行。当前路由包含 `qwen3.8-flash-next` 和 `qwen3.8-flash-next-uncensored`。两个入口均使用 2 个槽位，每槽 262144 token，启用 Metal 省内存双槽，GPU 预约均为 69,500 MiB。这些参数来自目标 M5 Ultra 96 GiB 部署，不代表所有 Apple Silicon 都适用。
+主要文本模型通过 Strata Metal 运行。当前路由包含 `qwen3.8-flash-next`、`qwen3.8-flash-next-uncensored`（均 2 槽 × 262144 token，Metal 省内存双槽，GPU 预约 69,500 MiB），以及按需切换的 `hy4-flash`（71,000 MiB）和 `inkling-2-mini`（2 槽 × 131072 token，DFlash 2 + Metal Vision，M5 Ultra 白名单 M3 配置，GPU 预约 39,000 MiB）。这些参数来自目标 M5 Ultra 96 GiB 部署，不代表所有 Apple Silicon 都适用。
 
 ## 源码与优化
 
-部署使用上游 Strata `v0.2.23`（`4560d0379`）和 [ain-soph/Strata](https://github.com/ain-soph/Strata/tree/serving) 的 Metal 补丁。Flash-Next 与 HY-4 Flash 共用 [`37e3c5abf`](https://github.com/ain-soph/Strata/commit/37e3c5abf46c398c8180a1fb65da5e4eb56dd417)，由 `native.lock.json` 固定。请求省略采样参数时，Flash-Next 按上游使用模型卡采样。显式传入 `temperature: 0` 可继续使用贪心解码。上一版 Flash-Next 和 HY-4 Flash 可分别从 `a21ef5378` 与 `4a6415f4e` 回滚。
+部署使用上游 Strata `v0.2.23`（`4560d0379`）和 [ain-soph/Strata](https://github.com/ain-soph/Strata/tree/serving) 的 Metal 补丁。Flash-Next、HY-4 Flash 与 Inkling 2 Mini 共用 [`d0e0f3115`](https://github.com/ain-soph/Strata/commit/d0e0f3115d2181a943b5e05a15e5e9ab9c3fccd4)，由 `native.lock.json` 固定。该版本在 `37e3c5abf` 基础上加入 `827a60320`（`ink_metal_m5max_cfg.h`、`ink_metal_runner.h`、`ink_metal_backend.mm`：将 `STRATA_INK_M5MAX=1` 与 DFlash 2 硬件白名单扩展至 Apple M5 Ultra）。Inkling 2 Mini 线上使用 M3 组合（`STRATA_INK_M5MAX=1`、`STRATA_INK_M5MAX_I8_TRUNK=0`、`STRATA_INK_M5MAX_FP8_KV=0`），在保留 F16 trunk + FP16 KV 零漂移的同时开启 M5U 快速 prefill 与 DFlash 2，避免未加白名单时 `--ring-check` 失败。请求省略采样参数时，Flash-Next 按上游使用模型卡采样。显式传入 `temperature: 0` 可继续使用贪心解码。上一版 Strata、Flash-Next 和 HY-4 Flash 可分别从 tag `serving-pre-inkling-m5u-20261128`（`37e3c5abf`）及旧版 `a21ef5378`、`4a6415f4e` 回滚。
 
 该快照包含 Metal `--prefill auto` 修复。引擎 JSON 的 `parallel: 2` 生成 `--batch 2`，`STRATA_METAL_COMPACT_BATCH=1` 让预填与解码共用两套序列状态。MTP 草稿头为 Q2_0；`STRATA_METAL_BATCH_MTP=1` 让两路同时 decode 时每个槽也带 1 个草稿，在共享批窗口里验证（上游在 Metal 上关掉了 `--batch-mtp`；去掉这个 env 就只有单路请求做草稿）。KV 为 INT8。QSA indexer tail undo 默认开：被拒的草稿行写进 indexer tail 环的 key 在提交时恢复，长上下文（> 2051 cell）decode 与草稿窗口宽度无关、运行间可复现（`STRATA_METAL_QSA_UNDO=0` 回到旧行为；2026-11-24 起，长上下文较长生成的输出与之前不同）。`STRATA_METAL_PROMPT_CHUNK=2048`：Metal 的 prompt 每块读 2048 行，有意偏离上游默认的 1024 行。长提示 prefill 快约 13%，输出逐位相同，wired 多约 1.9 GiB；去掉这个 env 就回到 1024。其余按上游默认：图片由 Strata 自有的 Qwen 视觉塔处理；draft-cost 表开启，每台机器从前约 100 个真实请求被动学到（存于 `XDG_CONFIG_HOME/strata/draft-costs/`）；GPU keep-alive 开启。对话缓存不设 `--conversation-cache-mib`，由引擎在模型加载后按空闲内存自动定大小（可用内存减 2560 MiB 后的 40%，最多 8192 MiB，以 256 取整；本机常规加载为 7680–8192 MiB，引擎日志会写出取值）。不设大小时，服务端不加 `--conversation-cache-min-tokens 1024`，短会话也会停放。从内存缓存挤出的会话会写进权重目录下的 `conversation-spill/`（SSD 层，上限为 min(32 GiB, 空闲盘的 ¼)），续问时再读回。后续经过验证的 macOS 性能改动应先提交到引擎 fork，再更新部署锁定的 commit。本仓库不复制第三方引擎代码。
 
@@ -16,9 +16,11 @@ Strata 自带 `terminal/serve/server.py`，主仓库直接复用它提供 HTTP �
 | --- | --- |
 | [`native.lock.json`](../native.lock.json) | Strata fork commit、Metal C++ 头文件校验值（ggml 与视觉代码随 Strata 源码自带） |
 | [`tools/native.py`](../tools/native.py) | 拉取固定源码，构建 Flash-Next Metal、视觉编码器、HY-4 Flash Metal 与 Inkling 2 Mini Metal |
-| [`platform/llama-swap/conf.d/strata.yaml`](../platform/llama-swap/conf.d/strata.yaml) | llama-swap 的两个文本模型 ID、HTTP 启动命令和路由容量 |
+| [`platform/llama-swap/conf.d/strata.yaml`](../platform/llama-swap/conf.d/strata.yaml) | llama-swap 的两个聊天入口 ID、HTTP 启动命令和路由容量 |
+| [`platform/llama-swap/conf.d/inkling.yaml`](../platform/llama-swap/conf.d/inkling.yaml) | `inkling-2-mini` 的 llama-swap 按需入口和容量（39,000 MiB） |
 | [`services/text/strata/configs/strata-ad427-c262k-p2-compact.json.in`](../services/text/strata/configs/strata-ad427-c262k-p2-compact.json.in) | AtomicChat AD-4.27 的引擎参数与视觉配置 |
 | [`services/text/strata/configs/strata-uncensored-c262k-p2-compact.json.in`](../services/text/strata/configs/strata-uncensored-c262k-p2-compact.json.in) | Uncensored AD-4.27 的引擎参数与视觉配置 |
+| [`services/text/inkling-2-mini/configs/inkling-2-mini-sq20-c128k-p2.json.in`](../services/text/inkling-2-mini/configs/inkling-2-mini-sq20-c128k-p2.json.in) | Inkling 2 Mini 的引擎参数、DFlash 2 与 M5U M3 环境变量 |
 | [`models.required.json`](../models.required.json) | 需要另行迁移的模型目录与权重布局 |
 | [`tools/install_serving.py`](../tools/install_serving.py) | 由本机取值渲染引擎 JSON 和 `.local/serving.env`（`STRATA_RELEASE` 等） |
 
@@ -33,7 +35,7 @@ Strata 自带 `terminal/serve/server.py`，主仓库直接复用它提供 HTTP �
 `tools/native.py all` 也包含这一步。构建脚本准备 Metal C++ 头文件，构建 Strata 的三个 Metal 推理引擎和 Flash-Next 视觉编码器：
 
 ```text
-.local/src/strata-37e3c5abf46c/
+.local/src/strata-d0e0f3115d21/
 ├── terminal/serve/server.py
 ├── build-metal-serving/strata
 ├── build-vision/bin/strata-vision
@@ -44,7 +46,7 @@ Strata 自带 `terminal/serve/server.py`，主仓库直接复用它提供 HTTP �
 
 这些是本机构建产物，被 Git 忽略。`platform/llama-swap/conf.d/strata.yaml` 直接在线上使用，release 路径写成 `${env.STRATA_RELEASE}`（来自 `.local/serving.env`）；两个引擎 JSON 由 `*.json.in` 渲染到 `services/text/strata/configs/`。路由器按请求中的模型 ID 启动 HTTP 服务，再由 HTTP 服务启动 Metal 引擎。
 
-HY-4 Flash 通过 `conf.d/hy4-flash.yaml` 按需加载。Inkling 2 Mini 只构建 Metal 引擎。
+HY-4 Flash 通过 `conf.d/hy4-flash.yaml` 按需加载；Inkling 2 Mini 通过 `conf.d/inkling.yaml` 按需加载。
 
 模型 pack、Metal GGUF、PLE、MTP 和视觉投影权重独立存储。迁移需要保留经过准备的目录布局，单独下载原始模型 checkpoint 不能替代现有转换产物。
 
