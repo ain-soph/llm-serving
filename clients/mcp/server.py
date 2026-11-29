@@ -7,7 +7,7 @@ Media (videos, images) is stored and served by the Mac Studio itself (its gatewa
 links handed out are PUBLIC/media/<id> (behind an optional authenticating proxy). Nothing is cached here.
 
 Tools: list_models, chat, web_search, fetch_url, generate_image, edit_image, generate_video, extend_video, get_video,
-transcribe, speak, embed, rerank, decide, list_attachments, inspect_file, server_status.
+transcribe, separate_vocals, speak, embed, rerank, decide, list_attachments, inspect_file, server_status.
 - Models come from llama-swap's /v1/models (refreshed every minute, classified by its modalities); a "model" argument
   is a free string with a default, checked against the live list (an unknown id gets the list back), so a changed
   llama-swap config needs no restart here and no client has to re-fetch tool schemas.
@@ -64,8 +64,8 @@ PRESET_MODEL = {"fast": "minimax-h3-video-fast", "turbo": "minimax-h3-video-turb
                 "best": "minimax-h3-video-best"}
 DEFAULT_MODEL = {"chat": "qwen3.8-flash-next", "asr": "qwen3-asr-1.7b", "embedding": "embeddinggemma-2",
                  "image": "minimax-h3-image", "tts": "qwen3-tts", "rerank": "qwen3-reranker-4b",
-                 "decision": "elephant-1"}
-KINDS = ("chat", "image", "video", "asr", "tts", "embedding", "rerank", "decision")
+                 "decision": "elephant-1", "separation": "bs-roformer-leap-xe"}
+KINDS = ("chat", "image", "video", "asr", "tts", "separation", "embedding", "rerank", "decision")
 # The model card's sampling ("Best Practices") per thinking state, as Strata's MODEL_CARD_SAMPLING["qwen4exp"]
 # (terminal/serve/server_parts/http_api.py) has it. Strata decodes a Flash-Next request without any sampling field
 # greedily (upstream d35353903), so chat sends the set for the request's thinking state; the caller's values win.
@@ -97,14 +97,16 @@ mcp = MCPServer(
         "Tools backed by the user's own models on a Mac Studio: chat models, web search and page fetching, image "
         "generation and editing (MiniMax-H3 up to 4096x4096; Qwen-Image 2.1 for text in images, masks and transparent "
         "PNGs), video with synchronized sound (up to 15 s per render; longer by continuing with extend_video), "
-        "speech-to-text, text-to-speech (speak), text embeddings, reranking, decision probabilities (decide) and file "
+        "speech-to-text, text-to-speech (speak), vocal separation (separate_vocals: vocals and accompaniment of a "
+        "song), text embeddings, reranking, decision probabilities (decide) and file "
         "inspection. Files the user attached "
         "in this chat are used automatically when a file argument is left empty (list_attachments shows them). "
         "Videos take minutes and use the GPU exclusively: agree on the content, length and quality with the user, "
         "tell them the expected time, then call the tool once. Model arguments may be left empty for the default; "
         "list_models shows what is available right now. "
         "Showing media in the chat (Open WebUI renders only these forms; anything else appears as raw HTML text): "
-        "images as markdown ![image](URL). Speech from speak is saved in the chat as /api/v1/files/<id>/content: call "
+        "images as markdown ![image](URL). Audio from speak and separate_vocals is saved in the chat as "
+        "/api/v1/files/<id>/content: call "
         "display_file with that path when you have that tool (a playable card; then do not repeat the file in your "
         "reply), otherwise write the line <div><audio>URL</audio></div>. Videos (this server's /media/... .mp4 links, "
         "which display_file cannot open): write the line <div><video>URL</video></div>. Each such line stands alone, "
@@ -158,7 +160,7 @@ def kind_of(m):
     if "decisions" in outs or mid.startswith("drex"):
         return "decision"
     if "audio" in outs:
-        return "tts"
+        return "separation" if ins == ["audio"] else "tts"
     if "video" in outs or "-video" in mid:
         return "video"
     if "image" in outs or "-image" in mid:
@@ -396,6 +398,7 @@ async def list_models() -> str:
         note = {"chat": f"tool: chat; HTTP API: {CHAT_ENDPOINTS}", "image": "tools: generate_image, edit_image",
                 "video": "tools: generate_video, extend_video (choose quality, not a model id)",
                 "asr": "tool: transcribe", "tts": "tool: speak; HTTP API: /v1/audio/speech",
+                "separation": "tool: separate_vocals; HTTP API: /v1/audio/separations",
                 "embedding": "tool: embed", "rerank": "tool: rerank; HTTP API: /v1/rerank",
                 "decision": "tool: decide; HTTP API: /v1/decisions (OpenAI) and /v1/systemone"}[kind]
         lines.append(f"{kind} ({note}; default {DEFAULT_MODEL.get(kind, '-')}):")
@@ -768,6 +771,57 @@ async def transcribe(audio: str = "", language: str = "", timestamps: bool = Fal
     if timestamps and d.get("segments"):
         return "\n".join(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text'].strip()}" for s in d["segments"])
     return d.get("text", "")
+
+
+@mcp.tool()
+@friendly
+async def separate_vocals(audio: str = "", stems: Literal["both", "vocals", "instrumental"] = "both",
+                          model: str = "", ctx: Context = None) -> list:
+    """Split a song into its vocals and its accompaniment (instrumental / karaoke track). BS-RoFormer Leap Xe, the
+    best openly downloadable single vocal model (MVSEP multisong SDR: vocals 11.8 dB, instrumental 18.1 dB); a
+    4-minute song takes about 12 s (15-22x real time), up to 60 minutes of audio. Takes audio or the soundtrack of a
+    video; returns MP3s (192 kbit/s, 44.1 kHz, the input's channel count).
+
+    Args:
+        audio: "" = the newest audio or video attachment in this chat, "att:N", or a URL / data: URL
+        stems: "both" (default), "vocals" (a cappella) or "instrumental" (accompaniment)
+        model: a separation model id from list_models; empty = bs-roformer-leap-xe
+    """
+    try:
+        data, name, _ = await resolve_input(audio, ctx, "audio", "audio")
+    except ToolInputError:
+        if audio:
+            raise
+        data, name, _ = await resolve_input("", ctx, "video", "audio")
+    form = {"model": await pick_model("separation", model), "stems": stems, "output_format": "mp3",
+            "bitrate": "192", "response_format": "json"}
+    async with httpx.AsyncClient(timeout=3600) as c:
+        r = await c.post(f"{LSW}/v1/audio/separations", data=form, files={"file": (name or "audio", data)},
+                         headers=AUTH)
+    if r.status_code != 200:
+        return [f"Error: separation failed (HTTP {r.status_code}): {r.text[:300]}"]
+    d = r.json()
+    base = Path(name or "audio").stem[:60] or "audio"
+    label = {"vocals": "Vocals", "instrumental": "Instrumental (accompaniment)"}
+    out, lines = [], []
+    for stem, item in d["stems"].items():
+        mp3 = base64.b64decode(item["data"])
+        url = await owui_upload(ctx, mp3, f"{base}-{stem}.mp3", "audio/mpeg")
+        if url:
+            lines.append(f"{label.get(stem, stem)}: {url}")
+        else:
+            out.append(Audio(data=mp3, format="mpeg"))
+            lines.append(f"{label.get(stem, stem)}: attached above as audio")
+    head = (f"Separated {d['duration']:.0f} s of audio in {d['processing_seconds']:.0f} s ({d['model']}, MP3):\n"
+            + "\n".join(lines))
+    if any(l.endswith("/content") for l in lines):
+        head += ("\nTo let the user play them, call display_file once per file path above (Open WebUI's built-in "
+                 "tool: a playable card; then do not repeat the files in your reply). If you have no display_file "
+                 "tool, put one line per file in your reply, each alone with a blank line before and after it: "
+                 "<div><audio>URL</audio></div>\nNever write <audio controls src=...>: Open WebUI ignores the src "
+                 "attribute and shows the tag as raw text.")
+    out.append(head)
+    return out
 
 
 @mcp.tool()

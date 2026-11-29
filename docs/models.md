@@ -20,7 +20,7 @@
 
 - 每个入口声明 `capacities.gpu`（实测 wired 峰值 + 余量）。新请求的模型放不下时，llama-swap 卸下“损失最小”的一组模型
   （`evict_cost` 之和最小）再加载；卸载前等在途请求结束。
-- `evict_cost`：Flash-Next 100、Flash-Next Uncensored 50、`hy4-flash`／`inkling-2-mini`／ASR／TTS／`fish-drama-3`／PE 扩写器 10、其余 0（图片 `-pe` 为 1）。
+- `evict_cost`：Flash-Next 100、Flash-Next Uncensored 50、`hy4-flash`／`inkling-2-mini`／ASR／TTS／人声分离／`fish-drama-3`／PE 扩写器 10、其余 0（图片 `-pe` 为 1）。
   所以位置不够时先卸图片、嵌入、重排、决策，聊天模型最后才卸。
 - **独占入口**（`minimax-h3-video`、`fish-drama-3`）预约等于整个池：加载时卸下所有其他入口（常驻嵌入除外）。
 - `ttl`：空闲多久后自动卸下。Flash-Next 与常驻嵌入不卸；嵌入／重排／决策 1800 s；多数其他入口 600 s；PE 扩写器 300 s；视频 120 s。
@@ -51,6 +51,7 @@
 | `drex-v1.5` | 决策，9B | llama.cpp（nace-ai 分支） | Q8_0，KV F16 | 12,000 | +11,028 MiB | 按需 | 是 |
 | `qwen3-asr-1.7b` **（默认 ASR）** | 语音转写，词级时间戳 | mlx-audio fork | W8A16（8 位权重） | 6,500 | +4,599 MiB（含对齐器） | 按需 | 是 |
 | `whisper-large-v3` | 多语种转写 | mlx-whisper fork | 解码器 W8A16，编码器 FP16 | 4,500 | +3,198 MiB | 按需 | 是 |
+| `bs-roformer-leap-xe` | 人声分离（人声／伴奏），`/v1/audio/separations` | MLX 移植 | 权重 FP32 存储；transformer FP16 计算，其余 FP32（TF32 关） | 5,500 | +4,770 MiB（1–30 分钟音频，与长度无关） | 按需 | 是 |
 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | 音频与音乐理解，单路 16K | mlx-audio | BF16，KV BF16 | 各 22,000 | +18,700–18,744 MiB（600 秒音频） | 按需 | **否** |
 | `qwen3-tts`／`-clone`／`-design` | 语音合成 | mlx-audio fork | W8A16（group 32），BF16 激活 | 6,500／7,000／6,500 | +3,554／+4,876／+3,853 MiB（8 位，16 句） | 按需 | 是 |
 | `indextts-2.5` | 五语参考音频克隆与情绪控制 | Swift MLX | FP16，w2v-BERT FP32 | 10,500 | +4,629 MiB（15 秒参考，0.5 倍速） | 按需 | 是（容量） |
@@ -84,6 +85,7 @@
 | + `flux-3-image-klein` | 79,500 | 可以（实测与 Flash-Next 同驻并完成 1024² HTTP 编辑） |
 | + `qwen3-asr-1.7b` 或 `whisper-large-v3` | 76,000／74,000 | 可以 |
 | + `qwen3-tts` | 76,000 | 可以（实测 1449 字合成 + 11.6 万 token 提示同时计算） |
+| + `bs-roformer-leap-xe` | 75,000 | 可以（还能再加一个 ≤ 7,000 的 ASR／TTS） |
 | + `qwen3-asr-1.7b` + `whisper-large-v3` | 80,500 | 可以 |
 | + `whisper-large-v3` + `qwen3-tts` | 80,500 | 可以 |
 | + `qwen3-asr-1.7b` + `qwen3-tts` | 82,500 | **不行**（超 468），后加载的会卸下前一个 |
@@ -175,6 +177,7 @@
 | `whisper-large-v3` | 11.3 分钟英文 19.1 s（约 35 倍实时）；decode 230 tok/s | 11-18，进程内 |
 | `qwen3-tts`／`-clone`／`-design` | 首段音频 0.08–0.14 s；实时率 0.17／0.18／0.17（约 5.5–6 倍实时） | 11-23，8 位，进程内 |
 | `fish-drama-3` | 首段 0.17–0.20 s；实时率 0.37（约 2.6 倍实时）；加载约 2 s | 11-23 |
+| `bs-roformer-leap-xe` | 1 分钟歌 4.0 s（15 倍实时）；10 分钟 27.6 s（21.7 倍）；30 分钟 80 s（22.5 倍）；加载 0.02 s | 11-29，服务直测 |
 
 ### 嵌入、重排、决策
 

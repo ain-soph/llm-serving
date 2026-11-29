@@ -253,15 +253,50 @@ curl -s http://127.0.0.1:8080/v1/audio/speech -H "Authorization: Bearer $KEY" -H
 
 MCP `speak` 也接受 `reference_audio` / `reference_text` 列表（每项 `att:N`、URL 或 data URL），原样转发。
 
+## 人声分离（`POST /v1/audio/separations`，2026-11-29）
+
+`bs-roformer-leap-xe`（BS-Roformer Leap Xe，MVSEP 公开可下载单模型第一）把歌曲分成人声和伴奏（伴奏 = 混音 − 人声）。
+llama-swap 没有这个路由，由网关改写到该入口；按需加载（0.02 s），与 Flash-Next 同驻。一首 4 分钟的歌约 12 s（15–22 倍实时），最长 60 分钟、上传 ≤ 512 MB。
+详细数字见 `reports/bs-roformer.md`（私有）与 `docs/models.md`。
+
+multipart/form-data 字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `file` | 必填：ffmpeg 能读的任何音频或视频（取音轨）；输出 44.1 kHz，声道数同输入（单声道保持单声道，> 2 声道下混为立体声） |
+| `stems` | `both`（默认）、`vocals`、`instrumental` |
+| `output_format` | `flac`（默认，16 位）、`wav`（16 位）、`mp3`；别名 `format` |
+| `bitrate` | 仅 mp3：64–320 kbit/s，默认 320 |
+| `response_format` | `json`：单轨也返回 JSON |
+| `model` | 可省略；给了必须是 `bs-roformer-leap-xe` |
+
+单轨直接返回音频文件（`Content-Type` audio/flac / audio/wav / audio/mpeg）；`both` 返回 JSON：
+`{"object": "audio.separation", "model", "sample_rate", "channels", "duration", "processing_seconds", "stems": {"vocals": {"format", "content_type", "data"}, "instrumental": {...}}}`，
+`data` 为 base64。响应头 `X-Audio-Duration`、`X-Processing-Seconds`。
+
+```sh
+# 只要伴奏（卡拉 OK），flac
+curl -s http://127.0.0.1:8080/v1/audio/separations -H "Authorization: Bearer $KEY" \
+  -F file=@song.mp3 -F stems=instrumental -o instrumental.flac
+# 两轨 mp3（JSON），解出文件
+curl -s http://127.0.0.1:8080/v1/audio/separations -H "Authorization: Bearer $KEY" \
+  -F file=@song.m4a -F output_format=mp3 -F bitrate=192 \
+  | python3 -c 'import json,sys,base64; d=json.load(sys.stdin); [open(k+".mp3","wb").write(base64.b64decode(v["data"])) for k,v in d["stems"].items()]'
+```
+
+MCP 工具 `separate_vocals(audio="", stems="both")`：`audio` 留空 = 对话里最新的音频（没有则最新视频）附件，或 `att:N`、URL、data URL；
+返回 MP3（192 kbit/s）。在 Open WebUI 里存进对话文件库并用 `display_file` 显示为播放卡片，其他客户端内联音频。
+
 ## MCP 服务（`clients/mcp/server.py`）
 
 把本机模型包装成 MCP 工具（streamable HTTP，`/mcp`，Bearer 令牌）。工具：`list_models`、`chat`、`web_search`、`fetch_url`、
-`generate_image`／`edit_image`、`generate_video`／`extend_video`／`get_video`、`transcribe`、`speak`、`embed`、`rerank`、`decide`、
+`generate_image`／`edit_image`、`generate_video`／`extend_video`／`get_video`、`transcribe`、`separate_vocals`、`speak`、`embed`、`rerank`、`decide`、
 `list_attachments`、`inspect_file`、`server_status`。
 
 | 工具 | 后端 | 默认 |
 | --- | --- | --- |
 | `speak` | `/v1/audio/speech` | `qwen3-tts`、`vivian`；`-design` 用 `instructions` 描述音色（粤语用它）；`-clone` 用参考音频 + 文字稿；`fish-drama-3` 可给参考音频 / 文字稿列表（多说话人，见上节） |
+| `separate_vocals` | `/v1/audio/separations` | `bs-roformer-leap-xe`；`stems` = both／vocals／instrumental，返回 MP3（见上节） |
 | `rerank` | `/v1/rerank` | `qwen3-reranker-4b`，返回按分数排序的 `[{index, score, text}]` |
 | `decide` | `/v1/decisions`（或 SystemOne） | `elephant-1`（能与聊天模型共存）；`joey-1`（2B，最快，也能共存，16K token 约 0.95 s）；`mammoth-1` 会卸下聊天模型 |
 | `generate_image`／`edit_image` | `/v1/images/*` | `prompt_enhance`、`background=transparent` 只对 `qwen-image-*` 生效，返回 `revised_prompt` |

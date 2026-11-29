@@ -245,7 +245,7 @@
   和客户端 IP（`X-Forwarded-For` / `X-Real-IP`）。
 - 能力不匹配要显式拒绝：文本模型会静默忽略不认识的字段（Drex 忽略 `images`），所以翻译服务按 llama-swap 登记的
   `capabilities.in` 判断能否带图，而不是把请求转过去碰运气。
-- llama-swap 不认识的接口（`/v1/decisions`、`/v1/videos`）由网关路由；它认识的（`/v1/systemone`、`/v1/rerank`）直接按
+- llama-swap 不认识的接口（`/v1/decisions`、`/v1/videos`、`/v1/audio/separations`）由网关路由；它认识的（`/v1/systemone`、`/v1/rerank`）直接按
   `model` 路由，新模型只需登记 `capabilities`。
 
 ### 脚本

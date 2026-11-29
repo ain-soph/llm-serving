@@ -1,0 +1,29 @@
+# Vocal separation (agent bsroformer, 2026-11-29). Report: ~/llm-serving/reports/bs-roformer.md.
+# BS-RoFormer Leap Xe (unwa, huggingface pcunwa/BS-Roformer-Leap Xe/bs_leap_xe_voc.ckpt; 66.8 M parameters): the best
+# openly downloadable single vocal model on the MVSEP multisong leaderboard (vocals SDR 11.79, instrumental 18.10).
+# Runs on our MLX port ~/llm-serving/services/audio/bs-roformer/ (bs_roformer_mlx.py + server.py), weights converted by
+# convert.py to ~/models/bs-roformer-leap-xe/mlx (FP32 safetensors). Same chunking as the official MSST demix
+# (20 s chunks, overlap 2, linear fades); instrumental = mixture - vocals.
+# HTTP: POST /v1/audio/separations (multipart: file, stems both|vocals|instrumental, output_format flac|wav|mp3).
+# llama-swap has no route for that path: the gateway (platform/gateway/Caddyfile) rewrites it to
+# /upstream/bs-roformer-leap-xe/v1/audio/separations, which loads this entry like any other request.
+models:
+  "bs-roformer-leap-xe":
+    name: "BS-RoFormer Leap Xe (vocal separation)"
+    description: "Vocals / instrumental separation of songs, 44.1 kHz; POST /v1/audio/separations"
+    capabilities:
+      in: [audio]
+      out: [audio]
+      disableAuto: true
+    concurrencyLimit: 4
+    env:
+      - "MLX_ENABLE_TF32=0"
+    cmd: >
+      ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model bs-roformer-leap-xe -- ${env.LLM_SERVING}/.venv/bin/python
+      ${env.LLM_SERVING}/services/audio/bs-roformer/server.py --port ${PORT} --model-id bs-roformer-leap-xe
+      --model ${env.LLM_MODELS}/bs-roformer-leap-xe/mlx --dtype float16 --head-dtype float32 --batch 1 --cache-limit-mb 4096
+    checkEndpoint: /health
+    ttl: 600
+    capacities:
+      gpu: 5500             # measured wired peak +4770 MiB (2026-11-29: 1-30 min inputs, MLX cache limit 4096 MB) + margin
+    evict_cost: 10

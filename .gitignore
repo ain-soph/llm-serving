@@ -76,6 +76,11 @@
 !/services/asr/whisper/server.py
 !/services/audio/
 /services/audio/*
+!/services/audio/bs-roformer/
+/services/audio/bs-roformer/*
+!/services/audio/bs-roformer/bs_roformer_mlx.py
+!/services/audio/bs-roformer/convert.py
+!/services/audio/bs-roformer/server.py
 !/services/audio/moss/
 /services/audio/moss/*
 !/services/audio/moss/server.py

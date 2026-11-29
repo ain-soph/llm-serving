@@ -43,7 +43,8 @@
     "moss-audio-8b-thinking",
     "moss-music-8b-instruct",
     "moss-music-8b-thinking",
-    "indextts-2.5-mlx"
+    "indextts-2.5-mlx",
+    "bs-roformer-leap-xe/mlx"
   ],
   "files": [
     "strata-mtp/mtp-q2_0.gguf",
@@ -153,6 +154,8 @@
     "indextts-2.5-mlx/bigvgan.safetensors",
     "indextts-2.5-mlx/model.safetensors",
     "indextts-2.5-mlx/multilingual_zh_ja_yue_char_del.tiktoken",
-    "indextts-2.5-mlx/LICENSE"
+    "indextts-2.5-mlx/LICENSE",
+    "bs-roformer-leap-xe/mlx/config.json",
+    "bs-roformer-leap-xe/mlx/model.safetensors"
   ]
 }

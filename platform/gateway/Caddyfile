@@ -17,6 +17,9 @@
 # not an access log. One JSON line per request (status, duration, client_ip, headers with Authorization/Cookie redacted)
 # goes to logs/access.log; before 2026-11-24 the gateway had no access log at all (SWAG's nginx access.log on the Mac
 # mini only sees the requests that come through the public domain).
+# Vocal separation (2026-11-29): llama-swap has no route for /v1/audio/separations, so the gateway rewrites it to
+# /upstream/bs-roformer-leap-xe/v1/audio/separations (conf.d/separation.yaml); /upstream checks the API key and loads
+# the model like any other request. Rollback: .backup/platform/gateway/Caddyfile.20261129-separation.
 {
 	admin off
 	auto_https off
@@ -80,8 +83,15 @@
 	@decisions {
 		path /v1/decisions
 	}
+	@separations {
+		path /v1/audio/separations
+	}
 	handle @decisions {
 		import decisions
+	}
+	handle @separations {
+		rewrite * /upstream/bs-roformer-leap-xe{uri}
+		import upstream
 	}
 	handle @video_render {
 		rewrite * /upstream/minimax-h3-video{uri}
