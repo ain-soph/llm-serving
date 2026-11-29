@@ -6,6 +6,10 @@
 # delivery cues inline ("[whispers] ...", "[laughs]"), `<|speaker:N|>` switches speakers; `voice` zh / en = built-in
 # prompt voices (services/tts/voices), OpenAI names or none = the model picks a voice (varies with the seed);
 # ref_audio + ref_text clone a voice; `instructions` is refused (400). 44.1 kHz output (pcm resampled to 24 kHz).
+# Several references (2026-11-29): ref_audio / ref_text arrays of equal length, each transcript prefixed with
+# `<|speaker:k|>` (or ref_speaker) to give that clip to speaker k; `voice` may be an array of built-in names (entry i
+# = speaker i). Limits 1-180 s per clip, 60 min in all, 256 clips (measured: codec +0.10 GB per clip second, prompt
+# +0.13 GB/min, first audio 133 s at 60 min; server.py DRAMA_REF_*, reports/tts.md).
 # Correctness: the official reference implementation (SGLang-Omni) runs on CUDA only, so this port is checked by ASR
 # read-back (qwen3-asr) of the 16 tts/eval sentences, not against official outputs.
 # Capacity: EXCLUSIVE by choice (the whole pool): ~40 GB of weights cannot sit beside Flash-Next (71000), and a long

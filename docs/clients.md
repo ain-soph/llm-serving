@@ -222,6 +222,37 @@ curl -s http://127.0.0.1:8080/v1/images/edits -H "Authorization: Bearer $KEY" -F
 **哪些客户端能用**：Open WebUI、LobeChat、OpenClaw 的出图界面都只发 prompt / size（编辑时发图），**传不了 `control_image`**，在它们里面照常出图，不受影响。
 要用 ControlNet，用上面的脚本 / curl 或自己的 OpenAI SDK 调用（`extra_body={"control_image": ...}`）。MCP `generate_image` / `edit_image` 目前也不转发这个字段（要用需在 `clients/mcp/server.py` 加参数，未做）。
 
+## Fish Audio Drama 3：多段参考音频（2026-11-29）
+
+`fish-drama-3`（独占入口，加载时卸下聊天模型）的 `POST /v1/audio/speech` 除了单段 `ref_audio` + `ref_text`，还接受**数组**：
+每段参考一个文字稿，数量必须相同。文字稿以 `<|speaker:k|>` 开头就把这段声音给说话人 k（0–15），正文里用同样的标签切换；
+不带标签的参考都算说话人 0（同一个人给几段素材也可以）。这就是官方 Drama 3 的用法（fish-speech 客户端 `--reference_speaker`：
+由标签决定角色，参考的顺序无关）。单段参考、内置音色、不给参考的请求与以前逐字节相同。
+
+| 字段 | 说明 |
+| --- | --- |
+| `ref_audio` | base64 / data URL（ffmpeg 能读的格式都行），或它们的数组 |
+| `ref_text` | 对应的准确文字稿；数组时与 `ref_audio` 等长，可带 `<|speaker:k|>` 前缀 |
+| `ref_speaker` | 可选：整数或整数数组（0–15），等于给文字稿加 `<|speaker:k|>` 前缀（文字稿已有不同标签则 400） |
+| `voice` | 也可以是内置音色数组，如 `["en", "zh"]`：第 i 个是说话人 i |
+
+限制（实测定，依据见 `services/tts/server.py` 的 `DRAMA_REF_*` 注释和 `reports/tts.md` Drama 3 节）：每段 **1–180 s**，合计 **≤ 60 min**，
+最多 256 段；超出、数量不一致、坏 base64 / 不能解码、标签越界都返回 400。**效果建议**：每个声音 10–30 s 干净录音就够
+（fish-speech 的说法），44.1 kHz 以上更好（输出带宽跟随参考）；参考越长首次越慢（合计 10 min 首段约 16 s，60 min 约 133 s），
+同一组参考再次请求走模型缓存（最近 4 组），首段 0.2–0.8 s。实测 3 段参考（两男一女）时，按标签单人生成 12 次里 11 次音色归属正确，
+1 次把两个男声弄混（模型本身的随机性，换 seed 即可）；声音差别越大越稳。
+
+```sh
+a=$(base64 -i anna.wav); b=$(base64 -i ben.wav)
+curl -s http://127.0.0.1:8080/v1/audio/speech -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -o scene.mp3 -d "{
+  \"model\": \"fish-drama-3\",
+  \"input\": \"<|speaker:0|> Are you coming? <|speaker:1|> [sighs] Give me a minute.\",
+  \"ref_audio\": [\"$a\", \"$b\"],
+  \"ref_text\": [\"<|speaker:0|> Transcript of Anna's clip.\", \"<|speaker:1|> Transcript of Ben's clip.\"]}"
+```
+
+MCP `speak` 也接受 `reference_audio` / `reference_text` 列表（每项 `att:N`、URL 或 data URL），原样转发。
+
 ## MCP 服务（`clients/mcp/server.py`）
 
 把本机模型包装成 MCP 工具（streamable HTTP，`/mcp`，Bearer 令牌）。工具：`list_models`、`chat`、`web_search`、`fetch_url`、
@@ -230,7 +261,7 @@ curl -s http://127.0.0.1:8080/v1/images/edits -H "Authorization: Bearer $KEY" -F
 
 | 工具 | 后端 | 默认 |
 | --- | --- | --- |
-| `speak` | `/v1/audio/speech` | `qwen3-tts`、`vivian`；`-design` 用 `instructions` 描述音色（粤语用它）；`-clone` 用参考音频 + 文字稿 |
+| `speak` | `/v1/audio/speech` | `qwen3-tts`、`vivian`；`-design` 用 `instructions` 描述音色（粤语用它）；`-clone` 用参考音频 + 文字稿；`fish-drama-3` 可给参考音频 / 文字稿列表（多说话人，见上节） |
 | `rerank` | `/v1/rerank` | `qwen3-reranker-4b`，返回按分数排序的 `[{index, score, text}]` |
 | `decide` | `/v1/decisions`（或 SystemOne） | `elephant-1`（能与聊天模型共存）；`joey-1`（2B，最快，也能共存，16K token 约 0.95 s）；`mammoth-1` 会卸下聊天模型 |
 | `generate_image`／`edit_image` | `/v1/images/*` | `prompt_enhance`、`background=transparent` 只对 `qwen-image-*` 生效，返回 `revised_prompt` |

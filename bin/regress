@@ -283,6 +283,12 @@ def cases():
     # SKIPped; its golden output is kept (evals/golden/tts-cosyvoice3/NOTE) in case the entry comes back.
     # Fish Audio Drama 3 (2026-11-23): exclusive entry (unloads Flash-Next), seeded sampling, built-in en voice
     out.append(case("tts-fish-drama-3", "tts", "fish-drama-3", {**sampled, "voice": "en"}, order=3))
+    # Drama 3 multi-reference (2026-11-29): the two built-in prompt clips as speakers 0 / 1 of a dialogue
+    out.append(case("tts-fish-drama-3-multiref", "tts", "fish-drama-3", {
+        **sampled, "input": "<|speaker:0|> Are you coming with us tonight? <|speaker:1|> 等我一下，我马上就来。",
+        "ref_files": ["services/tts/voices/en.wav", "services/tts/voices/zh.wav"],
+        "ref_text": ["<|speaker:0|> We asked over twenty different people, and they all said it was his.",
+                     "<|speaker:1|> 希望你以后能够做的比我还好呦。"]}, order=3))
     out.append(case("tts-cosyvoice3", "tts", "cosyvoice3", {**tts, "voice": "zh", "input": "回归检查：今天天气很好。"}))
     img = {"prompt": "A red apple on a wooden table, soft daylight", "size": "512x512", "seed": 11}
     out.append(case("image-qwen-image-2.1-turbo", "image", "qwen-image-2.1-turbo", img, order=1))
@@ -397,6 +403,8 @@ def run_case(c):
     if k == "tts":
         if "ref_file" in b:
             b["ref_audio"] = base64.b64encode((ASR / b.pop("ref_file")).read_bytes()).decode()
+        if "ref_files" in b:   # several references (Drama 3), paths relative to the checkout
+            b["ref_audio"] = [base64.b64encode((ROOT / f).read_bytes()).decode() for f in b.pop("ref_files")]
         code, raw, dt = post("/v1/audio/speech", {"model": m, **b})
         return (raw if code == 200 else None), code, dt, raw
     if k in ("image", "smoke"):

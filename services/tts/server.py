@@ -25,6 +25,11 @@ Fish Audio Drama 3 (config.json model_type fish_drama3, mlx-audio fish_drama3, 2
   voice (it varies with the seed). Delivery cues go inline in the text ("[whispers]", "[laughs]"); `instructions`
   is refused. `<|speaker:N|>` tags (0-15) switch speakers. Native rate 44.1 kHz (wav / mp3 / ...); pcm is
   resampled to 24 kHz as OpenAI defines it.
+  Several references (2026-11-29): `ref_audio` and `ref_text` may be arrays of the same length (one transcript per
+  clip). A transcript starting with `<|speaker:k|>` (or `ref_speaker`: an int / an array of ints 0-15, written as
+  that prefix) gives the clip to speaker k; untagged clips are speaker 0, so several clips of one voice also work.
+  This is the official Drama 3 usage (fish-speech `--reference_speaker`: tags decide the role, order does not
+  matter). `voice` may also be an array of built-in names: entry i becomes speaker i. Limits: DRAMA_REF_* below.
 
 Audio is streamed as it is generated (chunked transfer; pcm = 24 kHz mono s16le). Long input is split into
 paragraphs and sentences of at most --max-chars characters, generated one after another; each piece stops after
@@ -68,6 +73,22 @@ OPENAI_VOICES = {"alloy": "vivian", "coral": "vivian", "marin": "vivian", "nova"
                  "ballad": "aiden", "cedar": "aiden", "onyx": "uncle_fu"}
 LANGUAGES = {"zh": "chinese", "en": "english", "de": "german", "it": "italian", "pt": "portuguese", "es": "spanish",
              "ja": "japanese", "ko": "korean", "fr": "french", "ru": "russian"}
+# Drama 3 reference limits (2026-11-29, measured in-process on the 8-bit model, exclusive lock; reports/tts.md,
+# services/tts/eval/out/multiref-1129). Weights take 42.5 GB; the exclusive pool is 82032 MiB (86 GB).
+# - One clip is encoded by the codec in one call: +0.10 GB per second of audio (60 s +6.1 GB, 180 s +18.3 GB,
+#   300 s +30.5 GB). Clips are encoded one after another, so this bounds a clip, not the total.
+# - The prompt (21.5 frames/s, far below the 262144-position context) costs +1.2 GB + 0.13 GB per minute while it
+#   is generated (90 min: +13.2 GB), and each of the 4 voices the model caches keeps 0.068 GB per minute.
+# - The first call's prefill grows faster than linearly: first audio after 16 s (10 min), 49 s (30 min), 133 s
+#   (60 min), 263 s (90 min), encoding included; a repeated voice is cached (first audio 0.2-0.8 s). SWAG gives
+#   /v1/ 240 s between reads and the server sends nothing before the first audio.
+# Worst case at these limits: a 180 s clip encoding (+18.3) next to three cached 60-min voices (+12.2) = 73 GB,
+# 13 GB under the pool; 60 min stays under the 240 s proxy timeout. 10-30 s per voice is what fish-speech
+# recommends and is enough; longer references only slow the first call.
+DRAMA_REF_MIN_S = 1.0
+DRAMA_REF_MAX_S = 180.0
+DRAMA_REF_TOTAL_S = 3600.0
+DRAMA_REF_MAX_COUNT = 256   # only bounds the ffmpeg decodes per request; the total duration bounds memory and time
 
 
 class BadRequest(Exception):
@@ -249,18 +270,16 @@ class Engine:
         opts["pieces"] = [text.strip()]  # the model chunks long text itself, keeping one voice
         opts["ref_audio"] = opts["ref_text"] = None
         if req.get("ref_audio"):
-            ref, ref_text = req["ref_audio"], (req.get("ref_text") or "").strip()
-            if not ref_text:
-                raise BadRequest("ref_audio needs its exact transcript in ref_text")
-            if ref.startswith("data:"):
-                ref = ref.split(",", 1)[1]
-            try:
-                audio = decode_audio(base64.b64decode(ref, validate=False), self.sr)
-            except ValueError:
-                raise BadRequest("ref_audio is not valid base64")
-            if not 1.0 <= len(audio) / self.sr <= 60.0:
-                raise BadRequest("ref_audio must be 1-60 s long")
-            opts["ref_audio"], opts["ref_text"] = audio, ref_text
+            opts["ref_audio"], opts["ref_text"] = self._drama_refs(req)
+        elif isinstance(req.get("voice"), list):
+            # one built-in voice per speaker: entry i is speaker i
+            names = [str(v or "").lower() for v in req["voice"]]
+            unknown = [v for v in names if v not in self.prompts]
+            if not names or unknown or len(names) > 16:
+                raise BadRequest(f"voice as an array takes 1-16 built-in voices ({', '.join(self.speakers) or 'none'})"
+                                 f", entry i = speaker i" + (f"; unknown: {unknown}" if unknown else ""))
+            opts["ref_audio"] = [self.prompts[v][0] for v in names]
+            opts["ref_text"] = [f"<|speaker:{i}|> {self.prompts[v][1]}" for i, v in enumerate(names)]
         else:
             voice = req.get("voice")
             if isinstance(voice, dict):
@@ -280,6 +299,61 @@ class Engine:
         if req.get("seed") is not None:
             opts["seed"] = int(req["seed"])
         return opts
+
+    def _drama_refs(self, req: dict):
+        """ref_audio / ref_text (/ ref_speaker) -> (audio, transcript), or lists of them when ref_audio is an array."""
+        from mlx_audio.tts.models.fish_drama3.chunking import SPEAKER_TAG, validate_text
+
+        refs, texts, speakers = req["ref_audio"], req.get("ref_text"), req.get("ref_speaker")
+        single = isinstance(refs, str)
+        if single:
+            refs = [refs]
+        if not isinstance(refs, list) or not all(isinstance(r, str) and r for r in refs):
+            raise BadRequest("ref_audio must be a base64 / data URL string or an array of them")
+        if not single and not 1 <= len(refs) <= DRAMA_REF_MAX_COUNT:
+            raise BadRequest(f"ref_audio takes at most {DRAMA_REF_MAX_COUNT} clips")
+        if texts is None or isinstance(texts, str):
+            texts = [texts]
+        if not isinstance(texts, list) or len(texts) != len(refs):
+            raise BadRequest(f"ref_audio has {len(refs)} clip(s) but ref_text has "
+                             f"{len(texts) if isinstance(texts, list) else 'no'} transcript(s); each clip needs its "
+                             "exact transcript")
+        if speakers is not None:
+            speakers = [speakers] if isinstance(speakers, int) else speakers
+            if (not isinstance(speakers, list) or len(speakers) != len(refs)
+                    or not all(type(k) is int and 0 <= k <= 15 for k in speakers)):
+                raise BadRequest("ref_speaker must be an int 0-15, or an array of them as long as ref_audio")
+        audios, out, total = [], [], 0.0
+        for i, (ref, text) in enumerate(zip(refs, texts)):
+            where = "ref_audio" if single else f"ref_audio[{i}]"
+            text = (text or "").strip() if isinstance(text, str) or text is None else None
+            if not text:
+                raise BadRequest(f"{where} needs its exact transcript in ref_text")
+            if speakers is not None:
+                tag = SPEAKER_TAG.match(text)
+                if tag and int(tag.group(1)) != speakers[i]:
+                    raise BadRequest(f"{where}: ref_text starts with {tag.group(0)} but ref_speaker is {speakers[i]}")
+                if not tag:
+                    text = f"<|speaker:{speakers[i]}|> {text}"
+            validate_text(text, "ref_text" if single else f"ref_text[{i}]")  # ValueError -> 400
+            if ref.startswith("data:"):
+                ref = ref.split(",", 1)[1]
+            try:
+                audio = decode_audio(base64.b64decode(ref, validate=False), self.sr)
+            except ValueError:
+                raise BadRequest(f"{where} is not valid base64")
+            except BadRequest as e:
+                raise BadRequest(f"{where}: {e}" if not single else str(e))
+            seconds = len(audio) / self.sr
+            if not DRAMA_REF_MIN_S <= seconds <= DRAMA_REF_MAX_S:
+                raise BadRequest(f"{where} must be {DRAMA_REF_MIN_S:g}-{DRAMA_REF_MAX_S:g} s long "
+                                 f"(got {seconds:.1f} s; 10-30 s per voice works well)")
+            total += seconds
+            if total > DRAMA_REF_TOTAL_S:
+                raise BadRequest(f"the references add up to more than {DRAMA_REF_TOTAL_S:g} s")
+            audios.append(audio)
+            out.append(text)
+        return (audios[0], out[0]) if single else (audios, out)
 
     def stream(self, opts: dict, out: "queue.Queue"):
         """Runs on the worker thread: puts float32 chunks, then None (or an Exception)."""

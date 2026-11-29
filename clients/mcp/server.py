@@ -811,7 +811,8 @@ async def owui_upload(ctx, data, name, ctype):
 @mcp.tool()
 @friendly
 async def speak(text: str, voice: str = "", instructions: str = "", model: str = "", speed: float = 1.0,
-                reference_audio: str = "", reference_text: str = "", ctx: Context = None) -> list:
+                reference_audio: str | list[str] = "", reference_text: str | list[str] = "",
+                ctx: Context = None) -> list:
     """Text to speech (Qwen3-TTS 1.7B: Chinese, English, Japanese, Korean, German, French, Russian, Italian,
     Spanish, Portuguese). Returns an MP3. ~4x faster than real time; long texts are fine.
 
@@ -823,6 +824,10 @@ async def speak(text: str, voice: str = "", instructions: str = "", model: str =
         - qwen3-tts-design: creates a new voice from a description in `instructions`, e.g. "a deep, warm male voice
           speaking fluent Cantonese" (for Cantonese use this model).
         - qwen3-tts-clone: copies the voice of `reference_audio` (3-20 s), which needs its exact `reference_text`.
+        - fish-drama-3 (if listed; unloads the chat model): expressive multi-speaker drama; cues inline
+          ("[whispers]", "[laughs]"), `<|speaker:N|>` switches speakers. Several voices: give lists of
+          reference_audio and reference_text (same length) and start each transcript with its speaker's tag, e.g.
+          ["<|speaker:0|> words of clip 1", "<|speaker:1|> words of clip 2"].
 
     Args:
         text: what to say
@@ -830,8 +835,9 @@ async def speak(text: str, voice: str = "", instructions: str = "", model: str =
         instructions: speaking style for qwen3-tts, or the voice description for qwen3-tts-design
         model: a tts model id from list_models; empty = qwen3-tts
         speed: 0.25-4.0
-        reference_audio: qwen3-tts-clone only: "att:N", a URL or data: URL of the voice to copy
-        reference_text: qwen3-tts-clone only: the exact words spoken in reference_audio
+        reference_audio: qwen3-tts-clone / fish-drama-3: "att:N", a URL or data: URL of the voice to copy;
+            fish-drama-3 also takes a list (one clip per voice)
+        reference_text: the exact words spoken in reference_audio (a list of the same length for a list)
     """
     model = await pick_model("tts", model)
     body = {"model": model, "input": text, "response_format": "mp3", "speed": max(0.25, min(4.0, speed))}
@@ -839,7 +845,14 @@ async def speak(text: str, voice: str = "", instructions: str = "", model: str =
         body["voice"] = voice
     if instructions:
         body["instructions"] = instructions
-    if reference_audio:
+    if isinstance(reference_audio, list):   # several references (fish-drama-3): one transcript each
+        texts = reference_text if isinstance(reference_text, list) else [reference_text]
+        if len(texts) != len(reference_audio):
+            raise ToolInputError("reference_text needs one transcript per reference_audio clip")
+        body["ref_audio"] = [data_url(d, t or "audio/wav") for d, _, t in [
+            await resolve_input(r, ctx, "audio", f"reference_audio[{i}]") for i, r in enumerate(reference_audio)]]
+        body["ref_text"] = texts
+    elif reference_audio:
         data, _, ctype = await resolve_input(reference_audio, ctx, "audio", "reference_audio")
         body["ref_audio"] = data_url(data, ctype or "audio/wav")
         body["ref_text"] = reference_text
