@@ -1,5 +1,6 @@
 # OpenMOSS audio understanding via the existing mlx-audio MOSS model, with original BF16 weights.
-# Capacity covers the measured 600 s / ~16K token peak with headroom for serving (docs/performance.md).
+# Context = the model's max_position_embeddings (40960, ~2,860 s of audio). Capacity covers the measured
+# full-context peak (40,791-token prompt from 2,850 s of audio: wired +22,957 MiB, 2026-11-29) plus margin.
 macros:
   "moss-cmd": >
     ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/audio/moss/server.py --port ${PORT}
@@ -10,9 +11,9 @@ models:
     description: "Speech, environmental sound and music understanding"
     cmd: ${moss-cmd} --model ${env.LLM_MODELS}/moss-audio-8b-instruct --model-id moss-audio-8b-instruct
     env: &moss-env ["MLX_ZERO_COPY_LOAD=1", "HF_HUB_OFFLINE=1"]
-    capabilities: &moss-caps {in: [text, audio], out: [text], context: 16384, disableAuto: true}
+    capabilities: &moss-caps {in: [text, audio], out: [text], context: 40960, disableAuto: true}
     checkEndpoint: /health
-    capacities: &moss-capacity {gpu: 22000}
+    capacities: &moss-capacity {gpu: 26000}
     evict_cost: 10
     ttl: 1800
 

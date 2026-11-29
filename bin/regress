@@ -269,6 +269,16 @@ def cases():
     for m, order in (("qwen3-asr-1.7b", 1), ("whisper-large-v3", 1)):
         out.append(case(f"asr-{m}", "asr", m, {"file": EN_WAV}, order=order))
         out.append(case(f"asrzh-{m}", "asr", m, {"file": ZH_WAV, "language": "zh"}, quick=False, order=order))
+    # MOSS audio understanding (2026-11-29): an audio part and a question with no sampling fields, so the default
+    # (greedy) path is what is compared; they unload Flash-Next (order 3). Thinking variants: full mode only.
+    for m, wav, q in (("moss-audio-8b-instruct", EN_WAV, "Transcribe the speech in English."),
+                      ("moss-audio-8b-thinking", EN_WAV, "Transcribe the speech in English."),
+                      ("moss-music-8b-instruct", "moss-music-8s.wav", "Describe the music in one sentence."),
+                      ("moss-music-8b-thinking", "moss-music-8s.wav", "Describe the music in one sentence.")):
+        data = base64.b64encode((ASR / wav).read_bytes()).decode()
+        out.append(case(f"chat-{m}", "chat", m, {"messages": [{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"format": "wav", "data": data}}, {"type": "text", "text": q}]}],
+            "max_tokens": 64}, quick=m.endswith("instruct"), order=3))
     tts = {"input": "Regression check: the quick brown fox jumps over the lazy dog.", "response_format": "wav",
            "seed": 7, "temperature": 0}
     # preset and design voices: seeded sampling, not temperature 0. Greedy decoding degenerated on this sentence (ran

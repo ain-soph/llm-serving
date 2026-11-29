@@ -41,7 +41,9 @@ response.raise_for_status()
 print(response.json()["choices"][0]["message"]["content"])
 ```
 
-单模型同一时刻执行一个请求。每请求合计最多 600 秒音频、16 段音频与 64 MiB JSON。输入和预留输出合计最多 16,384 token，输出最多 8,192 token。设置 `stream: true` 启用 SSE，`stream_options.include_usage: true` 在结尾返回 token 用量。默认 `temperature: 0`。
+上下文为模型上限 40,960 token（输入加输出），API 不再另设上限。音频约 12.5 token/秒，另加每 2 秒一个时间标记，30 秒窗口约 420 token，长音频约 14.3 token/秒，单请求最多约 2,860 秒音频（多段合计）。超过上下文的请求返回 400。JSON 最大 1 GiB，足够容纳最长音频的 48 kHz 双声道 16 位 WAV。
+
+`max_completion_tokens`（或 `max_tokens`）可取到上下文剩余量，不传时为 1,024 与剩余上下文中的较小值。采样字段均可选，只校验数学定义域：`temperature` ≥ 0（默认 0，即贪心）、`top_p` ∈ (0, 1]、`top_k` ≥ 0（0 为关闭）、`min_p` ∈ [0, 1]、`repetition_penalty` > 0 与 `repetition_context_size`。设置 `stream: true` 启用 SSE，`stream_options.include_usage: true` 在结尾返回 token 用量。
 
 ## 权重准备
 

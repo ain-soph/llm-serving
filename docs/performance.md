@@ -22,7 +22,7 @@
 | 决策 | `pplx-decider-flash` | MLX 移植 | 按层类：W8A8，down_proj／视觉塔 FP16；预量化存盘、零拷贝 | 短请求 23–47 ms；图片 0.17–0.51 s；2K／8K／32.6K token 0.20／0.82／5.64 s | wired 峰值 +8783 MiB（4096 MB 缓存）；只发文本时视觉塔不驻留 | 6.29 GB³ |
 | 决策 | `elephant-1` | MLX 移植 + 官方 OneJev | 按层类：W8A8，in_proj_z 用 8-bit 只量化权重；预量化存盘、零拷贝 | 短请求 0.078–0.084 s；16.3K token 3.16 s | wired 峰值 +8730 MiB | 11.07 GB⁵ |
 | 决策 | `mammoth-1` | 同上，27B | 按层类：W8A8，out_proj 用 8-bit 只量化权重；预量化存盘、零拷贝 | 短请求 0.20–0.21 s；16.3K token 8.9 s | wired 峰值 +27458 MiB（不能与聊天模型共存） | 29.69 GB⁵ |
-| 音频理解 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | mlx-audio | BF16，KV BF16 | prefill 1,597–1,757 tok/s（63–138 token）／3,811–4,417（约 16K），decode 42–50 tok/s | wired +18,700–18,744 MiB（600 秒、约 16K） | 18.105 GB／变体 |
+| 音频理解 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | mlx-audio | BF16，KV BF16 | prefill 1,597–1,757 tok/s（63–138 token）／3,811–4,417（约 16K），decode 42–50 tok/s（40.8K 时 36.5） | wired +22,957 MiB（2,850 秒、40,791 token） | 18.105 GB／变体 |
 | 语音合成 | `indextts-2.5` | Swift MLX | FP16；w2v-BERT FP32 | 短句热态约 1.99 s；34.66 s 输出耗时 17.98 s（RTF 0.52） | 压测 MLX 峰值 8,861 MiB，wired 增量 +4,629 MiB | 4.48 GB |
 | 语音合成 | `qwen3-tts`／`-clone`／`-design` | mlx-audio fork | 8 位权重（W8A16，group 32，预量化、零拷贝），BF16 激活 | 首段音频 0.08–0.14 s；实时率 0.17／0.18／0.17（进程内，BF16 0.21–0.22） | wired +3554／+4876／+3853 MiB（16 句） | 7.19 GB⁴ |
 | 决策 | `drex-v1.5` | nace-ai llama.cpp 分支（未改） | Q8_0 GGUF（官方发布），KV F16 | 短请求 120–270 ms；12.8K token 4.3 s | wired 峰值 +11.0 GiB（`-ub 512`；2048 时 +12.5） | 9.5 GB |

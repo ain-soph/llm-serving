@@ -26,13 +26,22 @@ from http_api import BadRequest, Handler as AudioHandler, Server
 
 LOG = logging.getLogger("moss")
 AUDIO_SPAN = "<|audio_bos|><|AUDIO|><|audio_eos|>"
-AUDIO_SECONDS = 600
 SAMPLE_RATE = 16000
-MAX_SAMPLES = AUDIO_SECONDS * SAMPLE_RATE
-MAX_AUDIO_PARTS = 16
-MAX_BODY = 64 * 1024 * 1024
-CONTEXT = 16384
-MAX_COMPLETION = 8192
+# The only limits are real ones (user 2026-11-29: no artificial API caps):
+# - CONTEXT: the language model's max_position_embeddings (40960), read from the checkpoint at startup.
+# - Audio: the encoder emits 12.5 tokens per second (100 mel frames/s, three stride-2 convolutions) plus
+#   time-marker digits, so more than CONTEXT / 12.5 seconds (~3277 s) per request can never fit the context;
+#   decoding stops there instead of holding hours of samples in memory. The exact token count is checked later.
+# - MAX_BODY: room for that much audio as base64 uncompressed 48 kHz stereo 16-bit WAV (~0.84 GiB).
+CONTEXT = 40960
+AUDIO_TOKENS_PER_SECOND = 12.5
+MAX_BODY = 1024 * 1024 * 1024
+DEFAULT_MAX_TOKENS = 1024
+DECODE_TIMEOUT = 600
+
+
+def max_audio_samples():
+    return math.ceil(CONTEXT / AUDIO_TOKENS_PER_SECOND) * SAMPLE_RATE
 
 
 def decode_audio(part, remaining_samples):
@@ -62,13 +71,16 @@ def decode_audio(part, remaining_samples):
                 "-t", str((remaining_samples + SAMPLE_RATE // 10) / SAMPLE_RATE),
                 "-f", "f32le", "pipe:1",
             ],
-            input=raw, capture_output=True, timeout=30, check=True,
+            input=raw, capture_output=True, timeout=DECODE_TIMEOUT, check=True,
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise BadRequest("could not decode audio") from exc
     samples = np.frombuffer(result.stdout, dtype="<f4")
     if len(samples) > remaining_samples:
-        raise BadRequest(f"audio duration exceeds {AUDIO_SECONDS} seconds per request")
+        raise BadRequest(
+            f"audio longer than {max_audio_samples() // SAMPLE_RATE} seconds per request cannot fit the "
+            f"{CONTEXT}-token context ({AUDIO_TOKENS_PER_SECOND} audio tokens per second)"
+        )
     if len(samples) < SAMPLE_RATE // 20 or not np.isfinite(samples).all():
         raise BadRequest("audio must contain at least 0.05 seconds of finite samples")
     return samples
@@ -78,7 +90,7 @@ def chat_input(messages):
     if not isinstance(messages, list) or not messages:
         raise BadRequest("messages must be a nonempty list")
     rendered, audio = [], []
-    remaining_samples = MAX_SAMPLES
+    remaining_samples = max_audio_samples()
     for message in messages:
         if not isinstance(message, dict) or message.get("role") not in ("system", "user", "assistant"):
             raise BadRequest("message role must be system, user or assistant")
@@ -98,8 +110,6 @@ def chat_input(messages):
                     raise BadRequest("supply audio as a separate content part")
                 parts.append(value)
             elif kind in ("input_audio", "audio_url") and role == "user":
-                if len(audio) >= MAX_AUDIO_PARTS:
-                    raise BadRequest(f"at most {MAX_AUDIO_PARTS} audio parts are allowed")
                 waveform = decode_audio(part, remaining_samples)
                 audio.append(waveform)
                 remaining_samples -= len(waveform)
@@ -113,17 +123,36 @@ def chat_input(messages):
 
 
 def generation_options(body):
-    max_tokens = body.get("max_completion_tokens", body.get("max_tokens", 1024))
-    if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_COMPLETION:
-        raise BadRequest(f"max_completion_tokens must be between 1 and {MAX_COMPLETION}")
+    """Sampling options; every field is optional and only its mathematical domain is checked. Without them the
+    request is greedy with up to DEFAULT_MAX_TOKENS tokens (fewer when the prompt leaves less context)."""
+    max_tokens = body.get("max_completion_tokens")
+    if max_tokens is None:
+        max_tokens = body.get("max_tokens")
+    if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+        raise BadRequest("max_completion_tokens must be a positive integer")
     options = {"max_tokens": max_tokens}
-    for key, low, high, default in (("temperature", 0, 2, 0), ("top_p", 0, 1, 1)):
+
+    def number(key, default, valid, domain):
+        value = body.get(key)
+        if value is None:
+            return default
+        if type(value) not in (float, int) or not math.isfinite(value) or not valid(value):
+            raise BadRequest(f"{key} must be {domain}")
+        return value
+
+    options["temperature"] = number("temperature", 0, lambda v: v >= 0, "a number >= 0")
+    options["top_p"] = number("top_p", 1, lambda v: 0 < v <= 1, "in (0, 1]")
+    options["min_p"] = number("min_p", 0, lambda v: 0 <= v <= 1, "in [0, 1]")
+    options["repetition_penalty"] = number("repetition_penalty", None, lambda v: v > 0, "a number > 0")
+    for key, default, low in (("top_k", 0, 0), ("repetition_context_size", 20, 1)):
         value = body.get(key, default)
-        if type(value) not in (float, int) or not low <= value <= high or not math.isfinite(value):
-            raise BadRequest(f"{key} must be between {low} and {high}")
+        if value is None:
+            value = default
+        if type(value) is not int or value < low:
+            raise BadRequest(f"{key} must be an integer >= {low}")
         options[key] = value
-    if body.get("top_p") == 0:
-        raise BadRequest("top_p must be greater than zero")
+    if options["repetition_penalty"] is None:
+        options["repetition_context_size"] = 0
     return options
 
 
@@ -137,7 +166,7 @@ def load_model(path):
     )
 
 
-def prepare(model, messages, audio, max_tokens):
+def prepare(model, messages, audio, options):
     processor = model._ensure_processor()
     prompt = processor.tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True,
@@ -147,8 +176,15 @@ def prepare(model, messages, audio, max_tokens):
     else:
         ids = mx.array(processor.tokenizer.encode(prompt, add_special_tokens=False), dtype=mx.int32)
         processed = ProcessorOutput(input_ids=ids, audio_input_mask=ids == model.config.audio_token_id)
-    if len(processed.input_ids) + max_tokens > CONTEXT:
-        raise BadRequest(f"prompt and max_completion_tokens exceed the {CONTEXT}-token context")
+    prompt_tokens = len(processed.input_ids)
+    if prompt_tokens >= CONTEXT:
+        raise BadRequest(f"the prompt has {prompt_tokens} tokens; the context holds {CONTEXT}")
+    if options["max_tokens"] is None:
+        options["max_tokens"] = min(DEFAULT_MAX_TOKENS, CONTEXT - prompt_tokens)
+    elif prompt_tokens + options["max_tokens"] > CONTEXT:
+        raise BadRequest(
+            f"prompt ({prompt_tokens} tokens) and max_completion_tokens exceed the {CONTEXT}-token context"
+        )
     return model._build_prompt_embeddings(processed)
 
 
@@ -160,8 +196,7 @@ def token_events(model, inputs, options):
     reason = "length"
     count = 0
     for token in model._generate_tokens(
-        *inputs[:3], **options, top_k=0, min_p=0, repetition_penalty=None,
-        repetition_context_size=0, prefill_step_size=1024,
+        *inputs[:3], **options, prefill_step_size=1024,
     ):
         if token == model.config.eos_token_id:
             reason = "stop"
@@ -196,7 +231,7 @@ class Handler(AudioHandler):
             length = int(self.headers.get("Content-Length", 0))
             if not 0 < length <= MAX_BODY:
                 self.close_connection = True
-                return self._error(413, "expected JSON body of at most 64 MiB")
+                return self._error(413, f"expected JSON body of at most {MAX_BODY >> 20} MiB")
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise BadRequest("expected a JSON object")
@@ -209,7 +244,7 @@ class Handler(AudioHandler):
             with self.server.inference_lock:
                 messages, audio = chat_input(body.get("messages"))
                 model = self.server.engine.model
-                inputs = prepare(model, messages, audio, options["max_tokens"])
+                inputs = prepare(model, messages, audio, options)
                 self.complete(body, token_events(model, inputs, options), inputs[3])
         except (BadRequest, ValueError) as exc:
             if not self.streaming_response:
@@ -278,6 +313,8 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     model = load_model(args.model)
+    global CONTEXT
+    CONTEXT = int(model.config.language_config.max_position_embeddings)
     with Server(("127.0.0.1", args.port), Handler) as server:
         server.engine = SimpleNamespace(model=model, ready=True)
         server.model_id = args.model_id
