@@ -42,13 +42,12 @@ class BadRequest(Exception):
 
 def keep_media(image):
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-    mid = secrets.token_hex(8)
-    image.save(MEDIA_DIR / f"{mid}.png")
-    cutoff = time.time() - MEDIA_KEEP_DAYS * 86400
-    files = sorted(MEDIA_DIR.glob("*.png"), key=lambda p: p.stat().st_mtime)
-    total = sum(f.stat().st_size for f in files)
+    mid = "img_" + secrets.token_hex(8)
+    image.save(MEDIA_DIR / f"{mid}.png", format="PNG")
+    files = sorted(MEDIA_DIR.glob("img_*.png"), key=lambda f: f.stat().st_mtime)
+    total, cutoff = sum(f.stat().st_size for f in files), time.time() - MEDIA_KEEP_DAYS * 86400
     for f in files[:-1]:
-        if total <= MEDIA_KEEP_BYTES and f.stat().st_mtime >= cutoff:
+        if f.stat().st_mtime >= cutoff and total <= MEDIA_KEEP_BYTES:
             break
         total -= f.stat().st_size
         f.unlink(missing_ok=True)
