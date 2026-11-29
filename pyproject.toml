@@ -38,8 +38,8 @@ package = false
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [tool.uv.sources]
-h3-image-mlx = { git = "https://github.com/ain-soph/h3-image-mlx", rev = "4ada520192980f85663b2da128206e142e592eeb" }
-mflux = { git = "https://github.com/ain-soph/mflux", rev = "c239ff03e8b9c950941b28d62d04e411ead72ad9" }
+h3-image-mlx = { git = "https://github.com/ain-soph/h3-image-mlx", rev = "0affd27d732403bb045ab04d53de13bbffd79321" }
+mflux = { git = "https://github.com/ain-soph/mflux", rev = "be8287ff5592d0a5f989771c39e2e9d1a1a5a2b4" }
 mlx = { url = "https://github.com/ain-soph/mlx/releases/download/serving-0.32.4-484b1275/mlx-0.32.4%2Bserving.484b1275-cp315-cp315-macosx_26_0_arm64.whl" }
 mlx-metal = { url = "https://github.com/ain-soph/mlx/releases/download/serving-0.32.4-484b1275/mlx_metal-0.32.4%2Bserving.484b1275-py3-none-macosx_26_0_arm64.whl" }
 mlx-audio = { git = "https://github.com/ain-soph/mlx-audio", rev = "fc3820aa4d3405249a2de92695eca1e8d2cc407a" }

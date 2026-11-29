@@ -3,7 +3,7 @@
 Endpoints:
   GET  /health                  readiness probe for llama-swap's checkEndpoint
   GET  /v1/models               lists the single model ID
-  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, output_format (png default | jpeg | webp), output_compression
+  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, output_format (png default | jpeg | webp), output_compression, bit_depth (8 | 16, png)
   POST /v1/images/edits         multipart: prompt, image[] (up to 16, referenced as <Picture 1>..., each at most 12.25:1),
                                 size, n, seed
 
@@ -109,7 +109,7 @@ class BadRequest(Exception):
 
 
 def output_spec(req):
-    """(output_format, quality) from the request; see shared/common/image_output.py (png default, lossless)."""
+    """(output_format, quality, bit_depth) from the request; see shared/common/image_output.py (png default, lossless)."""
     try:
         return image_output.parse(req)
     except image_output.OutputError as e:
@@ -298,7 +298,7 @@ def parse_int(value, name, default, lo, hi):
 def run_generation(models, prompt, size, n, seed, output_format, references=(), enhance="off", min_area=None):
     if not isinstance(prompt, str) or not prompt.strip():
         raise BadRequest("prompt is required")
-    fmt = output_format          # (name, quality) from output_spec
+    fmt = output_format          # (name, quality, bits) from output_spec
     if enhance not in ENHANCE_MODES:
         raise BadRequest(f"prompt_enhance must be one of {', '.join(ENHANCE_MODES)}")
     if seed is None:
@@ -322,15 +322,17 @@ def run_generation(models, prompt, size, n, seed, output_format, references=(), 
             t = time.time()
             rw, rh = render_size(width, height, min_area)
             result = generate_result(revised or prompt, models=models, width=rw, height=rh, seed=seed + i,
-                                     references=list(references), dit_mode="stream")
-            image = result.image
+                                     references=list(references), dit_mode="stream", pixels=fmt[2] == 16)
+            image, pixels, exact = result.image, result.pixels, True   # pixels: float VAE output for bit_depth 16
             if (rw, rh) != (width, height):
                 if rw * rh > width * height * 1.1:      # rendered on a larger canvas: resize back
                     image = image.resize((width, height), Image.LANCZOS)
+                    pixels, exact = image_output.resize(pixels, (width, height)), False   # resized in float
                 else:                                    # padded to a multiple of 32: crop back
                     left, top = (rw - width) // 2, (rh - height) // 2
                     image = image.crop((left, top, left + width, top + height))
-            item = {"b64_json": base64.b64encode(image_output.encode(image, *fmt)).decode(), "seed": seed + i,
+                    pixels = image_output.crop(pixels, (left, top, left + width, top + height))
+            item = {"b64_json": base64.b64encode(image_output.encode(image, *fmt, pixels=pixels, exact=exact)).decode(), "seed": seed + i,
                     "id": keep_media(image)}
             if revised:
                 item["revised_prompt"] = revised

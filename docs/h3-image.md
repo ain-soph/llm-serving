@@ -5,7 +5,7 @@
 `minimax-h3-image-pe` 先做官方提示词扩写（见文末），路由在 `platform/llama-swap/conf.d/h3-image-pe.yaml`。
 速度与内存：[性能与资源报告](performance.md#图片minimax-h3-image)。
 
-输出（所有图片入口，2026-11-29）：默认 PNG，即模型解码出的 8 位位图本身（无损）；`output_format=jpeg`／`webp` 可选，`output_compression`（OpenAI 字段，0–100，默认 100）= 质量：100 时 jpeg 用质量 100 且不做色度抽样（4:4:4）、webp 用无损模式（逐像素相同），低于 100 为有损。以前 jpeg／webp 用 Pillow 默认质量（75 + 4:2:0／80）。实现：`shared/common/image_output.py`。另：请求面积小于 `min_generation_area`（默认 2048²，MiniMax 官方服务的做法）时在同形状的大画布上渲染、再用 LANCZOS 缩回请求尺寸；要模型直接按请求尺寸渲染，传 `min_generation_area: 0`。
+输出（所有图片入口，2026-11-29）：默认 PNG，即模型解码出的 8 位位图本身（无损）；`output_format=jpeg`／`webp` 可选，`output_compression`（OpenAI 字段，0–100，默认 100）= 质量：100 时 jpeg 用质量 100 且不做色度抽样（4:4:4）、webp 用无损模式（逐像素相同），低于 100 为有损。以前 jpeg／webp 用 Pillow 默认质量（75 + 4:2:0／80）。`bit_depth: 16`（仅 png；2026-11-29 用户决定）输出 16 位 PNG：直接由解码器的浮点输出量化（round(x × 65535)，不经过 8 位），通道（RGB／RGBA）同 8 位输出；默认 8 位，与官方管线的输出一致。媒体库 `/media/<id>.png` 仍存 8 位。在大画布渲染再缩回时，16 位结果由浮点输出在 32 位浮点下做同样的 LANCZOS 缩放。实现：`shared/common/image_output.py`。另：请求面积小于 `min_generation_area`（默认 2048²，MiniMax 官方服务的做法）时在同形状的大画布上渲染、再用 LANCZOS 缩回请求尺寸；要模型直接按请求尺寸渲染，传 `min_generation_area: 0`（保持官方做法，用户 2026-11-29 确认）。
 
 ## 权重
 

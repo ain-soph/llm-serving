@@ -4,7 +4,7 @@ Endpoints:
   GET  /health                  readiness probe for llama-swap's checkEndpoint
   GET  /v1/models               lists the single model ID
   POST /v1/images/generations   JSON: prompt, negative_prompt, size ("WxH"), n, seed, steps, guidance,
-                                step_cache_ratio, uncond_skip_layers, output_format, output_compression
+                                step_cache_ratio, uncond_skip_layers, output_format, output_compression, bit_depth (8 | 16, png)
 
 Usage: .venv/bin/python server.py --port PORT --model DIR --base-model {moss-image-sft,moss-image-base} --model-id ID
 """
@@ -42,7 +42,7 @@ class BadRequest(Exception):
 
 
 def output_spec(req):
-    """(output_format, quality) from the request; see shared/common/image_output.py (png default, lossless)."""
+    """(output_format, quality, bit_depth) from the request; see shared/common/image_output.py (png default, lossless)."""
     try:
         return image_output.parse(req)
     except image_output.OutputError as e:
@@ -180,7 +180,8 @@ class Generator:
             )
             image = result.image.convert("RGB")
             mx.clear_cache()
-            data.append({"b64_json": base64.b64encode(image_output.encode(image, *fmt)).decode(), "seed": seed + i,
+            pixels = getattr(result, "pixels", None)   # the float decoder output (mflux fork), for bit_depth 16
+            data.append({"b64_json": base64.b64encode(image_output.encode(image, *fmt, pixels=pixels)).decode(), "seed": seed + i,
                          "id": keep_media(image)})
             log.info("generated %dx%d steps=%d guidance=%.1f seed=%d in %.1fs",
                      width, height, steps, guidance, seed + i, time.time() - t)

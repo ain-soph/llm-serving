@@ -3,7 +3,7 @@
 Endpoints:
   GET  /health                  readiness probe for llama-swap's checkEndpoint
   GET  /v1/models               lists the single model ID
-  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, output_format, output_compression, background
+  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, output_format, output_compression, bit_depth (8 | 16, png), background
   POST /v1/images/edits         multipart: prompt, image[] (up to 10), optional mask, size, n, seed, background
 
 Requests block until the image is done, so llama-swap counts them as in flight and never swaps
@@ -74,7 +74,7 @@ class BadRequest(Exception):
 
 
 def output_spec(req):
-    """(output_format, quality) from the request; see shared/common/image_output.py (png default, lossless)."""
+    """(output_format, quality, bit_depth) from the request; see shared/common/image_output.py (png default, lossless)."""
     try:
         return image_output.parse(req)
     except image_output.OutputError as e:
@@ -547,18 +547,19 @@ class Generator:
                 result = self.model.generate_image(seed=seed + i, prompt=prompt, width=rw, height=rh,
                                                    num_inference_steps=steps, image_paths=list(references) or None,
                                                    **kw)
-            image = result.image
+            image, pixels = result.image, getattr(result, "pixels", None)   # pixels: float decoder output
             mx.clear_cache()
             if (rw, rh) != (width, height):
                 left, top = (rw - width) // 2, (rh - height) // 2
                 image = image.crop((left, top, left + width, top + height))
+                pixels = image_output.crop(pixels, (left, top, left + width, top + height))
             # The 2.1 VAE decodes RGBA. opaque (or jpeg) -> RGB as requested; auto keeps an alpha channel the model
             # actually used and drops a fully opaque one (same information); transparent keeps RGBA.
             if background == "opaque" or fmt_name == "jpeg":
                 image = image.convert("RGB")
             elif background == "auto":
                 image = image_output.opaque(image)
-            item = {"b64_json": base64.b64encode(image_output.encode(image, *fmt)).decode(), "seed": seed + i,
+            item = {"b64_json": base64.b64encode(image_output.encode(image, *fmt, pixels=pixels)).decode(), "seed": seed + i,
                     "id": keep_media(image)}
             if revised:
                 item["revised_prompt"] = revised
