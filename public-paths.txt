@@ -48,6 +48,13 @@ services/asr/w8a8/asr_quant.py
 services/asr/whisper/save_q8.py
 services/asr/whisper/serve-mlx.sh
 services/asr/whisper/server.py
+services/audio/analysis/aligner.py
+services/audio/analysis/diarization.py
+services/audio/analysis/firered.py
+services/audio/analysis/quality.py
+services/audio/analysis/server.py
+services/audio/analysis/speaker.py
+services/audio/analysis/tagging.py
 services/audio/bs-roformer/bs_roformer_mlx.py
 services/audio/bs-roformer/convert.py
 services/audio/bs-roformer/server.py

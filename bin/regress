@@ -15,6 +15,7 @@ Every request is deterministic (temperature 0 / fixed seed). Comparison per kind
   asr       transcript identical                                              else FAIL
   tts       audio bytes identical -> PASS; duration within 10 % and the same qwen3-asr transcript -> WARN; else FAIL
   separate  audio bytes identical -> PASS; stem SNR vs golden >= 40 dB -> WARN                  else FAIL
+  analysis  JSON identical -> PASS; same discrete fields (segments, units, speakers) and float arrays within 1e-3 -> WARN
   image     identical pixels -> PASS; PSNR >= 40 dB -> WARN                    else FAIL
   video     MP4 bytes identical -> PASS; ffmpeg PSNR >= 40 dB -> WARN         else FAIL
   smoke     request succeeds with the expected fields (non-deterministic paths such as prompt_enhance=llm)
@@ -312,6 +313,22 @@ def cases():
         out.append(case(f"sepjson{'' if f == 'mp3' else f}-bs-roformer-leap-xe", "smoke", "bs-roformer-leap-xe",
                         {"file": "music-12s.wav", "stems": "both", "output_format": f}, quick=False,
                         path="/v1/audio/separations", expect="stems"))
+    # audio analysis (2026-11-29): one llama-swap entry (audio-analysis), one case per model
+    for cid, path, body, quick in (
+            ("align-qwen3-forcedaligner", "/v1/audio/alignments",
+             {"file": ZH_WAV, "model": "qwen3-forcedaligner-0.6b", "text": "安徽铜陵结束了当地契税补贴政策"}, True),
+            ("vad-firered", "/v1/audio/vad", {"file": ZH_WAV, "model": "firered-vad"}, True),
+            ("events-firered", "/v1/audio/events", {"file": "music-12s.wav", "model": "firered-aed"}, True),
+            ("spk-redimnet2-plus", "/v1/audio/speaker-embeddings",
+             {"file": EN_WAV, "model": "redimnet2-plus", "window": 1.5, "hop": 0.5}, True),
+            ("spk-redimnet2-b6", "/v1/audio/speaker-embeddings",
+             {"file": EN_WAV, "model": "redimnet2-b6", "window": 1.5, "hop": 0.5}, False),
+            ("tags-ced-base", "/v1/audio/tags", {"file": "music-12s.wav", "model": "ced-base", "window": 5, "hop": 2.5},
+             True),
+            ("diar-nemotron-3", "/v1/audio/diarizations", {"file": EN_WAV, "model": "nemotron-3-diarization"}, True),
+            ("quality-audiobox", "/v1/audio/quality", {"file": "music-12s.wav", "model": "audiobox-aesthetics"}, True),
+            ("quality-utmosv2", "/v1/audio/quality", {"file": EN_WAV, "model": "utmosv2"}, True)):
+        out.append(case(cid, "analysis", "audio-analysis", body, quick=quick, path=path))
     img = {"prompt": "A red apple on a wooden table, soft daylight", "size": "512x512", "seed": 11}
     out.append(case("image-qwen-image-2.1-turbo", "image", "qwen-image-2.1-turbo", img, order=1))
     out.append(case("image-qwen-image-2.1", "image", "qwen-image-2.1", img, order=1))
@@ -440,6 +457,14 @@ def run_case(c):
                 len(base64.b64decode(v["data"])) > 1000 for v in d["stems"].values())
             return ({"stems": sorted(d["stems"])} if ok else {}), code, dt, raw
         return raw, code, dt, raw
+    if k == "analysis":
+        f = ASR / b.pop("file")
+        code, raw, dt = post(c["path"], b, {"file": (f.name, f.read_bytes())})
+        if code != 200:
+            return None, code, dt, raw
+        d = json.loads(raw)
+        d.pop("timings", None)
+        return d, code, dt, raw
     if k in ("image", "smoke"):
         code, raw, dt = post(c.get("path", "/v1/images/generations"), {"model": m, **b})
         if code != 200:
@@ -548,9 +573,38 @@ def timing(c, warm, status, detail):
     return status, f"{detail}; warm {warm:.2f}s ({g:.2f}s)"
 
 
+ANALYSIS_FLOATS = ("probabilities", "embeddings", "norms", "confidence")
+
+
+def analysis_diff(g, o, key=None):
+    """(max |diff| over float arrays, list of other differing paths) between two audio-analysis answers."""
+    if isinstance(g, dict) and isinstance(o, dict):
+        if set(g) != set(o):
+            return 0.0, [f"keys {sorted(set(g) ^ set(o))}"]
+        res = [analysis_diff(g[x], o[x], x) for x in g]
+        return max([r[0] for r in res] + [0.0]), [b for r in res for b in r[1]]
+    if key in ANALYSIS_FLOATS:
+        a, b = np.array(g, dtype=np.float64), np.array(o, dtype=np.float64)
+        return (float(np.abs(a - b).max()) if a.size else 0.0, []) if a.shape == b.shape else (0.0, [f"{key} shape"])
+    if isinstance(g, list) and isinstance(o, list):
+        if len(g) != len(o):
+            return 0.0, [f"{key} length {len(o)} vs {len(g)}"]
+        res = [analysis_diff(x, y, key) for x, y in zip(g, o)]
+        return max([r[0] for r in res] + [0.0]), [b for r in res for b in r[1]]
+    return (0.0, []) if g == o else (0.0, [f"{key}: {o!r} vs {g!r}"])
+
+
 def compare(c, out):
     d, k = GOLDEN / c["id"], c["kind"]
     meta = json.loads((d / "meta.json").read_text())
+    if k == "analysis":
+        g = json.loads((d / "golden.json").read_text())
+        if g == out:
+            return "PASS", "identical"
+        diff, bad = analysis_diff(g, out)
+        if bad:
+            return "FAIL", "; ".join(bad[:3])[:200]
+        return ("WARN" if diff <= 1e-3 else "FAIL"), f"max float diff {diff:.2e}"
     if k == "chat":
         g = json.loads((d / "golden.json").read_text())
         return ("PASS", "identical") if g == out else ("FAIL", f"text differs: {str(out.get('content'))[:80]!r}")

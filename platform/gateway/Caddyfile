@@ -20,6 +20,9 @@
 # Vocal separation (2026-11-29): llama-swap has no route for /v1/audio/separations, so the gateway rewrites it to
 # /upstream/bs-roformer-leap-xe/v1/audio/separations (conf.d/separation.yaml); /upstream checks the API key and loads
 # the model like any other request. Rollback: .backup/platform/gateway/Caddyfile.20261129-separation.
+# Audio analysis (2026-11-29): forced alignment, VAD, audio events, speaker embeddings, audio tags, diarization and quality scores share
+# one llama-swap entry (conf.d/audio-analysis.yaml; the request's `model` field picks the model inside it), so these
+# paths are rewritten to /upstream/audio-analysis/... the same way. Rollback: .backup/platform/gateway/Caddyfile.20261129-analysis.
 {
 	admin off
 	auto_https off
@@ -86,11 +89,18 @@
 	@separations {
 		path /v1/audio/separations
 	}
+	@analysis {
+		path /v1/audio/alignments /v1/audio/vad /v1/audio/events /v1/audio/speaker-embeddings /v1/audio/tags /v1/audio/diarizations /v1/audio/quality
+	}
 	handle @decisions {
 		import decisions
 	}
 	handle @separations {
 		rewrite * /upstream/bs-roformer-leap-xe{uri}
+		import upstream
+	}
+	handle @analysis {
+		rewrite * /upstream/audio-analysis{uri}
 		import upstream
 	}
 	handle @video_render {
