@@ -1,6 +1,8 @@
 # OpenMOSS audio understanding via the existing mlx-audio MOSS model, with original BF16 weights.
-# Context = the model's max_position_embeddings (40960, ~2,860 s of audio). Capacity covers the measured
-# full-context peak (40,791-token prompt from 2,850 s of audio: wired +22,957 MiB, 2026-11-29) plus margin.
+# Context = the model's max_position_embeddings (40960, ~2,860 s of audio). Concurrent requests are batched
+# (server.py: up to 64 rows, KV budget rows x longest row <= one context). Capacity covers the measured peaks
+# (2026-11-29): full-context single request wired +22,957 MiB; batches MLX peak up to 26,293 MiB (81 x 30 s
+# windows; 15 x 180 s prompts 26,253) plus margin.
 macros:
   "moss-cmd": >
     ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/audio/moss/server.py --port ${PORT}
@@ -13,7 +15,9 @@ models:
     env: &moss-env ["MLX_ZERO_COPY_LOAD=1", "HF_HUB_OFFLINE=1"]
     capabilities: &moss-caps {in: [text, audio], out: [text], context: 40960, disableAuto: true}
     checkEndpoint: /health
-    capacities: &moss-capacity {gpu: 26000}
+    capacities: &moss-capacity {gpu: 29000}
+    concurrencyLimit: 128   # 2 x the 64-row batch, so the batch refills at once (llama-swap's default 10 answered 429);
+                            # a waiting request holds only its decoded audio in host memory (30 s = 1.9 MB)
     evict_cost: 10
     ttl: 1800
 
@@ -26,6 +30,7 @@ models:
     metadata: {reasoning: true}
     checkEndpoint: /health
     capacities: *moss-capacity
+    concurrencyLimit: 128
     evict_cost: 10
     ttl: 1800
 
@@ -37,6 +42,7 @@ models:
     capabilities: *moss-caps
     checkEndpoint: /health
     capacities: *moss-capacity
+    concurrencyLimit: 128
     evict_cost: 10
     ttl: 1800
 
@@ -49,5 +55,6 @@ models:
     metadata: {reasoning: true}
     checkEndpoint: /health
     capacities: *moss-capacity
+    concurrencyLimit: 128
     evict_cost: 10
     ttl: 1800

@@ -52,7 +52,7 @@
 | `qwen3-asr-1.7b` **（默认 ASR）** | 语音转写，词级时间戳 | mlx-audio fork | W8A16（8 位权重） | 6,500 | +4,599 MiB（含对齐器） | 按需 | 是 |
 | `whisper-large-v3` | 多语种转写 | mlx-whisper fork | 解码器 W8A16，编码器 FP16 | 4,500 | +3,198 MiB | 按需 | 是 |
 | `bs-roformer-leap-xe` | 人声分离（人声／伴奏），`/v1/audio/separations` | MLX 移植 | 权重 FP32 存储；transformer FP16 计算，其余 FP32（TF32 关） | 6,000 | +4,770 MiB（1–30 分钟）；2 小时双轨 +5,122 MiB（流式服务，内存与长度无关） | 按需 | 是 |
-| `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | 音频与音乐理解，40,960 上下文 | mlx-audio | BF16，KV BF16 | 各 26,000 | +22,957 MiB（2,850 秒音频，40,791 token） | 按需 | **否** |
+| `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | 音频与音乐理解，40,960 上下文，并发连续批处理（最多 64 路） | mlx-audio fork | BF16，KV BF16 | 各 29,000 | +22,957 MiB（2,850 秒音频，40,791 token）；批处理 MLX 峰值 26,293 MiB | 按需 | **否** |
 | `qwen3-tts`／`-clone`／`-design` | 语音合成 | mlx-audio fork | W8A16（group 32），BF16 激活 | 6,500／7,000／6,500 | +3,554／+4,876／+3,853 MiB（8 位，16 句） | 按需 | 是 |
 | `indextts-2.5` | 五语参考音频克隆与情绪控制 | Swift MLX | FP16，w2v-BERT FP32 | 10,500 | +4,629 MiB（15 秒参考，0.5 倍速） | 按需 | 是（容量） |
 | `fish-drama-3` | 语音合成（多说话人、语气） | mlx-audio | 路由专家 8 位，其余 BF16 | 整个池 | +41,340 MiB | **独占** | **否** |

@@ -43,7 +43,9 @@ print(response.json()["choices"][0]["message"]["content"])
 
 上下文为模型上限 40,960 token（输入加输出），API 不再另设上限。音频约 12.5 token/秒，另加每 2 秒一个时间标记，30 秒窗口约 420 token，长音频约 14.3 token/秒，单请求最多约 2,860 秒音频（多段合计）。超过上下文的请求返回 400。JSON 最大 1 GiB，足够容纳最长音频的 48 kHz 双声道 16 位 WAV。
 
-`max_completion_tokens`（或 `max_tokens`）可取到上下文剩余量，不传时为 1,024 与剩余上下文中的较小值。采样字段均可选，只校验数学定义域：`temperature` ≥ 0（默认 0，即贪心）、`top_p` ∈ (0, 1]、`top_k` ≥ 0（0 为关闭）、`min_p` ∈ [0, 1]、`repetition_penalty` > 0 与 `repetition_context_size`。设置 `stream: true` 启用 SSE，`stream_options.include_usage: true` 在结尾返回 token 用量。
+`max_completion_tokens`（或 `max_tokens`）可取到上下文剩余量，不传时为 1,024 与剩余上下文中的较小值。采样字段均可选，只校验数学定义域：`temperature` ≥ 0（默认 0，即贪心）、`top_p` ∈ (0, 1]、`top_k` ≥ 0（0 为关闭）、`min_p` ∈ [0, 1]、`repetition_penalty` > 0、`presence_penalty`／`frequency_penalty`（任意有限数）及各自的 `*_context_size` ≥ 1（默认 20）、`logit_bias`（token id → 偏置）、`n` ≥ 1（多个候选并行生成）、`seed`（第 i 个候选用 `seed + i`，与同批其他请求无关，可复现）。设置 `stream: true` 启用 SSE（`n` > 1 时各候选按 `index` 交错输出），`stream_options.include_usage: true` 在结尾返回 token 用量。
+
+并发请求自动连续批处理：每个模型进程最多 64 路同时解码，新请求随时加入，结束的立即离开。显存预算是一个完整上下文：路数 × 最长一路的（prompt + `max_tokens`）≤ 40,960 位置，超出的请求排队等待。批量打标时请传入实际需要的 `max_tokens`（例如 64–128）：30 秒窗口（约 440 token）配 `max_tokens: 64` 时 64 路可同时运行；不传则每路按 1,024 预留，只能 27 路。单独一个请求的输出与旧版单路逐 token 相同；同批多路时与单路的差别只在 BF16 舍入（对 FP32 参考的误差相同），贪心输出可能在若干 token 后出现不同措辞。
 
 ## 权重准备
 
