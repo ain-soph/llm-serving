@@ -22,6 +22,26 @@
 任务的 `settings` 里写明 `requested_preset: "turbo"` 和 `fallback` 原因。权重放在 `--models` 旁边的
 `minimax-h3-turbo/`（或 `H3_VIDEO_TURBO_MODELS`），不存在时同样退回 `standard`。准备方法见下文“Turbo 权重”。
 
+## 输出格式（2026-11-29 起默认无损）
+
+H3 渲染 24 fps RGB（VAE 输出在 h3 内取整为每通道 8 位）和 32 kHz 立体声 float32 音频。每个任务保存两份：
+
+| 文件 | 内容 | 用途 |
+| --- | --- | --- |
+| `video.mkv`（**默认**） | FFV1（level 3、全帧内、RGB，不做 4:2:0 色度抽样）+ `pcm_f32le`：帧和样本解码后逐位等于 h3 的输出（h3.c fork：`-o` 以 `.mkv` 结尾即无损） | `GET /v1/videos/{id}/content`、`response_format=b64_json` 和 `mkv`、`/media/<id>.mkv`；浏览器不能播放 |
+| `video.mp4` | H.264 CRF 18 yuv420p + AAC 192 kbit/s，从 `video.mkv` 编码，设置与 2026-11-29 以前 h3 直接输出的 MP4 相同（输入像素相同，解码后的画面与以前逐位相同） | 播放器、`/media/<id>.mp4`、`share_url`、`?format=mp4`、`response_format=mp4`、聊天里的嵌入 |
+
+- 取预览：`/content?format=mp4`（`?format=mkv` 只要无损，没有时 404）；`response_format=b64_json` 加 `output_format=mp4` 内嵌预览；
+  `Accept: video/x-matroska`／`video/mp4` 等同 `response_format=mkv`／`mp4`。分享链接默认 MP4，加 `&format=mkv` 取无损。
+- 续写和上传也保持无损：续写的上下文片段 `context.mkv`、上传起始视频归一化后的 `source.mkv`、拼接后的成片都是 FFV1 + float PCM，
+  只有预览有一次有损编码（以前上下文 CRF 12、上传 CRF 14、拼接 CRF 16 各编码一次）。
+- 体积（实测）：512×512 1.6 s 的 MKV 7.8 MB（约 4.8 MB/s，其中 float 音频 0.26 MB/s），MP4 预览 0.34 MB（约 1/23）；
+  1344×768 按像素数估计约 18 MB/s（5 s 约 90 MB）。
+- 保留：`*.mkv` 单独计 20 GiB（`H3_VIDEO_KEEP_LOSSLESS_GB`），超出时先删最旧任务的无损文件；其余文件仍按 30 天／2 GiB（2026-11-16 用户选择）。
+  无损文件被删或任务早于 2026-11-29 时，`/content` 返回 MP4。
+- 回归：`bin/regress` 的视频用例请求 `response_format=mp4`。实测预览解码后的画面与旧金标准逐位相同（PSNR inf）；文件字节不同，
+  因为 AAC 音频随 ffmpeg 版本变了（金标准录于 Lavc 63.1，现为 63.24），改动前的回归已是同样的 WARN，不需要重录。
+
 2026-11-17 起合并为一个入口：页对齐后的 INT8 DiT 用 `newBufferWithBytesNoCopy` 直接映射，常驻模式的 DiT 加载
 2.29 → 0.33 s，速度与原 SSD 流式相同，三种方式输出逐字节相同。
 

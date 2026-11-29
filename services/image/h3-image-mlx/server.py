@@ -3,7 +3,7 @@
 Endpoints:
   GET  /health                  readiness probe for llama-swap's checkEndpoint
   GET  /v1/models               lists the single model ID
-  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, output_format
+  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, output_format (png default | jpeg | webp), output_compression
   POST /v1/images/edits         multipart: prompt, image[] (up to 16, referenced as <Picture 1>..., each at most 12.25:1),
                                 size, n, seed
 
@@ -40,6 +40,7 @@ import secrets
 import socketserver
 import tempfile
 import threading
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -65,7 +66,6 @@ MAX_AREA = int(os.environ.get("H3_MAX_AREA") or 17_000_000)
 REF_PIXEL_BUDGET = 12_845_056
 MAX_REF_RATIO = REF_PIXEL_BUDGET / 1024**2      # 12.25
 MIN_GENERATION_AREA = int(os.environ.get("H3_MIN_GENERATION_AREA") or 0)
-OUTPUT_FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP"}
 
 # Prompt expansion: MiniMax-H3-Image-PE's released prompts and request parameters (prompt/manifest.json hashes match).
 PE_DIR = Path(os.environ.get("H3_PE_DIR") or Path.home() / "models/minimax-h3-image-pe")
@@ -99,11 +99,21 @@ def keep_media(image):
     return mid
 
 log = logging.getLogger("h3-image-server")
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shared/common"))
+import image_output  # noqa: E402  (png default / jpeg / webp encoding, shared by the image servers)
 generate_lock = threading.Lock()
 
 
 class BadRequest(Exception):
     pass
+
+
+def output_spec(req):
+    """(output_format, quality) from the request; see shared/common/image_output.py (png default, lossless)."""
+    try:
+        return image_output.parse(req)
+    except image_output.OutputError as e:
+        raise BadRequest(str(e))
 
 
 def fit_ratio(ratio, area):
@@ -288,9 +298,7 @@ def parse_int(value, name, default, lo, hi):
 def run_generation(models, prompt, size, n, seed, output_format, references=(), enhance="off", min_area=None):
     if not isinstance(prompt, str) or not prompt.strip():
         raise BadRequest("prompt is required")
-    fmt = OUTPUT_FORMATS.get(output_format or "png")
-    if fmt is None:
-        raise BadRequest(f"output_format must be one of {', '.join(OUTPUT_FORMATS)}")
+    fmt = output_format          # (name, quality) from output_spec
     if enhance not in ENHANCE_MODES:
         raise BadRequest(f"prompt_enhance must be one of {', '.join(ENHANCE_MODES)}")
     if seed is None:
@@ -322,15 +330,14 @@ def run_generation(models, prompt, size, n, seed, output_format, references=(), 
                 else:                                    # padded to a multiple of 32: crop back
                     left, top = (rw - width) // 2, (rh - height) // 2
                     image = image.crop((left, top, left + width, top + height))
-            buf = io.BytesIO()
-            image.save(buf, format=fmt)
-            item = {"b64_json": base64.b64encode(buf.getvalue()).decode(), "seed": seed + i, "id": keep_media(image)}
+            item = {"b64_json": base64.b64encode(image_output.encode(image, *fmt)).decode(), "seed": seed + i,
+                    "id": keep_media(image)}
             if revised:
                 item["revised_prompt"] = revised
             data.append(item)
             log.info("generated %dx%d (rendered %dx%d) refs=%d enhance=%s seed=%d in %.1fs", width, height, rw, rh,
                      len(references), enhance, seed + i, time.time() - t)
-    return {"created": int(time.time()), "output_format": output_format or "png", "data": data}
+    return {"created": int(time.time()), "output_format": fmt[0], "data": data}
 
 
 class Server(ThreadingHTTPServer):
@@ -389,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
         return run_generation(self.server.models, req.get("prompt"), parse_size(req.get("size")),
                               parse_int(req.get("n"), "n", 1, 1, MAX_N),
                               parse_int(req.get("seed"), "seed", None, 0, 2**31 - 1),
-                              req.get("output_format"), enhance=req.get("prompt_enhance") or self.server.enhance,
+                              output_spec(req), enhance=req.get("prompt_enhance") or self.server.enhance,
                               min_area=parse_int(req.get("min_generation_area"), "min_generation_area", None, 0,
                                                  MAX_AREA))
 
@@ -427,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
             return run_generation(self.server.models, fields.get("prompt"), parse_size(fields.get("size")),
                                   parse_int(fields.get("n"), "n", 1, 1, MAX_N),
                                   parse_int(fields.get("seed"), "seed", None, 0, 2**31 - 1),
-                                  fields.get("output_format"), refs,
+                                  output_spec(fields), refs,
                                   enhance=fields.get("prompt_enhance") or self.server.enhance,
                                   min_area=parse_int(fields.get("min_generation_area"), "min_generation_area", None,
                                                      0, MAX_AREA))

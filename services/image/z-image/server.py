@@ -3,7 +3,7 @@
 Endpoints:
   GET  /health                  readiness probe for llama-swap's checkEndpoint
   GET  /v1/models               lists the single model ID
-  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, steps, output_format
+  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, steps, output_format (png default | jpeg | webp), output_compression
 
 Requests block until the image is done, so llama-swap counts them as in flight and never swaps the model out
 mid-generation. Generations run one at a time on one MLX worker thread. Images are returned as b64_json with
@@ -14,12 +14,12 @@ Usage: python server.py --port PORT --model DIR [--model-id ID] [-q 8]
 """
 import argparse
 import base64
-import io
 import json
 import logging
 import os
 import secrets
 import socketserver
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,15 +36,24 @@ DEFAULT_STEPS = 9
 MIN_SIDE, MAX_SIDE = 256, 2048
 MAX_AREA = 2048 * 2048
 ALIGN = 16  # VAE 8 x patch 2
-OUTPUT_FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP"}
 MEDIA_DIR = Path(os.environ.get("H3_MEDIA_IMAGES") or Path(__file__).resolve().parents[3] / "data/media/images")
 MEDIA_KEEP_DAYS, MEDIA_KEEP_BYTES = 30, 2 << 30
 
 log = logging.getLogger("z-image-server")
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shared/common"))
+import image_output  # noqa: E402  (png default / jpeg / webp encoding, shared by the image servers)
 
 
 class BadRequest(Exception):
     pass
+
+
+def output_spec(req):
+    """(output_format, quality) from the request; see shared/common/image_output.py (png default, lossless)."""
+    try:
+        return image_output.parse(req)
+    except image_output.OutputError as e:
+        raise BadRequest(str(e))
 
 
 def keep_media(image):
@@ -110,10 +119,8 @@ class Generator:
         prompt = req.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise BadRequest("prompt is required")
-        fmt_name = req.get("output_format") or "png"
-        fmt = OUTPUT_FORMATS.get(fmt_name)
-        if fmt is None:
-            raise BadRequest(f"output_format must be one of {', '.join(OUTPUT_FORMATS)}")
+        fmt = output_spec(req)
+        fmt_name = fmt[0]
         if (req.get("background") or "auto") not in ("auto", "opaque"):
             raise BadRequest("background must be auto or opaque (this model has no transparent output)")
         if (req.get("response_format") or "b64_json") != "b64_json":
@@ -139,9 +146,8 @@ class Generator:
                 left, top = (rw - width) // 2, (rh - height) // 2
                 image = image.crop((left, top, left + width, top + height))
             image = image.convert("RGB")
-            buf = io.BytesIO()
-            image.save(buf, format=fmt)
-            data.append({"b64_json": base64.b64encode(buf.getvalue()).decode(), "seed": seed + i, "id": keep_media(image)})
+            data.append({"b64_json": base64.b64encode(image_output.encode(image, *fmt)).decode(), "seed": seed + i,
+                         "id": keep_media(image)})
             log.info("generated %dx%d steps=%d seed=%d in %.1fs", width, height, steps, seed + i, time.time() - t)
         return {"created": int(time.time()), "output_format": fmt_name, "data": data}
 

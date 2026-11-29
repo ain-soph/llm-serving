@@ -6,12 +6,14 @@ Endpoints:
   POST /v1/videos                  JSON or multipart/form-data, see below; returns the queued job at once (OpenAI style)
   GET  /v1/videos                  recent jobs (newest first)
   GET  /v1/videos/{id}             job object (status, progress, timings)
-  GET  /v1/videos/{id}/content     the MP4 (H.264 + 32 kHz stereo AAC); ?part=segment: an extension's new part
-  GET  /v1/videos/share/{id}?exp=&sig=   the MP4 via a signed, expiring link ("share_url" in a completed job): for
+  GET  /v1/videos/{id}/content     the lossless MKV (default, see Output) or ?format=mp4 the playable MP4 preview;
+                                   ?part=segment: an extension's new part
+  GET  /v1/videos/share/{id}?exp=&sig=   the MP4 preview via a signed, expiring link ("share_url" in a completed job),
+                                   &format=mkv the lossless file: for
                                    players that cannot send the API key (chat embeds). An optional external proxy may add authentication for this path
                                    only; the wrapper checks the HMAC (key derived from llama-swap's API key) and expiry.
-  GET  /media/{id}                 watch page (player + download, or progress until done); /media/{id}.mp4 the file,
-                                   /media/{id}/status JSON. Served by the read-only instance; the gateway in front of
+  GET  /media/{id}                 watch page (player + downloads, or progress until done); /media/{id}.mkv the lossless
+                                   file, /media/{id}.mp4 the preview, /media/{id}/status JSON. Served by the read-only instance; the gateway in front of
                                    llama-swap (platform/gateway) routes /media and /v1/videos here.
   Downloads honour Range requests (Safari's video player needs them).
 
@@ -60,8 +62,22 @@ POST /v1/videos fields (JSON values or multipart form fields):
                     render. Chain extensions for longer videos.
                     Media fields take base64, data: URLs or https URLs on H3_VIDEO_FETCH_HOSTS.
   wait              true: block until the video is done (see below). Default false: async, poll GET /v1/videos/{id}.
-  response_format   "json" (default): the job object; "b64_json": job object plus the MP4 as base64 in
-                    "b64_json"; "mp4": the MP4 bytes (also chosen by "Accept: video/mp4"). b64_json and mp4 imply wait.
+  response_format   "json" (default): the job object; "b64_json": job object plus the video as base64 in "b64_json"
+                    (the lossless MKV, or the MP4 preview with output_format "mp4"); "mkv" / "mp4": the file's bytes
+                    (also chosen by "Accept: video/x-matroska" / "Accept: video/mp4"). b64_json, mkv and mp4 imply wait.
+
+Output (user principle 2026-11-29: the default keeps the model's output; lossy formats are options). H3 renders 24 fps
+RGB (its VAE output rounded to 8 bits per channel inside h3) and 32 kHz stereo float32 audio. Every job keeps
+  video.mkv   lossless: FFV1 (intra-only, RGB, so no 4:2:0 chroma) + pcm_f32le; frames and samples decode bit-exact
+              (h3.c fork: an -o path ending in .mkv). About 4.8 MB/s at 512x512 (measured), ~4x at 1344x768. Default of
+              /content, b64_json and the "mkv" downloads; browsers cannot play it.
+  video.mp4   the playable preview: H.264 CRF 18 yuv420p + AAC 192 kbit/s, encoded from video.mkv with the settings h3
+              used for its MP4 before 2026-11-29 (same pixels in, so the same decoded frames). Players, share links, chat embeds.
+Extensions and uploads stay lossless too: the context cut from an earlier video, an uploaded starting video after
+normalization (source.mkv) and the joined result are FFV1 + pcm_f32le; only the preview is lossy. Jobs from before
+2026-11-29 have only video.mp4, which is then also what /content returns. Retention: the lossless files have their own
+budget (KEEP_LOSSLESS_BYTES), the rest keeps the old 2 GiB / 30 days; when a job's lossless file is pruned, /content falls
+back to its MP4.
 
 Async (default, as OpenAI's /v1/videos and what LobeChat expects): the POST answers at once with the job
 ("queued") and the render runs in the background. So that llama-swap does not swap this model out mid-render
@@ -117,6 +133,15 @@ DEFAULT_SECONDS = 5.0
 KEEPALIVE_S = 15
 KEEP_DAYS = 30            # outputs older than this are deleted ...
 KEEP_BYTES = 2 << 30      # ... and the oldest go first while all outputs exceed 2 GiB (user choice, 2026-11-16)
+# Lossless files (*.mkv, 2026-11-29) are counted apart from that budget: the oldest are deleted while they exceed
+# this (default 20 GiB, H3_VIDEO_KEEP_LOSSLESS_GB) so the playable MP4s keep their old retention.
+KEEP_LOSSLESS_BYTES = int(float(os.environ.get("H3_VIDEO_KEEP_LOSSLESS_GB") or 20) * (1 << 30))
+# The playable preview: exactly the MP4 settings h3 used before 2026-11-29.
+PREVIEW_ARGS = ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart"]
+# Lossless intermediate / master: FFV1 in planar RGB (exact for rgb24 frames) + float32 PCM.
+LOSSLESS_ARGS = ["-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "24", "-slicecrc", "1", "-c:a", "pcm_f32le"]
+CTYPE = {".mkv": "video/x-matroska", ".mp4": "video/mp4"}
 # body "model" -> DiT mode. Since 2026-11-17 the packed INT8 DiT is mapped zero-copy (h3.c fork 183be4a): resident
 # loads in 0.33 s and renders as fast as --ssd-streaming did (outputs byte-identical), so there is one llama-swap
 # entry and the old -stream name is an alias of it (old clients keep working). --mode stream still exists for tests.
@@ -362,6 +387,39 @@ def has_audio_stream(path):
     return bool(r.stdout.strip())
 
 
+_preview_lock = threading.Lock()
+
+
+def make_preview(src, out):
+    """The playable MP4 of a lossless MKV: the frames go to libx264 as rgb24 at FPS, exactly as h3 fed them before."""
+    tmp = out.with_suffix(".tmp.mp4")
+    r = subprocess.run([FFMPEG, "-v", "error", "-y", "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+                        "-map_metadata", "-1", "-vf", "format=rgb24", "-r", str(FPS)] + PREVIEW_ARGS + [str(tmp)],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not tmp.is_file():
+        log.warning("preview of %s failed: %s", src, r.stderr.strip()[-300:])
+        tmp.unlink(missing_ok=True)
+        return False
+    tmp.replace(out)
+    return True
+
+
+def video_file(job, fmt=None, part="video"):
+    """Path of a finished job's file: fmt "mkv" (lossless), "mp4" (preview, made on demand for a segment) or None
+    (the lossless file when there is one, else the MP4). None when it does not exist."""
+    d = Path(job["dir"])
+    mkv, mp4 = d / f"{part}.mkv", d / f"{part}.mp4"
+    if fmt in (None, "", "mkv") and mkv.is_file():
+        return mkv
+    if fmt == "mkv":
+        return None
+    if not mp4.is_file() and mkv.is_file():
+        with _preview_lock:
+            if not mp4.is_file():
+                make_preview(mkv, mp4)
+    return mp4 if mp4.is_file() else None
+
+
 def continuation_prompt(text, ctx_s, total_s):
     """Ref2VA prompt (official ref guide structure) for continuing <Video 1> with its soundtrack <Audio 1>. H3 renders
     the reference first and then goes on, so the target is context + new seconds long."""
@@ -406,13 +464,16 @@ def share_url(job):
 def public(job):
     keys = ("id", "object", "model", "status", "progress", "phase", "created_at", "completed_at", "seconds",
             "frames", "size", "seed", "settings", "timings", "error", "content_path", "bytes", "extends",
-            "segment_seconds", "segment_path")
+            "segment_seconds", "segment_path", "lossless", "preview_bytes")
     out = {k: job[k] for k in keys if k in job}
     if job.get("status") == "completed":
         try:
             out["share_url"] = share_url(job)
         except OSError:
             pass
+        if job.get("lossless"):
+            out.update(lossless=True, output_format="mkv", preview_path=f"/v1/videos/{job['id']}/content?format=mp4",
+                       preview_bytes=job.get("preview_bytes"))
     return out
 
 
@@ -422,9 +483,19 @@ def save_job(job):
 
 
 def prune_outputs(out_dir):
-    """Delete job folders older than KEEP_DAYS, then the oldest ones while the total exceeds KEEP_BYTES."""
+    """Delete job folders older than KEEP_DAYS, then the oldest ones while the total (lossless *.mkv not counted)
+    exceeds KEEP_BYTES; then the oldest lossless files while they exceed KEEP_LOSSLESS_BYTES."""
     dirs = sorted((p for p in out_dir.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
-    size = {p: sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) for p in dirs}
+    lossless = {p: sorted(p.glob("*.mkv")) for p in dirs}
+    lossless_total = sum(f.stat().st_size for fs in lossless.values() for f in fs)
+    for p in dirs[:-1]:                     # never the newest (it may be the job being finished)
+        if lossless_total <= KEEP_LOSSLESS_BYTES:
+            break
+        for f in lossless[p]:
+            if (p / "video.mp4").is_file() or f.name != "video.mkv":   # keep a job's only playable copy
+                lossless_total -= f.stat().st_size
+                f.unlink(missing_ok=True)
+    size = {p: sum(f.stat().st_size for f in p.rglob("*") if f.is_file() and f.suffix != ".mkv") for p in dirs}
     total, cutoff = sum(size.values()), time.time() - KEEP_DAYS * 86400
     for p in dirs[:-1]:                     # never the newest (it may be the job being finished)
         if p.stat().st_mtime >= cutoff and total <= KEEP_BYTES:
@@ -560,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
-        fname = path.name if path.suffix != ".mp4" or path.stem != "video" else f"{path.parent.name}.mp4"
+        fname = path.name if path.stem != "video" else f"{path.parent.name}{path.suffix}"
         self.send_header("Content-Disposition", f'inline; filename="{fname}"')
         self.end_headers()
         with open(path, "rb") as f:
@@ -605,10 +676,11 @@ class Handler(BaseHTTPRequestHandler):
             if not exp.isdigit() or int(exp) < time.time() or not hmac.compare_digest(sig, share_sig(m.group(1), int(exp))):
                 return self._error(403, "invalid or expired link")
             job = load_job(out, m.group(1))
-            mp4 = Path(job["dir"]) / "video.mp4" if job else None
-            if not job or job.get("status") != "completed" or not mp4.is_file():
+            fmt = (q.get("format") or ["mp4"])[0]   # share links are for players: the MP4 unless format=mkv
+            f = video_file(job, fmt) if job and job.get("status") == "completed" and fmt in ("mp4", "mkv") else None
+            if not f:
                 return self._error(404, "no such video")
-            return self._send_file(mp4)
+            return self._send_file(f, CTYPE[f.suffix])
         m = re.fullmatch(r"/v1/videos/([^/]+)/hold", path)
         if m:
             return self._hold(m.group(1))
@@ -619,11 +691,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(404, f"no video {m.group(1)}")
             if not m.group(2):
                 return self._send_json(200, public(job))
-            part = "segment.mp4" if job.get("extends") and "part=segment" in self.path.partition("?")[2] else "video.mp4"
-            mp4 = Path(job["dir"]) / part
-            if job.get("status") != "completed" or not mp4.is_file():
+            import urllib.parse
+            q = urllib.parse.parse_qs(self.path.partition("?")[2])
+            part = "segment" if job.get("extends") and (q.get("part") or [""])[0] == "segment" else "video"
+            fmt = (q.get("format") or q.get("variant") or [""])[0].lower()
+            if fmt in ("video", ""):          # OpenAI's variant=video: the default file
+                fmt = None
+            if fmt not in (None, "mkv", "mp4"):
+                return self._error(400, "format must be mkv (lossless, default) or mp4 (playable preview)")
+            if job.get("status") != "completed":
                 return self._error(409, f"video {job['id']} is {job.get('status')}")
-            return self._send_file(mp4)
+            f = video_file(job, fmt, part)
+            if not f:
+                return self._error(404, f"video {job['id']} has no {fmt or 'file'}"
+                                        + (" (the lossless file was pruned or the video predates it)" if fmt == "mkv" else ""))
+            return self._send_file(f, CTYPE[f.suffix])
         self._error(404, f"unknown path {self.path}")
 
     def _html(self, title, body, script=""):
@@ -646,24 +728,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_file(png, "image/png")
             return self._html("图片", f'<img src="/media/{im.group(1)}.png" alt="{im.group(1)}"><div class="meta">{im.group(1)}'
                                       f'</div><a class="btn" href="/media/{im.group(1)}.png" download>下载 PNG</a>')
-        m = re.fullmatch(r"(video_[0-9a-f]{24})(\.mp4|/status)?", name)
+        m = re.fullmatch(r"(video_[0-9a-f]{24})(\.mp4|\.mkv|/status)?", name)
         job = load_job(out, m.group(1)) if m else None
         if not job:
             return self._error(404, "no such video")
         vid, kind = m.group(1), m.group(2)
         if kind == "/status":
             return self._send_json(200, {k: job.get(k) for k in ("id", "status", "progress", "phase", "seconds", "size")})
-        mp4 = Path(job["dir"]) / "video.mp4"
-        if kind == ".mp4":
-            if job.get("status") != "completed" or not mp4.is_file():
+        if kind in (".mp4", ".mkv"):
+            if job.get("status") != "completed":
                 return self._error(409, f"video {vid} is {job.get('status')}")
-            return self._send_file(mp4)
+            f = video_file(job, kind[1:])
+            if not f:
+                return self._error(404, f"video {vid} has no {kind[1:]} file")
+            return self._send_file(f, CTYPE[f.suffix])
         if job.get("status") == "completed":
             st = job.get("settings") or {}
             info = (f"{job['size']} · {job['seconds']} 秒" + (f"（续写新增 {job.get('segment_seconds')} 秒）" if job.get("extends") else "")
                     + f" · {st.get('preset')} · seed {job.get('seed')} · 渲染 {(job.get('timings') or {}).get('render_s')} 秒 · {vid}")
+            lossless = (f'<a class="btn" href="/media/{vid}.mkv" download>下载无损原件（MKV：FFV1 + 32 位浮点音频）</a> '
+                        if (Path(job["dir"]) / "video.mkv").is_file() else "")
             return self._html("视频", f'<video controls playsinline src="/media/{vid}.mp4"></video><div class="meta">{info}</div>'
-                                      f'<a class="btn" href="/media/{vid}.mp4" download>下载 MP4</a>')
+                                      + lossless + f'<a class="btn" href="/media/{vid}.mp4" download>下载 MP4（预览，有损）</a>')
         if job.get("status") == "failed":
             return self._html("视频", f"渲染失败：{(job.get('error') or {}).get('message', '')}")
         body = (f'<p id="s">渲染中 {job.get("progress", 0)}%</p><progress id="p" max="100" value="{job.get("progress", 0)}">'
@@ -798,7 +884,7 @@ class Handler(BaseHTTPRequestHandler):
         prev = None
         if fields.get("extend_from"):
             prev = load_job(self.server.out_dir, str(fields["extend_from"]))
-            if not prev or prev.get("status") != "completed" or not (Path(prev["dir"]) / "video.mp4").is_file():
+            if not prev or prev.get("status") != "completed" or not video_file(prev):
                 raise BadRequest(f"extend_from: {fields['extend_from']} is not a completed video on this server")
             if fields.get("size") not in (None, "") and parse_size(fields.get("size")) != parse_size(prev["size"]):
                 raise BadRequest(f"extend_from: a continuation keeps the size of the video ({prev['size']})")
@@ -814,7 +900,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = d / ("upload" + sniff_ext(upload, "video", "video"))
             raw.write_bytes(upload)
             size = parse_size(fields.get("size")) if fields.get("size") not in (None, "") else None
-            src, size = normalize_upload(raw, d / "source.mp4", size)
+            src, size = normalize_upload(raw, d / "source.mkv", size)
             prev = {"id": "upload", "dir": str(d), "size": f"{size[0]}x{size[1]}", "status": "completed",
                     "parts": [[str(src), 0.0, None]], "full": str(src)}
             fields["size"] = prev["size"]
@@ -885,10 +971,17 @@ class Handler(BaseHTTPRequestHandler):
 
         response_format = str(fields.get("response_format") or "").lower()
         if not response_format:
-            response_format = "mp4" if "video/mp4" in self.headers.get("Accept", "") else "json"
-        if response_format not in ("json", "b64_json", "mp4"):
-            raise BadRequest("response_format must be json, b64_json or mp4")
-        wait = parse_bool(fields.get("wait", False)) or response_format in ("b64_json", "mp4")
+            accept = self.headers.get("Accept", "")
+            response_format = ("mkv" if "video/x-matroska" in accept else "mp4" if "video/mp4" in accept else "json")
+        if response_format not in ("json", "b64_json", "mkv", "mp4"):
+            raise BadRequest("response_format must be json, b64_json, mkv (lossless file) or mp4 (playable preview)")
+        b64_format = str(fields.get("output_format") or "mkv").lower()
+        if b64_format not in ("mkv", "mp4"):
+            raise BadRequest("output_format must be mkv (lossless, default) or mp4 (playable preview)")
+        if response_format == "b64_json":
+            response_format = "b64_json:" + b64_format
+        wait = parse_bool(fields.get("wait", False)) or response_format.startswith("b64_json") or \
+            response_format in ("mkv", "mp4")
 
         first = (files.get("first_frame") or files.get("input_reference") or [None])[0]
         last = (files.get("last_frame") or [None])[0]
@@ -909,7 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
         argv = [str(H3_BIN), "--profile", "-d", models_dir, "-p", prompt,
                 "--width", str(width), "--height", str(height), "--frames", str(frames),
                 "--steps", str(p["steps"]), "--layers", str(p["layers"]), "--seed", str(seed),
-                "-o", str(d / ("segment.mp4" if prev else "video.mp4"))]
+                "-o", str(d / ("segment.mkv" if prev else "video.mkv"))]
         argv += ["--core-reuse", str(p["core_reuse"])] if "core_reuse" in p else ["--reuse", str(p["reuse"])]
         if p.get("token_reduction"):
             argv.append("--token-reduction")
@@ -933,11 +1026,11 @@ class Handler(BaseHTTPRequestHandler):
             argv += ["--ref-image", str(f)]
         vid_paths = []          # (path, audio) in <Video N> order; an extended video's tail is <Video 1>
         if prev:
-            full = Path(prev.get("full") or Path(prev["dir"]) / "video.mp4")
-            tail = d / "context.mp4"
+            full = Path(prev.get("full") or video_file(prev))
+            tail = d / "context.mkv"      # lossless: the model sees the earlier video's own pixels and samples
             r = subprocess.run([FFMPEG, "-v", "error", "-y", "-sseof", f"-{ctx_frames / FPS:.4f}", "-i", str(full),
-                                "-frames:v", str(ctx_frames), "-c:v", "libx264", "-crf", "12", "-preset", "veryfast",
-                                "-c:a", "aac", "-b:a", "192k", str(tail)], capture_output=True, text=True)
+                                "-frames:v", str(ctx_frames), "-vf", "format=gbrp"] + LOSSLESS_ARGS + [str(tail)],
+                               capture_output=True, text=True)
             if r.returncode != 0 or not tail.is_file():
                 raise BadRequest(f"extend_from: cannot cut the last {ctx_frames / FPS:.1f} s: {r.stderr.strip()[-200:]}")
             vid_paths.append((tail, True))
@@ -985,7 +1078,7 @@ class Handler(BaseHTTPRequestHandler):
                                 ("fl2va" if first or last else "t2va")),
                "dir": str(d), "content_path": f"/v1/videos/{job_id}/content"}
         if prev:   # earlier parts minus the re-created context, then the whole new render (finish -> build_video)
-            parts = trim_parts_end(job_parts(prev), ctx_frames / FPS) + [[str(d / "segment.mp4"), 0.0, None]]
+            parts = trim_parts_end(job_parts(prev), ctx_frames / FPS) + [[str(d / "segment.mkv"), 0.0, None]]
             (d / "parts.json").write_text(json.dumps(parts))
             job.update(extends=prev["id"], segment_seconds=round((frames - ctx_frames) / FPS, 3),
                        seconds=round(parts_seconds(parts[:-1]) + frames / FPS, 3),
@@ -1020,7 +1113,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, public(job))
 
     def _run(self, job, argv, env, response_format):
-        streaming = response_format in ("json", "b64_json")
+        streaming = response_format == "json" or response_format.startswith("b64_json")
         disconnected = threading.Event()
         done = threading.Event()
         render = Render(job, argv, env)
@@ -1062,16 +1155,18 @@ class Handler(BaseHTTPRequestHandler):
         if disconnected.is_set():
             self.close_connection = True
             return
-        mp4 = Path(job["dir"]) / "video.mp4"
         try:
             if streaming:
                 payload = public(job)
-                if response_format == "b64_json" and job["status"] == "completed":
-                    payload["b64_json"] = base64.b64encode(mp4.read_bytes()).decode()
+                if response_format.startswith("b64_json") and job["status"] == "completed":
+                    f = video_file(job, response_format.partition(":")[2])
+                    payload["output_format"] = f.suffix[1:]
+                    payload["b64_json"] = base64.b64encode(f.read_bytes()).decode()
                 self._chunk(json.dumps(payload).encode())
                 self._chunk(b"")
             elif job["status"] == "completed":
-                self._send_file(mp4)
+                f = video_file(job, response_format)
+                self._send_file(f, CTYPE[f.suffix])
             else:
                 self._send_json(500, {"error": {"message": job["error"]["message"], "type": "server_error",
                                                 "code": job["error"]["code"]}, "video": public(job)})
@@ -1105,13 +1200,19 @@ def execute(job, render, t0, disconnected=None):
     except Exception as e:  # spawn failure etc.
         rc, timings, tail = -1, {}, [repr(e)]
     job["timings"] = dict(timings, queued_s=round(t_start - t0, 2), render_s=round(time.time() - t_start, 2))
-    mp4 = Path(job["dir"]) / "video.mp4"
+    d = Path(job["dir"])
+    mkv, mp4 = d / "video.mkv", d / "video.mp4"
     if rc == 0 and job.get("parts"):
         job["phase"] = "joining"
-        if not build_video(job["parts"], mp4):
+        if not build_video(job["parts"], mkv):
             rc, tail = -2, ["h3: rendered the continuation, but joining it to the earlier video failed"]
-    if rc == 0 and mp4.is_file():
-        job.update(status="completed", progress=100, bytes=mp4.stat().st_size)
+    if rc == 0 and mkv.is_file():
+        job["phase"] = "preview"
+        if not make_preview(mkv, mp4):
+            rc, tail = -3, ["h3: rendered the video, but encoding its MP4 preview failed"]
+    if rc == 0 and mkv.is_file() and mp4.is_file():
+        job.update(status="completed", progress=100, bytes=mkv.stat().st_size, lossless=True,
+                   preview_bytes=mp4.stat().st_size)
     else:
         msg = "client disconnected" if render.cancelled else \
             next((l for l in reversed(tail) if l.startswith("h3:")), f"h3 exited with {rc}")
@@ -1121,7 +1222,7 @@ def execute(job, render, t0, disconnected=None):
 
 def job_parts(job):
     """[[path, start_s, end_s|None], ...] that make up a finished video (parts.json; plain renders are one part)."""
-    whole = [[str(Path(job["dir"]) / "video.mp4"), 0.0, None]]
+    whole = [[str(video_file(job) or Path(job["dir"]) / "video.mp4"), 0.0, None]]
     if job.get("parts"):
         return job["parts"]
     f = Path(job["dir"]) / "parts.json"
@@ -1166,8 +1267,9 @@ def fit_size(w, h):
 
 
 def normalize_upload(src, out, size=None):
-    """An uploaded starting video -> 24 fps H.264 + 32 kHz stereo AAC (silence if it has no sound) at a supported size:
-    its own aspect ratio by default, else `size` (scaled to cover, then centre-cropped)."""
+    """An uploaded starting video -> 24 fps, 32 kHz stereo (silence if it has no sound) at a supported size: its own
+    aspect ratio by default, else `size` (scaled to cover, then centre-cropped). Stored losslessly (FFV1 RGB +
+    pcm_f32le) so the conversion is the only change before the model and the joined result see it."""
     r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
                         "stream=width,height,duration:format=duration", "-of", "json", str(src)],
                        capture_output=True, text=True)
@@ -1185,13 +1287,12 @@ def normalize_upload(src, out, size=None):
     if not audio:
         args += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=32000"]
     args += ["-map", "0:v:0", "-map", "0:a:0" if audio else "1:a:0",
-             "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},setsar=1"]
+             "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},setsar=1,format=gbrp"]
     if audio:
         args += ["-af", "apad"]            # a shorter soundtrack is padded with silence ...
     # ... and everything is cut to the picture's length (-shortest does not stop apad, and a longer soundtrack
     # would otherwise leave seconds without picture at the end, where the continuation context is cut)
-    args += ["-t", f"{dur:.3f}", "-c:v", "libx264", "-crf", "14", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac",
-             "-b:a", "192k", "-ar", "32000", "-ac", "2", "-movflags", "+faststart", str(out)]
+    args += ["-t", f"{dur:.3f}"] + LOSSLESS_ARGS + ["-ar", "32000", "-ac", "2", str(out)]
     r = subprocess.run(args, capture_output=True, text=True)
     if r.returncode != 0 or not out.is_file():
         raise BadRequest(f"video: cannot convert it: {r.stderr.strip()[-200:]}")
@@ -1199,19 +1300,20 @@ def normalize_upload(src, out, size=None):
 
 
 def build_video(parts, out):
-    """Encode the parts (h3 renders or normalized uploads, trimmed) into one MP4. Every source is encoded only here,
-    so chained extensions do not pile up re-encoding losses."""
+    """Join the parts (h3 renders or normalized uploads, trimmed) into one lossless MKV (FFV1 RGB + pcm_f32le): the
+    renders' frames and samples are copied exactly; parts of jobs from before 2026-11-29 are MP4s (decoded as they
+    are). The preview MP4 is made from it afterwards (one lossy encode, never chained)."""
     args, chains = [FFMPEG, "-v", "error", "-y"], []
     for i, (path, start, end) in enumerate(parts):
         args += ["-i", path]
         rng = f"start={start:.4f}" + (f":end={end:.4f}" if end is not None else "")
-        chains.append(f"[{i}:v]trim={rng},setpts=PTS-STARTPTS[v{i}];[{i}:a]atrim={rng},asetpts=PTS-STARTPTS[a{i}]")
+        chains.append(f"[{i}:v]trim={rng},setpts=PTS-STARTPTS,format=gbrp[v{i}];"
+                      f"[{i}:a]atrim={rng},asetpts=PTS-STARTPTS,aformat=sample_fmts=flt:sample_rates=32000[a{i}]")
     graph = ";".join(chains) + ";" + "".join(f"[v{i}][a{i}]" for i in range(len(parts))) + \
         f"concat=n={len(parts)}:v=1:a=1[v][a]"
-    tmp = out.with_suffix(".tmp.mp4")
-    r = subprocess.run(args + ["-filter_complex", graph, "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "16",
-                               "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "32000",
-                               "-movflags", "+faststart", str(tmp)], capture_output=True, text=True)
+    tmp = out.with_suffix(".tmp" + out.suffix)
+    r = subprocess.run(args + ["-filter_complex", graph, "-map", "[v]", "-map", "[a]"] + LOSSLESS_ARGS + [str(tmp)],
+                       capture_output=True, text=True)
     if r.returncode != 0:
         log.warning("joining parts failed: %s", r.stderr.strip()[-300:])
         return False

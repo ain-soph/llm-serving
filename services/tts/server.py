@@ -4,8 +4,9 @@ Endpoints:
   GET  /health            readiness probe for llama-swap's checkEndpoint (200 once the model is loaded)
   GET  /v1/models         lists the single model ID
   GET  /v1/audio/voices   preset voices (CustomVoice) and the OpenAI voice names mapped onto them
-  POST /v1/audio/speech   JSON: model, input, voice, instructions, response_format (mp3|opus|aac|flac|wav|pcm),
-                          speed (0.25-4.0), stream_format (audio|sse); extensions: language (auto|chinese|english|...),
+  POST /v1/audio/speech   JSON: model, input, voice, instructions, response_format (wav|flac|pcm|mp3|aac|opus,
+                          default wav), speed (0.25-4.0), stream_format (audio|sse); extensions: bitrate (kbit/s for
+                          mp3 / aac / opus; default the encoder's highest), language (auto|chinese|english|...),
                           ref_audio (base64 or data: URL, any format ffmpeg reads) + ref_text (Base / clone model),
                           seed (int, reproducible sampling), temperature (0 = greedy)
 
@@ -23,15 +24,26 @@ Fish Audio Drama 3 (config.json model_type fish_drama3, mlx-audio fish_drama3, 2
   voice across a long text). `ref_audio` + `ref_text` (both required) clone a voice; otherwise `voice` picks a
   built-in prompt voice from --voices (zh / en), and anything else (OpenAI names, none) lets the model choose a
   voice (it varies with the seed). Delivery cues go inline in the text ("[whispers]", "[laughs]"); `instructions`
-  is refused. `<|speaker:N|>` tags (0-15) switch speakers. Native rate 44.1 kHz (wav / mp3 / ...); pcm is
-  resampled to 24 kHz as OpenAI defines it.
+  is refused. `<|speaker:N|>` tags (0-15) switch speakers. Native rate 44.1 kHz.
   Several references (2026-11-29): `ref_audio` and `ref_text` may be arrays of the same length (one transcript per
   clip). A transcript starting with `<|speaker:k|>` (or `ref_speaker`: an int / an array of ints 0-15, written as
   that prefix) gives the clip to speaker k; untagged clips are speaker 0, so several clips of one voice also work.
   This is the official Drama 3 usage (fish-speech `--reference_speaker`: tags decide the role, order does not
   matter). `voice` may also be an array of built-in names: entry i becomes speaker i. Limits: DRAMA_REF_* below.
 
-Audio is streamed as it is generated (chunked transfer; pcm = 24 kHz mono s16le). Long input is split into
+Output formats (user principle 2026-11-29: the default keeps the model's output unchanged; lossy formats are options).
+Every model outputs mono float32 samples at its own fixed rate (Qwen3-TTS 24 kHz, Drama 3 44.1 kHz, IndexTTS
+22.05 kHz); the rate is never resampled and is not a parameter. X-Sample-Rate / X-Channels / X-Sample-Format headers
+say what was sent.
+  wav (default)  32-bit IEEE float WAV, the model's samples bit for bit (no clipping, no quantization)
+  flac           24-bit integer FLAC (FLAC has no float: samples are clipped to [-1, 1] and rounded to 24 bits)
+  pcm            raw s16le at the native rate (OpenAI defines pcm as 24 kHz s16le; here the rate is the model's,
+                 never resampled; Content-Type audio/pcm;rate=N;channels=1)
+  mp3 / aac / opus  lossy; bitrate (kbit/s) optional, default the highest the encoder takes at the model's rate
+                 (max_bitrate: mp3 320 at 32-48 kHz but 160 at 16-24 kHz (MPEG-2 layer III), aac 6144 bits per 1024-sample
+                 frame = 144 at 24 kHz / 264 at 44.1 kHz, opus 256; opus resamples to 48 kHz, its full-band rate)
+Before 2026-11-29 the default was mp3 128k, wav / flac / pcm were 16-bit and pcm was resampled to 24 kHz.
+Audio is streamed as it is generated (chunked transfer). Long input is split into
 paragraphs and sentences of at most --max-chars characters, generated one after another; each piece stops after
 50 + 6 x its length frames (12.5 frames/s), which bounds a degenerate generation. Inference runs one request
 at a time on a single worker thread that owns the MLX model (MLX streams are per thread). `speed` != 1 is applied
@@ -62,11 +74,16 @@ log = logging.getLogger("tts-server")
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 SR = 24000
 MAX_INPUT = 20000
-CTYPES = {"mp3": "audio/mpeg", "opus": "audio/ogg", "aac": "audio/aac", "flac": "audio/flac", "wav": "audio/wav",
-          "pcm": "audio/pcm"}
-ENCODE = {"mp3": ["-f", "mp3", "-b:a", "128k"], "opus": ["-f", "ogg", "-c:a", "libopus", "-b:a", "64k"],
-          "aac": ["-f", "adts", "-c:a", "aac", "-b:a", "128k"], "flac": ["-f", "flac"],
-          "wav": ["-f", "wav"], "pcm": ["-f", "s16le"]}
+DEFAULT_FORMAT = "wav"
+CTYPES = {"wav": "audio/wav", "flac": "audio/flac", "pcm": "audio/pcm", "mp3": "audio/mpeg", "aac": "audio/aac",
+          "opus": "audio/ogg"}
+ENCODE = {"wav": ["-c:a", "pcm_f32le", "-f", "wav"], "flac": ["-c:a", "flac", "-sample_fmt", "s32",
+                                                              "-bits_per_raw_sample", "24", "-f", "flac"],
+          "pcm": ["-c:a", "pcm_s16le", "-f", "s16le"], "mp3": ["-c:a", "libmp3lame", "-f", "mp3"],
+          "aac": ["-c:a", "aac", "-f", "adts"], "opus": ["-c:a", "libopus", "-f", "ogg"]}
+# lossy formats: lowest kbit/s the encoder accepts (the highest depends on the sample rate: max_bitrate)
+BITRATES = {"mp3": 8, "aac": 8, "opus": 6}
+SAMPLE_FORMAT = {"wav": "f32le", "flac": "s24", "pcm": "s16le"}
 # OpenAI voice names -> preset speakers (female: Vivian / Serena, male: Ryan / Aiden / Uncle_Fu)
 OPENAI_VOICES = {"alloy": "vivian", "coral": "vivian", "marin": "vivian", "nova": "serena", "shimmer": "serena",
                  "sage": "serena", "echo": "ryan", "ash": "ryan", "verse": "ryan", "fable": "aiden",
@@ -154,7 +171,7 @@ class Engine:
         self.model_dir, self.cache_mb, self.max_chars = model_dir, cache_mb, max_chars
         self.voices_file, self.s3tokenizer = voices, s3tokenizer
         self.ready = False
-        self.sr = SR
+        self.sr = SR   # replaced by the model's own rate once it is loaded
         self.pool = cf.ThreadPoolExecutor(1)
         self.pool.submit(self._load).result()
 
@@ -187,8 +204,10 @@ class Engine:
         else:
             self.kind = getattr(self.model.config, "tts_model_type", "base")
             self.speakers = sorted(s.lower() for s in (self.model.supported_speakers or []))
+            self.sr = int(getattr(self.model, "sample_rate", None) or SR)   # 24 kHz (12 Hz tokenizer)
         mx.clear_cache()
-        log.info("loaded %s (%s) in %.1f s, speakers %s", self.model_dir, self.kind, time.time() - t, self.speakers)
+        log.info("loaded %s (%s, %d Hz) in %.1f s, speakers %s", self.model_dir, self.kind, self.sr, time.time() - t,
+                 self.speakers)
         self.ready = True
 
     def options(self, req: dict) -> dict:
@@ -410,14 +429,49 @@ class Server(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
-def wav_header(sr: int = SR) -> bytes:
-    """Streaming WAV header (sizes unknown: 0xFFFFFFFF, as ffmpeg and OpenAI do)."""
-    return (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, sr, sr * 2, 2, 16)
+def wav_header(sr: int) -> bytes:
+    """Streaming 32-bit float WAV header (sizes unknown: 0xFFFFFFFF, as ffmpeg and OpenAI do): WAVE_FORMAT_IEEE_FLOAT,
+    an 18-byte fmt chunk and the fact chunk that non-PCM WAV files carry."""
+    return (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVE"
+            + b"fmt " + struct.pack("<IHHIIHHH", 18, 3, 1, sr, sr * 4, 4, 32, 0)
+            + b"fact" + struct.pack("<II", 4, 0xFFFFFFFF)
             + b"data" + struct.pack("<I", 0xFFFFFFFF))
+
+
+def f32(chunk: np.ndarray) -> bytes:
+    return np.ascontiguousarray(chunk, dtype="<f4").tobytes()
 
 
 def s16(chunk: np.ndarray) -> bytes:
     return (np.clip(chunk, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
+def max_bitrate(fmt: str, sr: int) -> int:
+    """The highest mono bitrate (kbit/s) the encoder really produces at sample rate sr (ffmpeg clamps above it)."""
+    if fmt == "mp3":   # MPEG-1 layer III (32-48 kHz) up to 320, MPEG-2 (16-24 kHz) 160, MPEG-2.5 (8-12 kHz) 64
+        return 320 if sr >= 32000 else 160 if sr >= 16000 else 64
+    if fmt == "aac":   # ffmpeg's aac: at most 6144 bits per channel per 1024-sample frame
+        return 6144 * sr // 1024 // 1000
+    return 256         # libopus: 256 kbit/s per channel
+
+
+def parse_bitrate(req: dict, fmt: str, sr: int):
+    """kbit/s for a lossy format: the request's `bitrate` ("192", 192, "192k"), else the encoder's highest."""
+    value = req.get("bitrate")
+    if fmt not in BITRATES:
+        if value not in (None, ""):
+            raise BadRequest(f"bitrate applies to {', '.join(BITRATES)}; {fmt} is not compressed lossily")
+        return None
+    low, high = BITRATES[fmt], max_bitrate(fmt, sr)
+    if value in (None, ""):
+        return high
+    try:
+        kbps = int(str(value).lower().rstrip("k"))
+    except ValueError:
+        raise BadRequest("bitrate must be a number of kbit/s")
+    if not low <= kbps <= high:
+        raise BadRequest(f"{fmt} bitrate must be {low}-{high} kbit/s at this model's {sr} Hz")
+    return kbps
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -464,11 +518,12 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(body or b"{}")
             if not isinstance(req, dict):
                 raise BadRequest("body must be a JSON object")
-            fmt = str(req.get("response_format") or "mp3").lower()
+            fmt = str(req.get("response_format") or DEFAULT_FORMAT).lower()
             if fmt not in CTYPES:
                 raise BadRequest(f"response_format must be one of {', '.join(CTYPES)}")
             sse = str(req.get("stream_format") or "audio").lower() == "sse"
             opts = self.server.engine.options(req)
+            opts["bitrate"] = parse_bitrate(req, fmt, self.server.engine.sr)
         except (BadRequest, ValueError, TypeError) as e:
             return self._error(400, str(e))
         if not self.server.engine.ready:
@@ -482,10 +537,16 @@ class Handler(BaseHTTPRequestHandler):
         first = chunks.get()
         if isinstance(first, Exception):
             return self._error(500, f"generation failed: {first}", "server_error")
+        sr = self.server.engine.sr
+        out_sr = 48000 if fmt == "opus" else sr
+        ctype = CTYPES[fmt] + (f";rate={sr};channels=1" if fmt == "pcm" else "")
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream" if sse else CTYPES[fmt])
+        self.send_header("Content-Type", "text/event-stream" if sse else ctype)
         self.send_header("Transfer-Encoding", "chunked")
         self.send_header("X-First-Chunk-Seconds", f"{time.time() - t0:.3f}")
+        self.send_header("X-Sample-Rate", str(out_sr))
+        self.send_header("X-Channels", "1")
+        self.send_header("X-Sample-Format", SAMPLE_FORMAT.get(fmt, f"{fmt} {opts['bitrate']}k"))
         self.end_headers()
 
         def write(data: bytes):
@@ -500,17 +561,20 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 write(data)
 
-        sr = self.server.engine.sr
-        direct = opts["speed"] == 1.0 and (fmt == "wav" or (fmt == "pcm" and sr == SR))
+        direct = opts["speed"] == 1.0 and fmt in ("wav", "pcm")
+        pack = s16 if fmt == "pcm" and direct else f32   # ffmpeg always gets the float samples
         encoder = reader = None
         if not direct:
-            args = [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", str(sr),
+            args = [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "f32le", "-ar", str(sr),
                     "-ac", "1", "-i", "pipe:0"]
             if opts["speed"] != 1.0:
                 args += ["-filter:a", atempo(opts["speed"])]
-            if fmt == "pcm" and sr != SR:
-                args += ["-ar", str(SR)]  # OpenAI pcm is 24 kHz
-            encoder = subprocess.Popen(args + ENCODE[fmt] + ["pipe:1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            args += ENCODE[fmt]
+            if opts["bitrate"]:
+                args += ["-b:a", f"{opts['bitrate']}k"]
+            if fmt == "opus":
+                args += ["-ar", "48000"]
+            encoder = subprocess.Popen(args + ["pipe:1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
             def pump():
                 gone = False
@@ -533,9 +597,9 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 samples += len(chunk)
                 if direct:
-                    emit(s16(chunk))
+                    emit(pack(chunk))
                 else:
-                    encoder.stdin.write(s16(chunk))
+                    encoder.stdin.write(pack(chunk))
                     encoder.stdin.flush()
                 chunk = chunks.get()
         except (BrokenPipeError, ConnectionResetError):

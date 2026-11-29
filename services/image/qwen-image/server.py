@@ -3,7 +3,7 @@
 Endpoints:
   GET  /health                  readiness probe for llama-swap's checkEndpoint
   GET  /v1/models               lists the single model ID
-  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, output_format, background
+  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, output_format, output_compression, background
   POST /v1/images/edits         multipart: prompt, image[] (up to 10), optional mask, size, n, seed, background
 
 Requests block until the image is done, so llama-swap counts them as in flight and never swaps
@@ -18,7 +18,8 @@ adapter registered in QWEN_IMAGE_LORAS by name, default scale 1.0, applied to th
 control_strength (alibaba-pai's Fun ControlNet-Union branch, QWEN_IMAGE_CONTROLNET: a preprocessed control map such as
 canny / depth / pose / HED / lineart / MLSD / scribble / grayscale steers the layout; generations take it as base64 or a
 data URL, edits as a multipart file and then inpaint image[0] where the mask is transparent; strength 0-2, default 1).
-background="transparent" uses the official RGBA prompt template and returns RGBA PNG/WebP.
+background="transparent" uses the official RGBA prompt template and returns RGBA PNG/WebP; "auto" keeps an alpha channel
+the model used (a fully opaque one is dropped: same pixels), "opaque" returns RGB.
 mask follows OpenAI: fully transparent pixels of the mask are repainted, the rest of image[0] is kept.
 
 Usage: .venv/bin/python server.py --port PORT --model DIR [--turbo] [--model-id ID]
@@ -33,6 +34,7 @@ import logging
 import os
 import secrets
 import socketserver
+import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -50,13 +52,14 @@ MAX_N = 4
 DEFAULT_SIDE = 1024
 MIN_SIDE, MAX_SIDE = 256, 2752   # the widest recommended size is 2752x1536 (16:9)
 MAX_AREA = 2400 * 1792           # native 2K: the largest recommended size (4:3); 16:9 and 3:2 are just above 2048²
-OUTPUT_FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP"}
 RGBA_TEMPLATE = ("This is an RGBA image with transparency. {}. "
                  "The image has alpha channel and the background is transparent.")
 MEDIA_DIR = Path(os.environ.get("H3_MEDIA_IMAGES") or Path(__file__).resolve().parents[3] / "data/media/images")
 MEDIA_KEEP_DAYS, MEDIA_KEEP_BYTES = 30, 2 << 30
 
 log = logging.getLogger("qwen-image-server")
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shared/common"))
+import image_output  # noqa: E402  (png default / jpeg / webp encoding, shared by the image servers)
 
 # ---- ControlNet (request field `control_image`, 2026-11-24) -------------------------------------------------------
 # QWEN_IMAGE_CONTROLNET names the control branch (the W8A8 file written by mflux's qwen21_controlnet_w8a8, zero-copy
@@ -68,6 +71,14 @@ MAX_CONTROL_BYTES = 32 << 20
 
 class BadRequest(Exception):
     pass
+
+
+def output_spec(req):
+    """(output_format, quality) from the request; see shared/common/image_output.py (png default, lossless)."""
+    try:
+        return image_output.parse(req)
+    except image_output.OutputError as e:
+        raise BadRequest(str(e))
 
 
 # ---- LoRA adapters (request field `lora`, 2026-11-23) ------------------------------------------------------------
@@ -434,15 +445,13 @@ class Generator:
         prompt = req.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise BadRequest("prompt is required")
-        fmt_name = req.get("output_format") or "png"
-        fmt = OUTPUT_FORMATS.get(fmt_name)
-        if fmt is None:
-            raise BadRequest(f"output_format must be one of {', '.join(OUTPUT_FORMATS)}")
+        fmt = output_spec(req)
+        fmt_name = fmt[0]
         background = req.get("background") or "auto"
         if background not in ("auto", "opaque", "transparent"):
             raise BadRequest("background must be auto, opaque or transparent")
         if background == "transparent":
-            if fmt == "JPEG":
+            if fmt_name == "jpeg":
                 raise BadRequest("background=transparent needs output_format png or webp")
             if (req.get("prompt_enhance") or DEFAULT_ENHANCE) == "off":
                 prompt = RGBA_TEMPLATE.format(prompt.strip().rstrip("."))
@@ -543,11 +552,14 @@ class Generator:
             if (rw, rh) != (width, height):
                 left, top = (rw - width) // 2, (rh - height) // 2
                 image = image.crop((left, top, left + width, top + height))
-            if background != "transparent" or fmt == "JPEG":
+            # The 2.1 VAE decodes RGBA. opaque (or jpeg) -> RGB as requested; auto keeps an alpha channel the model
+            # actually used and drops a fully opaque one (same information); transparent keeps RGBA.
+            if background == "opaque" or fmt_name == "jpeg":
                 image = image.convert("RGB")
-            buf = io.BytesIO()
-            image.save(buf, format=fmt)
-            item = {"b64_json": base64.b64encode(buf.getvalue()).decode(), "seed": seed + i, "id": keep_media(image)}
+            elif background == "auto":
+                image = image_output.opaque(image)
+            item = {"b64_json": base64.b64encode(image_output.encode(image, *fmt)).decode(), "seed": seed + i,
+                    "id": keep_media(image)}
             if revised:
                 item["revised_prompt"] = revised
             data.append(item)

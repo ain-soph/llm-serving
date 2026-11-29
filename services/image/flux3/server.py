@@ -3,7 +3,7 @@
 Endpoints:
   GET  /health                  readiness probe for llama-swap's checkEndpoint
   GET  /v1/models               lists the single model ID
-  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, steps, output_format
+  POST /v1/images/generations   JSON: prompt, size ("WxH" or "auto"), n, seed, steps, output_format (png default | jpeg | webp), output_compression
   POST /v1/images/edits         multipart: prompt, image[] (1..10 references), size ("WxH" or "auto"), n, seed, steps
 
 Usage: .venv/bin/python server.py --port PORT --model DIR [--model-id ID] [--cache-mb N]
@@ -18,6 +18,7 @@ import logging
 import os
 import secrets
 import socketserver
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,15 +34,24 @@ MAX_REFERENCES = 10
 MAX_N = 4
 DEFAULT_SIDE = 1024
 MIN_SIDE, MAX_SIDE = 256, 2048
-OUTPUT_FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP"}
 MEDIA_DIR = Path(os.environ.get("H3_MEDIA_IMAGES") or Path(__file__).resolve().parents[3] / "data/media/images")
 MEDIA_KEEP_DAYS, MEDIA_KEEP_BYTES = 30, 2 << 30
 
 log = logging.getLogger("flux3-server")
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "shared/common"))
+import image_output  # noqa: E402  (png default / jpeg / webp encoding, shared by the image servers)
 
 
 class BadRequest(Exception):
     pass
+
+
+def output_spec(req):
+    """(output_format, quality) from the request; see shared/common/image_output.py (png default, lossless)."""
+    try:
+        return image_output.parse(req)
+    except image_output.OutputError as e:
+        raise BadRequest(str(e))
 
 
 def keep_media(image):
@@ -112,10 +122,8 @@ class Generator:
         prompt = req.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise BadRequest("prompt is required")
-        fmt_name = req.get("output_format") or "png"
-        fmt = OUTPUT_FORMATS.get(fmt_name)
-        if fmt is None:
-            raise BadRequest(f"output_format must be one of {', '.join(OUTPUT_FORMATS)}")
+        fmt = output_spec(req)
+        fmt_name = fmt[0]
         width, height = parse_size(req.get("size"), allow_auto_none=bool(refs))
         n = parse_int(req.get("n"), "n", 1, 1, MAX_N)
         seed = parse_int(req.get("seed"), "seed", secrets.randbelow(2 ** 31), 0, 2 ** 32 - 1)
@@ -149,9 +157,8 @@ class Generator:
             )
             image = result.image.convert("RGB")
             mx.clear_cache()
-            buf = io.BytesIO()
-            image.save(buf, format=fmt)
-            data.append({"b64_json": base64.b64encode(buf.getvalue()).decode(), "seed": seed + i, "id": keep_media(image)})
+            data.append({"b64_json": base64.b64encode(image_output.encode(image, *fmt)).decode(), "seed": seed + i,
+                         "id": keep_media(image)})
             log.info("generated %dx%d refs=%d steps=%d seed=%d in %.1fs",
                      image.width, image.height, len(refs or ()), steps, seed + i, time.time() - t)
         return {"created": int(time.time()), "output_format": fmt_name, "data": data}

@@ -295,7 +295,7 @@ MCP 工具 `separate_vocals(audio="", stems="both")`：`audio` 留空 = 对话�
 
 | 工具 | 后端 | 默认 |
 | --- | --- | --- |
-| `speak` | `/v1/audio/speech` | `qwen3-tts`、`vivian`；`-design` 用 `instructions` 描述音色（粤语用它）；`-clone` 用参考音频 + 文字稿；`fish-drama-3` 可给参考音频 / 文字稿列表（多说话人，见上节） |
+| `speak` | `/v1/audio/speech` | `qwen3-tts`、`vivian`；`-design` 用 `instructions` 描述音色（粤语用它）；`-clone` 用参考音频 + 文字稿；`fish-drama-3` 可给参考音频 / 文字稿列表（多说话人，见上节）；`output_format` 默认 `wav`（模型原样的 32 位浮点，24 kHz 约 5.8 MB／分钟），可选 `flac`（24 位）、`mp3`／`aac`／`opus`（最高码率）；2026-11-29 以前固定 MP3 128k |
 | `separate_vocals` | `/v1/audio/separations` | `bs-roformer-leap-xe`；`stems` = both／vocals／instrumental，返回 MP3（见上节） |
 | `rerank` | `/v1/rerank` | `qwen3-reranker-4b`，返回按分数排序的 `[{index, score, text}]` |
 | `decide` | `/v1/decisions`（或 SystemOne） | `elephant-1`（能与聊天模型共存）；`joey-1`（2B，最快，也能共存，16K token 约 0.95 s）；`mammoth-1` 会卸下聊天模型 |
@@ -307,13 +307,16 @@ MCP 工具 `separate_vocals(audio="", stems="both")`：`audio` 留空 = 对话�
 issue open-webui#34074）。所以：
 
 - 图片：markdown `![image](URL)`。
-- `speak` 的语音：MP3 存进对话文件库（`/api/v1/files/<id>/content`），模型调用 Open WebUI 内置工具 `display_file`
-  显示可播放的文件卡片（模型开着内置工具时才有这个工具）；没有时写一行 `<div><audio>URL</audio></div>`。
-  MCP 返回里的音频内容 Open WebUI 只接受 WAV，MP3 会被丢掉，不能靠它出播放器。
-- 视频（`/media/<id>.mp4`，不在对话文件库里，`display_file` 打不开）：写一行 `<div><video>URL</video></div>`。
+- `speak` 的语音：默认 32 位浮点 WAV（长度字段补成真实值后）存进对话文件库（`/api/v1/files/<id>/content`；浏览器能直接播放），
+  模型调用 Open WebUI 内置工具 `display_file` 显示可播放的文件卡片（模型开着内置工具时才有这个工具）；没有时写一行
+  `<div><audio>URL</audio></div>`。有对话文件库时工具结果里不再内嵌音频（MCP 返回里的音频内容 Open WebUI 只接受 WAV，不出播放器）；
+  其他 MCP 客户端收到内嵌音频。
+- 视频（`/media/<id>.mp4`，不在对话文件库里，`display_file` 打不开）：写一行 `<div><video>URL</video></div>`。播放用的是 MP4 预览
+  （H.264 + AAC）；2026-11-29 起工具结果另给无损原件 `/media/<id>.mkv`（FFV1 + 32 位浮点音频，浏览器不能播放，只作下载链接）。
 - 这类行要单独成段（前后空一行，不放在列表里）；两行紧挨着时只有第一行生效。不要写 `<audio controls src=…>`。
 - 视频管道 `minimax_h3_video`（直接选“MiniMax H3 视频”模型，不经聊天模型）v1.2.2 起也输出这种行（地址是对话文件库的
-  `/api/v1/files/<id>/content`）。聊天模型里的视频工具只有 MCP 的 `generate_video`／`extend_video`／`get_video`：早期的
+  `/api/v1/files/<id>/content`）。v1.2.3（2026-11-29）显式取 `/content?format=mp4` 存进文件库（API 默认已改为无损 MKV），
+  并附无损原件下载链接。聊天模型里的视频工具只有 MCP 的 `generate_video`／`extend_video`／`get_video`：早期的
   Open WebUI 原生工具 `minimax_h3_video_tool` 是 MCP 上线前的过渡品，2026-11-27 已删除。
 
 环境变量：`LLAMA_SWAP_URL`（网关，默认 `http://127.0.0.1:8080`）、`LLAMA_SWAP_KEY`、`MCP_TOKENS`（逗号分隔，每个客户端一个）、

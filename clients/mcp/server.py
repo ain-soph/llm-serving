@@ -338,12 +338,16 @@ def fallback_note(job):
 
 def video_done_text(job):
     page, file = links(job["id"])
+    # the player needs the MP4 preview (H.264 + AAC); the lossless original (FFV1 + float PCM in MKV, 2026-11-29) is
+    # the download browsers cannot play
+    lossless = (f"Lossless original (MKV: FFV1 RGB frames + 32-bit float audio, the model's output exactly; large, "
+                f"not playable in browsers): {PUBLIC}/media/{job['id']}.mkv\n" if job.get("lossless") else "")
     return (f"Video ready: {describe_video(job)}.\n{fallback_note(job)}"
             f"To show the player in the chat, put this exact line in your reply, alone, with a blank line before and "
             f"after it (not inside a list): <div><video>{file}</video></div>\n"
             f"Keep the <div>: a bare <video> line or a src= attribute shows as raw text in Open WebUI, and "
             f"display_file cannot open /media/ links.\n"
-            f"Watch/download page: {page} (download: {file}).\n"
+            f"Watch/download page: {page} (MP4 preview, H.264: {file}).\n{lossless}"
             f"Tell the user what was made, give the page link, and offer to continue it: extend_video adds up to about "
             f"12 s per step from a description of what happens next (keep the id {job['id']}).")
 
@@ -848,6 +852,36 @@ async def embed(texts: list[str], input_type: Literal["", "query", "document"] =
     return json.dumps({"model": model, "dimensions": len(vecs[0]) if vecs else 0, "vectors": vecs})
 
 
+def wav_with_sizes(data):
+    """A streamed WAV (RIFF / data sizes 0xFFFFFFFF, plus fact for float) with its real sizes filled in."""
+    import struct
+    i = data.find(b"data", 12)
+    if data[:4] != b"RIFF" or i < 0:
+        return data
+    body = len(data) - (i + 8)
+    out = bytearray(data)
+    out[4:8] = struct.pack("<I", len(data) - 8)
+    out[i + 4:i + 8] = struct.pack("<I", body)
+    j = data.find(b"fact", 12, i)
+    if j >= 0:   # fact: samples per channel (float32 here: 4 bytes per sample)
+        channels, bits = struct.unpack("<H", data[22:24])[0], struct.unpack("<H", data[34:36])[0]
+        out[j + 8:j + 12] = struct.pack("<I", body // max(1, channels * bits // 8))
+    return bytes(out)
+
+
+def media_seconds(data):
+    """Duration of an encoded audio file via ffprobe (0 if unknown)."""
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(data)
+        f.flush()
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f.name],
+                           capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
 async def owui_upload(ctx, data, name, ctype):
     """Store a generated file in the calling Open WebUI chat's files; its content URL, or None without chat context."""
     chat_id, _, _ = chat_context(ctx)
@@ -866,9 +900,12 @@ async def owui_upload(ctx, data, name, ctype):
 @friendly
 async def speak(text: str, voice: str = "", instructions: str = "", model: str = "", speed: float = 1.0,
                 reference_audio: str | list[str] = "", reference_text: str | list[str] = "",
+                output_format: Literal["wav", "flac", "mp3", "aac", "opus"] = "wav",
                 ctx: Context = None) -> list:
     """Text to speech (Qwen3-TTS 1.7B: Chinese, English, Japanese, Korean, German, French, Russian, Italian,
-    Spanish, Portuguese). Returns an MP3. ~4x faster than real time; long texts are fine.
+    Spanish, Portuguese). Returns the model's own output by default: WAV, 32-bit float, mono, at the model's rate
+    (Qwen3-TTS 24 kHz, about 5.8 MB per minute; fish-drama-3 44.1 kHz, 10.6 MB per minute). ~4x faster than real
+    time; long texts are fine.
 
     Models:
         - qwen3-tts (default): 9 preset voices; `instructions` sets emotion, style or dialect, e.g. "开心地说" or
@@ -892,9 +929,11 @@ async def speak(text: str, voice: str = "", instructions: str = "", model: str =
         reference_audio: qwen3-tts-clone / fish-drama-3: "att:N", a URL or data: URL of the voice to copy;
             fish-drama-3 also takes a list (one clip per voice)
         reference_text: the exact words spoken in reference_audio (a list of the same length for a list)
+        output_format: "wav" (default, 32-bit float, lossless), "flac" (24-bit), or the smaller lossy "mp3", "aac",
+            "opus" (highest bitrate); only ask for a lossy one when the user wants smaller files
     """
     model = await pick_model("tts", model)
-    body = {"model": model, "input": text, "response_format": "mp3", "speed": max(0.25, min(4.0, speed))}
+    body = {"model": model, "input": text, "response_format": output_format, "speed": max(0.25, min(4.0, speed))}
     if voice:
         body["voice"] = voice
     if instructions:
@@ -914,19 +953,30 @@ async def speak(text: str, voice: str = "", instructions: str = "", model: str =
         r = await c.post(f"{LSW}/v1/audio/speech", json=body, headers=AUTH)
     if r.status_code != 200:
         return [f"Error: speech synthesis failed (HTTP {r.status_code}): {r.text[:300]}"]
-    mp3 = r.content
-    seconds = len(mp3) * 8 / 128000      # the server encodes 128 kbit/s MP3
-    out = [Audio(data=mp3, format="mpeg")]
-    url = await owui_upload(ctx, mp3, f"speech-{int(time.time())}.mp3", "audio/mpeg")
+    audio = r.content
+    rate = int(r.headers.get("x-sample-rate") or 24000)
+    kind = {"wav": f"WAV 32-bit float, {rate} Hz", "flac": f"FLAC 24-bit, {rate} Hz"}.get(
+        output_format, f"{output_format.upper()} {r.headers.get('x-sample-format', '').split(' ')[-1]}".strip())
+    if output_format == "wav":
+        audio = wav_with_sizes(audio)    # streamed with unknown sizes: write the real ones for players and seeking
+        seconds = (len(audio) - audio.find(b"data", 12) - 8) / (4 * rate)
+    else:
+        seconds = await asyncio.to_thread(media_seconds, audio)
+    ext, ctype = {"wav": ("wav", "audio/wav"), "flac": ("flac", "audio/flac"), "mp3": ("mp3", "audio/mpeg"),
+                  "aac": ("aac", "audio/aac"), "opus": ("ogg", "audio/ogg")}[output_format]
+    # In an Open WebUI chat the file goes to the chat's files only (as separate_vocals does): a WAV inside the tool
+    # result would be taken in by Open WebUI as well; other MCP clients get the audio inline.
+    url = await owui_upload(ctx, audio, f"speech-{int(time.time())}.{ext}", ctype)
+    out = [] if url else [Audio(data=audio, format={"mp3": "mpeg", "opus": "ogg"}.get(output_format, output_format))]
     if url:
-        out.append(f"Speech ready (~{seconds:.0f} s, MP3), saved in this chat: {url}. To let the user play it, call "
+        out.append(f"Speech ready (~{seconds:.0f} s, {kind}), saved in this chat: {url}. To let the user play it, call "
                    f"display_file with path \"{url}\" (Open WebUI's built-in tool: a playable card; then do not repeat "
                    f"the file in your reply). If you have no display_file tool, put this exact line in your reply, "
                    f"alone, with a blank line before and after it: <div><audio>{url}</audio></div>\n"
                    f"Never write <audio controls src=...>: Open WebUI ignores the src attribute and shows the tag as "
                    f"raw text.")
     else:
-        out.append(f"Speech ready (~{seconds:.0f} s, MP3), attached above as audio.")
+        out.append(f"Speech ready (~{seconds:.0f} s, {kind}), attached above as audio.")
     return out
 
 

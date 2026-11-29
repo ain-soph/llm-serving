@@ -13,7 +13,9 @@ Tongyi-MAI 的 Z-Image-Turbo（6.15 B 单流 DiT，蒸馏 9 步文生图），�
 | `z-image-turbo` | 9 | 注意力＋前馈 W8A8（ConvRot int8），其余 BF16 | BF16 | BF16 |
 
 请求字段：`prompt`、`size`（每边 256–2048，面积 ≤ 2048²；不是 16 倍数的边按下一个 16 倍数渲染后居中裁回）、`n`（≤ 4）、
-`seed`、`steps`（默认 9）、`output_format`（png／jpeg／webp）。Turbo 没有 CFG，所以没有 `negative_prompt`；不支持编辑、遮罩、透明背景。
+`seed`、`steps`（默认 9）、`output_format`（png 默认／jpeg／webp）、`output_compression`。Turbo 没有 CFG，所以没有 `negative_prompt`；不支持编辑、遮罩、透明背景。
+
+输出（所有图片入口，2026-11-29）：默认 PNG，即模型解码出的 8 位位图本身（无损）；`output_format=jpeg`／`webp` 可选，`output_compression`（OpenAI 字段，0–100，默认 100）= 质量：100 时 jpeg 用质量 100 且不做色度抽样（4:4:4）、webp 用无损模式（逐像素相同），低于 100 为有损。以前 jpeg／webp 用 Pillow 默认质量（75 + 4:2:0／80）。实现：`shared/common/image_output.py`。
 
 ## 权重目录
 

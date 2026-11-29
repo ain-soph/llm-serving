@@ -10,8 +10,30 @@
 | `qwen3-tts-clone` | `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | 声音克隆：`ref_audio`（3–20 s）+ `ref_text`（它的准确转写） |
 | `qwen3-tts-design` | `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | `instructions` 描述要生成的声音 |
 
-扩展字段：`language`、`seed`、`temperature`（0 = 贪心）；`speed` 用 ffmpeg atempo（音调不变）。
+扩展字段：`language`、`seed`、`temperature`（0 = 贪心）、`bitrate`（见下）；`speed` 用 ffmpeg atempo（音调不变）。
 长文本按段落、句子切成每段 ≤ 220 字逐段生成；每段最多生成 50 + 6 × 字数 帧，防止失控生成。
+
+## 输出格式（所有 TTS 入口，2026-11-29 起）
+
+原则（用户 2026-11-29）：默认就是模型的原始输出，不做量化、截幅或重采样；有损格式只作可选项。每个模型输出单声道 float32 样本，
+采样率由模型固定（`qwen3-tts*` 24 kHz、`fish-drama-3` 44.1 kHz、`indextts-2.5` 22.05 kHz），不是参数，响应头
+`X-Sample-Rate`、`X-Channels`、`X-Sample-Format` 写明实际发送的内容。
+
+| `response_format` | 内容 | 是否无损 |
+| --- | --- | --- |
+| `wav`（**默认**） | 32 位浮点 WAV（IEEE float，带 fact 块；流式发送，长度字段为 0xFFFFFFFF，同 OpenAI） | 无损：解码后与模型输出逐位相同 |
+| `flac` | 24 位整数 FLAC（FLAC 没有浮点：先截到 [-1, 1] 再取 24 位） | 量化误差 ≤ 1.2e-7 |
+| `pcm` | 原生采样率的 s16le 裸流，`Content-Type: audio/pcm;rate=<N>;channels=1` | 16 位量化。OpenAI 规定 pcm 是 24 kHz：这里**不重采样**，Drama 3 是 44.1 kHz、IndexTTS 22.05 kHz（以前重采样到 24 kHz），按响应头读 |
+| `mp3`／`aac`／`opus` | 有损；`bitrate`（kbit/s）可选，默认取编码器在该采样率下的最高值 | 有损 |
+
+各编码器的真实上限（超过就 400，不再悄悄被编码器压低）：mp3 在 32–48 kHz 为 320、16–24 kHz（MPEG-2）为 160；
+ffmpeg aac 每声道每帧最多 6144 bit，即 24 kHz 144、22.05 kHz 132、44.1 kHz 264；opus 256（输出重采样到 48 kHz，opus 只有这个全频带采样率）。
+
+**默认值变更（2026-11-29）**：以前默认 mp3 128 kbit/s，wav／flac／pcm 都是截幅后的 16 位，pcm 还被重采样到 24 kHz，
+opus 64k、aac 128k。依赖旧默认的客户端：OpenClaw 显式要 `mp3`（不受影响，码率变为该采样率的最高值）；Open WebUI 朗读收到非 mp3
+时自己转码成 mp3（实测见 reports/media-output-formats.md）；MCP `speak` 默认取 wav（见 clients.md）。
+`bin/regress` 的 TTS 用例本来就请求 `wav`，所以输出从 16 位变成 32 位浮点，金标准按新格式重新录制；重新录制前核对过新的浮点样本
+按旧方式量化成 16 位后与旧金标准逐字节相同（同一模型输出）。
 
 ## 准备步骤
 
@@ -42,7 +64,7 @@ done
 
 - `voice`：`--voices` 里的内置提示音（JSON `{名字: {wav, text}}`，例如 `zh`、`en`）；OpenAI 音色名或不填 = 模型自选音色（随 seed 变）；
   也可以发 `ref_audio`（1–60 s）+ `ref_text`（必须）克隆。`instructions` 不支持（400）。
-- 输出 44.1 kHz；`pcm` 按 OpenAI 的定义重采样到 24 kHz。
+- 输出 44.1 kHz 单声道 float32（格式见上文“输出格式”；`pcm` 也是 44.1 kHz，不再重采样到 24 kHz）。
 - 速度（M5 Ultra）：约 2.6 倍实时，首段音频约 0.17 s；锁定内存约 +41 GB。
 - 正确性：官方参照实现只能在 CUDA 上运行，这里用 ASR 回写（16 句错误 0%）验证，没有逐样本对官方的误差。
 
@@ -53,7 +75,7 @@ hf download mlx-community/fish-audio-drama-3-8bit --revision fedc7cc9 --local-di
 
 ## IndexTTS 2.5
 
-`indextts-2.5` 使用 Swift MLX 运行 [IndexTeam IndexTTS 2.5 的 FP16 转换权重](https://huggingface.co/mlx-community/IndexTTS-2.5-fp16)，以 `POST /v1/audio/speech` 提供参考音频克隆。语言可设为 `zh`、`en`、`ja`、`es`、`ar` 或 `auto`。模型原生输出 22,050 Hz，支持 TTS 服务的 WAV、MP3、FLAC、Opus、AAC、PCM 与 SSE。
+`indextts-2.5` 使用 Swift MLX 运行 [IndexTeam IndexTTS 2.5 的 FP16 转换权重](https://huggingface.co/mlx-community/IndexTTS-2.5-fp16)，以 `POST /v1/audio/speech` 提供参考音频克隆。语言可设为 `zh`、`en`、`ja`、`es`、`ar` 或 `auto`。模型原生输出 22,050 Hz 单声道 float32，格式同上文“输出格式”（默认 32 位浮点 WAV；PCM、FLAC、MP3、AAC、Opus 与 SSE 可选）。
 
 上传 1–15 秒参考音频，`ref_audio` 接受 Base64 或音频 data URL。可选的 `emotion` 接受情绪名称或八个权重，顺序为 happy、angry、sad、afraid、disgusted、melancholic、surprised、calm。权重总和最多 1，`emo_alpha` 控制强度，默认 0.6。选择 `speed` 或 `duration_factor` 之一，取值范围 0.5–2.0。发音标注写在原文中，如 `银<行|HANG2>`。可用 `seed` 固定随机种子。
 
