@@ -34,14 +34,21 @@ Open WebUI 0.13.5 的 Machines（原 Terminal Server）接了两个 [Open Termin
 | 终端 | 用途 | 位置 | 确认 |
 | --- | --- | --- | --- |
 | **容器终端**（id `container`） | **默认、优先用**：写代码、跑脚本、pip / git、处理文件 | Mac mini 容器 `open-terminal`（官方镜像，按 digest 固定），工作目录 = 宿主 `~/docker/data/ai/workspace`（容器内 `~/workspace`） | 不用确认，模型可连续多步调用 |
-| **Mac mini 本机**（id `mac-mini`） | 只在需要改 Mac mini 本机（Homebrew、launchd、`~/docker` 配置等）时手动选 | 宿主原生进程，以登录用户身份运行（没有加 sudo 权限），只监听 `127.0.0.1:8722` | **每次调用都要点“批准”** |
+| **Mac mini 本机**（id `mac-mini`） | 只在需要改 Mac mini 本机（Homebrew、launchd、`~/docker` 配置等）时手动选 | 宿主原生进程，以登录用户身份运行（没有加 sudo 权限），只监听 `127.0.0.1:8722` | 2026-11-29 起不用确认（用户决定），和容器终端一样；11-26～11-29 每次调用都要点“批准” |
 
 - 三个对话模型（`qwen3.8-flash-next`、`-uncensored`、`hy4-flash`）的默认终端 `meta.machineId = container`：新对话自动选容器终端；
   选了终端的新对话里 Code Interpreter 默认关闭（Open WebUI 的设计，终端取代它），需要时在对话里再打开。
 - **确认方式**：Open WebUI 只有“每个对话一个”审批模式（full / ask / auto），没有按工具或按终端的设置。
-  `chat.tool_permissions.enable = true`，auto 关闭，所以界面默认仍是 full（生图等其他工具和以前一样不用确认）；
-  全局过滤函数 `machine_approval_guard`（active + global）在请求选的是 `mac-mini` 时把该轮改成 ask，用户在对话里选了 full 也一样。
-  批准、续跑、子代理、自动化都经同一个对话入口，都受它管。
+  `chat.tool_permissions.enable = true`，auto 关闭，所以界面默认是 full：两个终端和生图等其他工具都不用确认，
+  需要确认时在对话里把审批模式改成 ask。
+  **2026-11-29 用户决定取消本机终端的逐次批准**（“希望跟 docker 命令行一样自动批准”）：全局过滤函数 `machine_approval_guard`
+  改为停用（inactive、非 global，代码和 valves 保留在 Open WebUI 里），连接名从“Mac mini 本机（每次确认）”改为“Mac mini 本机”；
+  `set_terminals.py apply` 不再安装或激活它。11-26～11-29 它在请求选 `mac-mini` 时把该轮强制改成 ask（选了 full 也一样，
+  批准、续跑、子代理、自动化都受它管）。
+  重新启用：在 `clients/open-webui/` 目录把脚本经 ssh 从 stdin 送到 Mac mini 上执行 `docker exec -i -e OT_FILTER_SOURCE="$(cat machine_approval_guard.py)" open-webui python - guard-on < set_terminals.py`
+  （激活 + global，连接名改回“（每次确认）”；函数还在时不需要 `OT_FILTER_SOURCE`），再停用用 `guard-off`。
+  11-29 实测（`test_terminals.py host|container`，full 模式）：本机 5 次调用、容器 6 次调用，都没有暂停、零批准，PASS。
+  11-29 改动前的备份：容器内 `/app/backend/data/{config-backup,function-backup}-20261129-noapproval.json`、`webui.db.20261129-noapproval`。
 - **容器终端的隔离**：uid 1000、无任何 capability、`no-new-privileges`（镜像里 user 的免密 sudo 因此失效）、根文件系统只读、
   不挂 docker.sock、不映射宿主端口；可写的只有 `~/workspace`（唯一的宿主目录）、`/home/user`（命名卷 `open-terminal-home`，
   `pip install --user`、git 配置、缓存都在这里，重建容器不丢）和 `/tmp`（tmpfs 1 GB）；限 2 CPU、3 GB 内存、512 进程。
@@ -53,7 +60,9 @@ Open WebUI 0.13.5 的 Machines（原 Terminal Server）接了两个 [Open Termin
   局域网全部连不上，iptables 改不了；pypi、github 可以访问。
 - **本机终端**：uv 建的独立 venv（不碰系统 Python）；desktop / browser 关闭（macOS 上 desktop 默认就是控制真实桌面）；
   `claude`、`codex`、`hermes` 等编码 agent 的发现被关掉（`OPEN_TERMINAL_*_COMMAND=/usr/bin/false`），否则它们会作为模型出现，
-  在宿主上直接运行而不经过逐次确认。局域网其他机器连不上（只绑 loopback），容器终端也连不上（防火墙）；open-webui 经 OrbStack
+  以宿主用户身份自主运行（11-26 关掉时的理由是它们绕过逐次确认；11-29 起终端本身也不确认了，仍保持关闭）。
+  不用确认意味着模型在本机终端里的命令（Homebrew、launchd、`~/docker` 配置）会直接执行，只在确实要改宿主时选它。
+  局域网其他机器连不上（只绑 loopback），容器终端也连不上（防火墙）；open-webui 经 OrbStack
   的 `host.docker.internal` 访问。launchd 下的进程没有“完全磁盘访问”，碰不到桌面、文稿、下载等受保护目录。
 
 文件（Mac mini；本仓库外的部署副本在 `clients/open-terminal/`，不公开）：
@@ -65,7 +74,7 @@ Open WebUI 0.13.5 的 Machines（原 Terminal Server）接了两个 [Open Termin
 | open-webui compose | `~/docker/compose/ai/open-webui/compose.yaml`：多加网络 `owui-terminal`（镜像仍是 `:main`，watchtower 照常更新） |
 | 本机终端 | `~/.local/share/open-terminal-host/{venv,run.sh}`，key `~/.config/open-terminal-host/api-key`（600） |
 | 本机终端 LaunchAgent | `~/Library/LaunchAgents/com.local.open-terminal-host.plist`，日志 `~/Library/Logs/open-terminal-host/` |
-| Open WebUI 设置 | `clients/open-webui/set_terminals.py`（show / backup / apply / rollback）、过滤函数 `machine_approval_guard.py`、验收 `test_terminals.py` |
+| Open WebUI 设置 | `clients/open-webui/set_terminals.py`（show / backup / apply / rollback / guard-off / guard-on）、过滤函数 `machine_approval_guard.py`（11-29 起停用，`guard-on` / `guard-off` 切换）、验收 `test_terminals.py`（`container` / `host`，full 模式下都应零批准直接执行） |
 
 启停：
 
@@ -121,7 +130,7 @@ Open WebUI（第 2 个 OpenAI 连接，API 类型 Responses，前缀 chatgpt）
   （11-26 撤掉的就是这种设置：会把 uncensored 换出去）。
 - **隔离**：容器官方 `python:slim`（不固定，watchtower 跟随最新 Python）、uid 1000、无 capability、`no-new-privileges`、只读根、不挂 docker.sock、
   不映射端口；`owui-openai` 网络里只有 open-webui 和它。容器终端连不到它（2026-11-26 实测：域名解析不到，IP 也被拒）。
-  凭据在 Mac mini `~/docker/config/openai-plan/siwc/credentials.json`（600），用户账号下的进程可读，本机终端（`mac-mini`，每次调用都要确认）也包括在内。
+  凭据在 Mac mini `~/docker/config/openai-plan/siwc/credentials.json`（600），用户账号下的进程可读，包括本机终端（`mac-mini`；2026-11-29 起不再逐次确认，模型选它时可以直接读到）。
 
 文件（Mac mini；部署副本在 `clients/openai-plan/`，不公开）：
 
