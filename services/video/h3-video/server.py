@@ -69,7 +69,7 @@ POST /v1/videos fields (JSON values or multipart form fields):
 Output (user principle 2026-11-29: the default keeps the model's output; lossy formats are options). H3 renders 24 fps
 RGB (its VAE output rounded to 8 bits per channel inside h3) and 32 kHz stereo float32 audio. Every job keeps
   video.mkv   lossless: FFV1 (intra-only, RGB, so no 4:2:0 chroma) + pcm_f32le; frames and samples decode bit-exact
-              (h3.c fork: an -o path ending in .mkv). About 4.8 MB/s at 512x512 (measured), ~4x at 1344x768. Default of
+              (h3.c fork: an -o path ending in .mkv). Measured 4.8 MB/s at 512x512, 14.3 MB/s at 1344x768. Default of
               /content, b64_json and the "mkv" downloads; browsers cannot play it.
   video.mp4   the playable preview: H.264 CRF 18 yuv420p + AAC 192 kbit/s, encoded from video.mkv with the settings h3
               used for its MP4 before 2026-11-29 (same pixels in, so the same decoded frames). Players, share links, chat embeds.
@@ -379,6 +379,22 @@ def media_seconds(path):
         return float(r.stdout.strip())
     except ValueError:
         return None
+
+
+def video_frames(path):
+    """Number of video frames (packets: every frame of our files is one packet), or None."""
+    r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
+                        "stream=nb_read_packets", "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    try:
+        return int(r.stdout.strip().split(",")[0])
+    except ValueError:
+        return None
+
+
+def video_seconds(path):
+    """Length of the picture (frames / FPS; the soundtrack of a render runs a few ms longer), else the file's."""
+    n = video_frames(path)
+    return n / FPS if n else media_seconds(path)
 
 
 def has_audio_stream(path):
@@ -1028,8 +1044,17 @@ class Handler(BaseHTTPRequestHandler):
         if prev:
             full = Path(prev.get("full") or video_file(prev))
             tail = d / "context.mkv"      # lossless: the model sees the earlier video's own pixels and samples
-            r = subprocess.run([FFMPEG, "-v", "error", "-y", "-sseof", f"-{ctx_frames / FPS:.4f}", "-i", str(full),
-                                "-frames:v", str(ctx_frames), "-vf", "format=gbrp"] + LOSSLESS_ARGS + [str(tail)],
+            # Exactly the last ctx_frames frames (what trim_parts_end drops from the timeline) and the sound from the
+            # first of them on, cut by frame / sample index after decoding (input seeking with -sseof in the MKV
+            # gave 47 frames and 1.96 s of PCM, which h3 refuses: a context soundtrack needs 2 s / 48 frames).
+            first = max(0, (video_frames(full) or ctx_frames) - ctx_frames)
+            graph = f"[0:v]trim=start_frame={first},setpts=PTS-STARTPTS,format=gbrp[v]"
+            maps = ["-map", "[v]"]
+            if has_audio_stream(full):
+                graph += f";[0:a]atrim=start_sample={round(first * 32000 / FPS)},asetpts=PTS-STARTPTS[a]"
+                maps += ["-map", "[a]"]
+            r = subprocess.run([FFMPEG, "-v", "error", "-y", "-i", str(full), "-filter_complex", graph] + maps
+                               + LOSSLESS_ARGS + [str(tail)],      # (-frames:v would also cut the PCM to the frames)
                                capture_output=True, text=True)
             if r.returncode != 0 or not tail.is_file():
                 raise BadRequest(f"extend_from: cannot cut the last {ctx_frames / FPS:.1f} s: {r.stderr.strip()[-200:]}")
@@ -1233,7 +1258,7 @@ def job_parts(job):
 
 def part_seconds(part):
     path, start, end = part
-    return (end if end is not None else media_seconds(path) or 0.0) - start
+    return (end if end is not None else video_seconds(path) or 0.0) - start
 
 
 def parts_seconds(parts):
@@ -1306,9 +1331,13 @@ def build_video(parts, out):
     args, chains = [FFMPEG, "-v", "error", "-y"], []
     for i, (path, start, end) in enumerate(parts):
         args += ["-i", path]
-        rng = f"start={start:.4f}" + (f":end={end:.4f}" if end is not None else "")
-        chains.append(f"[{i}:v]trim={rng},setpts=PTS-STARTPTS,format=gbrp[v{i}];"
-                      f"[{i}:a]atrim={rng},asetpts=PTS-STARTPTS,aformat=sample_fmts=flt:sample_rates=32000[a{i}]")
+        # by frame / sample index (times of k/24 s written as decimals could keep or drop a boundary frame); a part
+        # without an end runs to the end of its picture, so sound and picture of every part have the same length
+        end = end if end is not None else (video_seconds(path) or 0.0)
+        vr = f"start_frame={round(start * FPS)}:end_frame={round(end * FPS)}"
+        ar = f"start_sample={round(start * 32000)}:end_sample={round(end * 32000)}"
+        chains.append(f"[{i}:v]trim={vr},setpts=PTS-STARTPTS,format=gbrp[v{i}];"
+                      f"[{i}:a]atrim={ar},asetpts=PTS-STARTPTS,aformat=sample_fmts=flt:sample_rates=32000[a{i}]")
     graph = ";".join(chains) + ";" + "".join(f"[v{i}][a{i}]" for i in range(len(parts))) + \
         f"concat=n={len(parts)}:v=1:a=1[v][a]"
     tmp = out.with_suffix(".tmp" + out.suffix)

@@ -36,7 +36,7 @@ H3 渲染 24 fps RGB（VAE 输出在 h3 内取整为每通道 8 位）和 32 kHz
 - 续写和上传也保持无损：续写的上下文片段 `context.mkv`、上传起始视频归一化后的 `source.mkv`、拼接后的成片都是 FFV1 + float PCM，
   只有预览有一次有损编码（以前上下文 CRF 12、上传 CRF 14、拼接 CRF 16 各编码一次）。
 - 体积（实测）：512×512 1.6 s 的 MKV 7.8 MB（约 4.8 MB/s，其中 float 音频 0.26 MB/s），MP4 预览 0.34 MB（约 1/23）；
-  1344×768 按像素数估计约 18 MB/s（5 s 约 90 MB）。
+  1344×768（turbo，3.04 s）实测 MKV 43.4 MB（14.3 MB/s，5 s 约 72 MB），MP4 预览 1.47 MB（约 1/30）。
 - 保留：`*.mkv` 单独计 20 GiB（`H3_VIDEO_KEEP_LOSSLESS_GB`），超出时先删最旧任务的无损文件；其余文件仍按 30 天／2 GiB（2026-11-16 用户选择）。
   无损文件被删或任务早于 2026-11-29 时，`/content` 返回 MP4。
 - 回归：`bin/regress` 的视频用例请求 `response_format=mp4`。实测预览解码后的画面与旧金标准逐位相同（PSNR inf）；文件字节不同，
