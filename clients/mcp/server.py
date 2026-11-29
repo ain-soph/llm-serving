@@ -60,6 +60,11 @@ VIDEO_POST = VIDEO_GET = f"{LSW}/v1/videos"       # the Mac Studio gateway route
 VIDEO_ID = re.compile(r"video_[0-9a-f]{24}")
 MEDIA_ID = re.compile(r"(video_[0-9a-f]{24}|img_[0-9a-f]{16})")
 CONTEXT_HEADERS = (b"x-chat-id", b"x-user-id", b"x-user-message-id")
+# The shortest continuation context the renderer takes (services/video/h3-video/server.py MIN_CONTEXT_FRAMES): h3 keeps
+# the first 5+17k frames of a reference video and needs 2 s of their sound, so 56 frames = 2.33 s at 24 fps.
+H3_FPS = 24
+H3_MAX_FRAMES = 362       # a render is at most 362 frames: context + new part
+MIN_CONTEXT_S = (5 + 17 * math.ceil((2.0 * H3_FPS - 5) / 17)) / H3_FPS
 PRESET_MODEL = {"fast": "minimax-h3-video-fast", "turbo": "minimax-h3-video-turbo", "standard": "minimax-h3-video",
                 "best": "minimax-h3-video-best"}
 DEFAULT_MODEL = {"chat": "qwen3.8-flash-next", "asr": "qwen3-asr-1.7b", "embedding": "embeddinggemma-2",
@@ -678,11 +683,14 @@ async def extend_video(prompt: str, video: str = "", seconds: float = 5, context
         video: "" = the newest video in this chat (an upload, else the last generated one), "att:N", a video id
             (video_...), this server's media URL or another video URL
         seconds: length of the new part, 1-12
-        context_seconds: final seconds of the earlier video that guide the continuation, 2-8 (default 3)
+        context_seconds: final seconds of the earlier video that guide the continuation, 2.34-8 (default 3; the
+            model needs at least 56 frames = 2.33 s, smaller values are raised to that)
         quality: fast, standard or best
     """
-    req = {"model": PRESET_MODEL[quality], "prompt": prompt, "seconds": max(1.0, min(13.0, seconds)),
-           "extend_context_seconds": max(2.0, min(8.0, context_seconds))}
+    ctx_s = max(MIN_CONTEXT_S, min(8.0, context_seconds))
+    req = {"model": PRESET_MODEL[quality], "prompt": prompt,
+           "seconds": max(1.0, min(13.0, seconds, (H3_MAX_FRAMES - round(ctx_s * H3_FPS)) / H3_FPS)),
+           "extend_context_seconds": ctx_s}
     m = VIDEO_ID.search(video or "")
     if m and (video == m.group(0) or video.startswith(f"{PUBLIC}/media/")):
         req["extend_from"] = m.group(0)

@@ -49,13 +49,17 @@ POST /v1/videos fields (JSON values or multipart form fields):
                     exactly like extend_from. It is converted to 24 fps, 32 kHz stereo (silence if it has none) and the
                     largest supported size with its aspect ratio, not above its own resolution (or "size", scaled to cover and
                     centre-cropped); the
-                    whole upload stays at the start of the result. 2 s to 10 min.
-  extend_from       id of a completed video: continue it. Its last extend_context_seconds (default 3, 2-15) become
-                    <Video 1> + <Audio 1>. H3 re-creates the reference first and then goes on, so the render is context
-                    + "seconds" long (at most 15 s: with 3 s of context a step adds up to 12 s); the earlier video minus
-                    that context is followed by the whole render, so the join falls where the re-creation starts (measured: join
-                    step 9.3 vs 4.3 between ordinary frames; the re-created seconds look alike but drift from the
-                    original, so a longer context replaces more of it). A plain
+                    whole upload stays at the start of the result. 56 frames (2.33 s, the shortest context) to 10 min.
+  extend_from       id of a completed video: continue it. Its last extend_context_seconds (default 3; at least
+                    MIN_CONTEXT_FRAMES = 56 frames = 2.33 s, at most 15) become <Video 1> + <Audio 1>. h3 keeps only the
+                    first 5+17k frames of a reference video (and their sound), so a context between two such counts is
+                    seen shortened: the default 3 s (72 frames) gives the model its first 56 frames (2.33 s), 4 s (96) its
+                    first 90; the render and the join still use the whole context length. H3 re-creates the reference
+                    first and then goes on, so the render is context + "seconds" long (at most 15 s: with 3 s of
+                    context a step adds up to 12 s); the earlier video minus that context is followed by the whole
+                    render, so the join falls where the re-creation starts (measured: join step 9.3 vs 4.3 between
+                    ordinary frames; the re-created seconds look alike but drift from the original, so a longer
+                    context replaces more of it). A plain
                     prompt ("what happens next") is wrapped in the official continuation structure ([video continuation
                     + audio reference]); one with subject_definitions: is used as is. Size follows the earlier video.
                     content returns the whole video (all parts encoded once from their sources), ?part=segment the raw
@@ -266,6 +270,15 @@ def legal_frames(n):
     """H3 aligns frame counts upward to 5 + 17k."""
     n = max(5, int(n))
     return 5 + 17 * math.ceil((n - 5) / 17)
+
+
+# The shortest continuation context (extend_from / video). h3 keeps the first 5+17k frames of a reference video (rounds
+# down, h3_ffmpeg.c) and refuses a reference soundtrack shorter than 2 s of those frames (h3.c): the smallest 5+17k
+# count covering 2 s at 24 fps is 56 frames = 2.33 s (48 frames = 2 s would be cut to 39).
+H3_MIN_REF_SOUND_S = 2.0
+MIN_CONTEXT_FRAMES = legal_frames(math.ceil(H3_MIN_REF_SOUND_S * FPS))
+MIN_CONTEXT_WHY = (f"at least {MIN_CONTEXT_FRAMES} frames = {MIN_CONTEXT_FRAMES / FPS:.3f} s at {FPS} fps: h3 keeps only "
+                   f"the first 5+17k frames of the context and needs {H3_MIN_REF_SOUND_S:g} s of their sound")
 
 
 def parse_size(value, name="size", default=DEFAULT_SIZE):
@@ -931,8 +944,15 @@ class Handler(BaseHTTPRequestHandler):
             frames = legal_frames(math.ceil(secs * FPS - 1e-9))
         ctx_frames = 0
         if prev:   # Ref2VA continuation re-creates <Video 1> first, then goes on: render context + new seconds
-            ctx_s = parse_num(fields.get("extend_context_seconds"), "extend_context_seconds", DEFAULT_CONTEXT, 2.0, 15.0, float)
-            ctx_frames = round(min(ctx_s, parts_seconds(job_parts(prev))) * FPS)
+            ctx_s = parse_num(fields.get("extend_context_seconds"), "extend_context_seconds", DEFAULT_CONTEXT, 0.0, 15.0, float)
+            if round(ctx_s * FPS) < MIN_CONTEXT_FRAMES:
+                raise BadRequest(f"extend_context_seconds={ctx_s:g} is {round(ctx_s * FPS)} frames; a continuation "
+                                 f"context needs {MIN_CONTEXT_WHY}")
+            have = parts_seconds(job_parts(prev))
+            ctx_frames = round(min(ctx_s, have) * FPS)
+            if ctx_frames < MIN_CONTEXT_FRAMES:
+                raise BadRequest(f"the video to continue is {have:.2f} s ({ctx_frames} frames); a continuation context "
+                                 f"needs {MIN_CONTEXT_WHY}")
             new_frames = (frames if fields.get("frames") not in (None, "") else
                           math.ceil(parse_num(fields.get("seconds"), "seconds", DEFAULT_SECONDS, 0.2, 15.1, float) * FPS - 1e-9))
             frames = legal_frames(ctx_frames + new_frames)   # round once, after adding the context
@@ -1046,7 +1066,7 @@ class Handler(BaseHTTPRequestHandler):
             tail = d / "context.mkv"      # lossless: the model sees the earlier video's own pixels and samples
             # Exactly the last ctx_frames frames (what trim_parts_end drops from the timeline) and the sound from the
             # first of them on, cut by frame / sample index after decoding (input seeking with -sseof in the MKV
-            # gave 47 frames and 1.96 s of PCM, which h3 refuses: a context soundtrack needs 2 s / 48 frames).
+            # gave 47 frames and 1.96 s of PCM, which h3 refuses; the floor is MIN_CONTEXT_FRAMES, checked above).
             first = max(0, (video_frames(full) or ctx_frames) - ctx_frames)
             graph = f"[0:v]trim=start_frame={first},setpts=PTS-STARTPTS,format=gbrp[v]"
             maps = ["-map", "[v]"]
@@ -1304,8 +1324,9 @@ def normalize_upload(src, out, size=None):
         dur = float(info["streams"][0].get("duration") or info["format"]["duration"])   # the picture's length
     except (ValueError, KeyError, IndexError, TypeError):
         raise BadRequest("video: not a readable video file")
-    if not 2.0 <= dur <= 600:
-        raise BadRequest(f"video: must be 2 s to 10 min long (got {dur:.1f} s)")
+    if round(dur * FPS) < MIN_CONTEXT_FRAMES or dur > 600:
+        raise BadRequest(f"video: must be {MIN_CONTEXT_FRAMES / FPS:.3f} s to 10 min long (got {dur:.2f} s); "
+                         f"the continuation context needs {MIN_CONTEXT_WHY}")
     W, H = size or fit_size(w, h)
     audio = has_audio_stream(src)
     args = [FFMPEG, "-v", "error", "-y", "-i", str(src)]

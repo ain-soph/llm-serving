@@ -316,7 +316,8 @@ MCP 工具 `separate_vocals(audio="", stems="both", output_format="wav")`：`aud
 | `separate_vocals` | `/v1/audio/separations` | `bs-roformer-leap-xe`；`stems` = both／vocals／instrumental，`output_format` 默认 wav（32 位浮点，见上节） |
 | `rerank` | `/v1/rerank` | `qwen3-reranker-4b`，返回按分数排序的 `[{index, score, text}]` |
 | `decide` | `/v1/decisions`（或 SystemOne） | `elephant-1`（能与聊天模型共存）；`joey-1`（2B，最快，也能共存，16K token 约 0.95 s）；`mammoth-1` 会卸下聊天模型 |
-| `generate_image`／`edit_image` | `/v1/images/*` | `prompt_enhance`、`background=transparent` 只对 `qwen-image-*` 生效，返回 `revised_prompt` |
+| `generate_image`／`edit_image` | `/v1/images/*` | `prompt_enhance`、`background=transparent` 只对 `qwen-image-*` 生效（transparent 返回 RGBA，默认 `auto` 为 RGB），返回 `revised_prompt` |
+| `extend_video` | `/v1/videos`（`extend_from` 或上传 `video`） | `context_seconds` 默认 3，夹到 2.34–8（服务端下限 56 帧 = 2.33 s，由 24 fps 与 h3 的 5+17k 帧规则推出；以前夹到 2 s，必然失败）；`seconds` 1–13，再按 362 帧上限减去上下文帧数夹住 |
 
 **在 Open WebUI 里显示媒体**（0.13.5 实测/核对源码，2026-11-27；工具返回文案和 MCP `instructions` 都按此写）：
 `HTMLToken.svelte` 只把**标签之间的文字**当作地址（`src=` 属性被忽略），而且只有整段 HTML 作为一个块传给它时才出播放器；
