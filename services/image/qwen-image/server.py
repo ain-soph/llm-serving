@@ -18,8 +18,8 @@ adapter registered in QWEN_IMAGE_LORAS by name, default scale 1.0, applied to th
 control_strength (alibaba-pai's Fun ControlNet-Union branch, QWEN_IMAGE_CONTROLNET: a preprocessed control map such as
 canny / depth / pose / HED / lineart / MLSD / scribble / grayscale steers the layout; generations take it as base64 or a
 data URL, edits as a multipart file and then inpaint image[0] where the mask is transparent; strength 0-2, default 1).
-background="transparent" uses the official RGBA prompt template and returns RGBA PNG/WebP; "auto" keeps an alpha channel
-the model used (a fully opaque one is dropped: same pixels), "opaque" returns RGB.
+background="transparent" uses the official RGBA prompt template and returns RGBA PNG/WebP (the decoder's alpha);
+"auto" (default) and "opaque" return RGB: the 2.1 VAE's alpha is dropped, the RGB pixels are unchanged (user 2026-11-29).
 mask follows OpenAI: fully transparent pixels of the mask are repainted, the rest of image[0] is kept.
 
 Usage: .venv/bin/python server.py --port PORT --model DIR [--turbo] [--model-id ID]
@@ -553,12 +553,11 @@ class Generator:
                 left, top = (rw - width) // 2, (rh - height) // 2
                 image = image.crop((left, top, left + width, top + height))
                 pixels = image_output.crop(pixels, (left, top, left + width, top + height))
-            # The 2.1 VAE decodes RGBA. opaque (or jpeg) -> RGB as requested; auto keeps an alpha channel the model
-            # actually used and drops a fully opaque one (same information); transparent keeps RGBA.
-            if background == "opaque" or fmt_name == "jpeg":
+            # The 2.1 VAE decodes RGBA. Its alpha is kept only on request (user 2026-11-29): background=transparent
+            # -> RGBA; auto / opaque -> RGB, the alpha dropped and the RGB pixels unchanged (on an ordinary picture
+            # the alpha is 253-255, decoder noise). jpeg cannot be combined with transparent.
+            if background != "transparent":
                 image = image.convert("RGB")
-            elif background == "auto":
-                image = image_output.opaque(image)
             item = {"b64_json": base64.b64encode(image_output.encode(image, *fmt, pixels=pixels)).decode(), "seed": seed + i,
                     "id": keep_media(image)}
             if revised:

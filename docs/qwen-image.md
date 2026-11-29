@@ -15,7 +15,7 @@ Qwen-Image-2.1，提供 OpenAI 兼容的 `/v1/images/generations` 和 `/v1/image
 | `qwen-image-2.1-turbo-pe` | 8 | W8A8 | W8A16；不传 `prompt_enhance` 时默认 `llm`（`QWEN_IMAGE_DEFAULT_ENHANCE=llm`，需要下面的系统提示词） |
 
 请求扩展字段：`seed`、`steps`、`negative_prompt` + `guidance`（仅 40 步版）、`reference_resolution`（编辑时每张参考图的边长；
-默认 1–3 张 1024，更多张时按总面积约 3 MP 缩小，最小 512）。`background=transparent` 返回 RGBA PNG／WebP，`auto`（默认）保留模型实际用到的 alpha（2.1 的 VAE 解码 RGBA；alpha 全为 255 时存成 RGB，信息相同；2026-11-29 以前一律丢掉 alpha），`opaque` 返回 RGB；
+默认 1–3 张 1024，更多张时按总面积约 3 MP 缩小，最小 512）。**透明通道只在请求时保留**（用户 2026-11-29 决定）：`background=transparent` 用官方 RGBA 提示词模板并返回 RGBA PNG／WebP（alpha 即 2.1 VAE 解码出的第 4 通道）；`auto`（默认）和 `opaque` 返回 RGB：丢掉 alpha，RGB 像素不变（普通画面的 alpha 只有 253–255，是 VAE 噪声）。参数沿用 OpenAI images API 的 `background`，没有另设字段；`transparent` 不能配 `jpeg`（400）。94914dd 起到 2026-11-29 这次修改之间 `auto` 曾保留 alpha（全 255 时存 RGB）；更早和现在一样。16 位 PNG 的通道数同 8 位；
 `mask` 按 OpenAI 约定（完全透明的像素重绘）。尺寸每边 256–2752，面积不超过 2400×1792。
 
 输出（所有图片入口，2026-11-29）：默认 PNG，即模型解码出的 8 位位图本身（无损）；`output_format=jpeg`／`webp` 可选，`output_compression`（OpenAI 字段，0–100，默认 100）= 质量：100 时 jpeg 用质量 100 且不做色度抽样（4:4:4）、webp 用无损模式（逐像素相同），低于 100 为有损。以前 jpeg／webp 用 Pillow 默认质量（75 + 4:2:0／80）。`bit_depth: 16`（仅 png；2026-11-29 用户决定）输出 16 位 PNG：直接由解码器的浮点输出量化（round(x × 65535)，不经过 8 位），通道（RGB／RGBA）同 8 位输出；默认 8 位，与官方管线的输出一致。媒体库 `/media/<id>.png` 仍存 8 位。实现：`shared/common/image_output.py`。

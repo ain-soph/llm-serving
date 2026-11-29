@@ -1,16 +1,17 @@
 """How the image servers encode a generated picture (user principle 2026-11-29).
 
 The models' decoders end in 8-bit RGB (Qwen-Image 2.1: RGBA) bitmaps; that bitmap is the output, so:
-  png (default)  lossless, the bitmap exactly (alpha kept where the model produced one)
-  webp           output_compression 100 (the default) = lossless WebP (exact, alpha kept); below 100 lossy WebP
+  png (default)  lossless, the bitmap exactly (RGBA where the service returns one: Qwen-Image background=transparent)
+  webp           output_compression 100 (the default) = lossless WebP (exact, alpha included); below 100 lossy WebP
                  at that quality
   jpeg           lossy; output_compression = quality, default 100 with full-resolution chroma (4:4:4); below 100
                  Pillow's standard 4:2:0. No alpha (the picture is flattened by dropping it).
 output_compression is OpenAI's field (0-100, default 100); it is ignored for png, which is always lossless.
 bit_depth (png only): 8 (default; what the official pipelines output) or 16, quantized straight from the decoder's
 float output (never via the 8-bit image): round(x * 65535) per channel, RGB or RGBA (user decision 2026-11-29).
-Before 2026-11-29 jpeg / webp used Pillow's defaults (quality 75 with 4:2:0 / 80), and Qwen-Image dropped the alpha
-channel unless background=transparent.
+Before 2026-11-29 jpeg / webp used Pillow's defaults (quality 75 with 4:2:0 / 80). Qwen-Image drops its decoder's alpha
+channel unless background=transparent (as before; kept with background=auto only between 94914dd and the user's
+decision of 2026-11-29).
 """
 import io
 
@@ -49,13 +50,6 @@ def parse(req):
     if not 0 <= quality <= 100:
         raise OutputError("output_compression must be an integer 0-100")
     return name, quality, bits
-
-
-def opaque(image):
-    """RGBA whose alpha is 255 everywhere -> RGB (the same information); anything else unchanged."""
-    if image.mode == "RGBA" and image.getchannel("A").getextrema() == (255, 255):
-        return image.convert("RGB")
-    return image
 
 
 def crop(pixels, box):
