@@ -90,22 +90,23 @@ OPENAI_VOICES = {"alloy": "vivian", "coral": "vivian", "marin": "vivian", "nova"
                  "ballad": "aiden", "cedar": "aiden", "onyx": "uncle_fu"}
 LANGUAGES = {"zh": "chinese", "en": "english", "de": "german", "it": "italian", "pt": "portuguese", "es": "spanish",
              "ja": "japanese", "ko": "korean", "fr": "french", "ru": "russian"}
-# Drama 3 reference limits (2026-11-29, measured in-process on the 8-bit model, exclusive lock; reports/tts.md,
-# services/tts/eval/out/multiref-1129). Weights take 42.5 GB; the exclusive pool is 82032 MiB (86 GB).
-# - One clip is encoded by the codec in one call: +0.10 GB per second of audio (60 s +6.1 GB, 180 s +18.3 GB,
-#   300 s +30.5 GB). Clips are encoded one after another, so this bounds a clip, not the total.
-# - The prompt (21.5 frames/s, far below the 262144-position context) costs +1.2 GB + 0.13 GB per minute while it
-#   is generated (90 min: +13.2 GB), and each of the 4 voices the model caches keeps 0.068 GB per minute.
-# - The first call's prefill grows faster than linearly: first audio after 16 s (10 min), 49 s (30 min), 133 s
-#   (60 min), 263 s (90 min), encoding included; a repeated voice is cached (first audio 0.2-0.8 s). SWAG gives
-#   /v1/ 240 s between reads and the server sends nothing before the first audio.
-# Worst case at these limits: a 180 s clip encoding (+18.3) next to three cached 60-min voices (+12.2) = 73 GB,
-# 13 GB under the pool; 60 min stays under the 240 s proxy timeout. 10-30 s per voice is what fish-speech
-# recommends and is enough; longer references only slow the first call.
+# Drama 3 reference limits (2026-11-29; reports/tts.md, services/tts/eval/out/multiref-1129, dac-chunked-1129).
+# Only real constraints are kept (user 2026-11-29). Weights take 42.5 GB; the exclusive pool is 82032 MiB (86 GB).
+# - Codec: since mlx-audio 64945c3b the Fish S1 DAC encodes a clip longer than 40 s in 20 s chunks with carried
+#   state (and continues its RoPE table past 190.2 s): +2.2 GB whatever the length (measured 30-1800 s; 1800 s
+#   encodes in 12.5 s). One clip costs no more than the same audio split into several, so there is no per-clip
+#   limit and no clip count limit (the count only bounded ffmpeg decodes; the total bounds memory and time).
+# - The prompt (21.5 frames/s; 60 min = 77400 positions of the 262144-position context) costs +1.2 GB + 0.13 GB
+#   per minute while it is generated, and each of the 4 voices the model caches keeps 0.068 GB per minute: at
+#   60 min 42.5 + 2.2 + 9.0 + 4 x 4.1 = 70 GB, under the pool.
+# - Time, the binding constraint: the first call's prefill grows faster than linearly: first audio after 16 s
+#   (10 min), 49 s (30 min), 133 s (60 min), 263 s (90 min), encoding included; a repeated voice is cached (first
+#   audio 0.2-0.8 s). SWAG gives /v1/ 240 s between reads and the server sends nothing before the first audio, so
+#   the total stays at 60 min (90 min would time out remote clients).
+# - Minimum 1 s per clip (unchanged). 10-30 s per voice is what fish-speech recommends and is enough; longer
+#   references only slow the first call.
 DRAMA_REF_MIN_S = 1.0
-DRAMA_REF_MAX_S = 180.0
 DRAMA_REF_TOTAL_S = 3600.0
-DRAMA_REF_MAX_COUNT = 256   # only bounds the ffmpeg decodes per request; the total duration bounds memory and time
 
 
 class BadRequest(Exception):
@@ -329,8 +330,8 @@ class Engine:
             refs = [refs]
         if not isinstance(refs, list) or not all(isinstance(r, str) and r for r in refs):
             raise BadRequest("ref_audio must be a base64 / data URL string or an array of them")
-        if not single and not 1 <= len(refs) <= DRAMA_REF_MAX_COUNT:
-            raise BadRequest(f"ref_audio takes at most {DRAMA_REF_MAX_COUNT} clips")
+        if not single and not refs:
+            raise BadRequest("ref_audio is an empty array")
         if texts is None or isinstance(texts, str):
             texts = [texts]
         if not isinstance(texts, list) or len(texts) != len(refs):
@@ -364,12 +365,13 @@ class Engine:
             except BadRequest as e:
                 raise BadRequest(f"{where}: {e}" if not single else str(e))
             seconds = len(audio) / self.sr
-            if not DRAMA_REF_MIN_S <= seconds <= DRAMA_REF_MAX_S:
-                raise BadRequest(f"{where} must be {DRAMA_REF_MIN_S:g}-{DRAMA_REF_MAX_S:g} s long "
+            if seconds < DRAMA_REF_MIN_S:
+                raise BadRequest(f"{where} must be at least {DRAMA_REF_MIN_S:g} s long "
                                  f"(got {seconds:.1f} s; 10-30 s per voice works well)")
             total += seconds
             if total > DRAMA_REF_TOTAL_S:
-                raise BadRequest(f"the references add up to more than {DRAMA_REF_TOTAL_S:g} s")
+                raise BadRequest(f"the references add up to more than {DRAMA_REF_TOTAL_S:g} s (longer ones would "
+                                 "delay the first audio past the proxy's 240 s timeout)")
             audios.append(audio)
             out.append(text)
         return (audios[0], out[0]) if single else (audios, out)

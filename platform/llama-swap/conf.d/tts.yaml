@@ -7,6 +7,8 @@
 # 1.5-1.8 GB lower, ASR read-back unchanged (docs/performance.md, docs/tts.md). The speech tokenizer is one file
 # hard-linked into every variant. The BF16 originals are archived on the Mac mini SSD (reports/tts.md).
 # Report: ~/llm-serving/reports/tts.md. capacities.gpu = measured wired peak delta (tts/eval/out/s1-*, s2-*) + margin.
+# MLX_ENABLE_TF32=0 (2026-11-29, reports/tf32-audit.md): the float32 speech-tokenizer decoder, speaker encoder and
+# reference mel compute in true FP32 (TF32 on: decoded audio only 45-47 dB from FP32); no speed cost.
 macros:
   "tts-cmd": >
     ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/tts/server.py --port ${PORT}
@@ -19,6 +21,7 @@ models:
     description: "Preset voices + style instructions; zh/en/ja/ko/de/fr/ru/it/es/pt; ~4x real time, first audio ~0.1 s"
     env:
       - "MLX_ZERO_COPY_LOAD=1"
+      - "MLX_ENABLE_TF32=0"
     cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model qwen3-tts -- ${tts-cmd} --model ${env.LLM_MODELS}/qwen3-tts/1.7B-CustomVoice-q8 --model-id qwen3-tts
     capabilities: &tts-caps
       in: [text]
@@ -36,6 +39,7 @@ models:
     description: "Clone a voice from ref_audio + ref_text"
     env:
       - "MLX_ZERO_COPY_LOAD=1"
+      - "MLX_ENABLE_TF32=0"
     cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model qwen3-tts -- ${tts-cmd} --model ${env.LLM_MODELS}/qwen3-tts/1.7B-Base-q8 --model-id qwen3-tts-clone
     capabilities: *tts-caps
     checkEndpoint: /health
@@ -50,6 +54,7 @@ models:
     description: "Create a voice from a text description in `instructions`"
     env:
       - "MLX_ZERO_COPY_LOAD=1"
+      - "MLX_ENABLE_TF32=0"
     cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model qwen3-tts -- ${tts-cmd} --model ${env.LLM_MODELS}/qwen3-tts/1.7B-VoiceDesign-q8 --model-id qwen3-tts-design
     capabilities: *tts-caps
     checkEndpoint: /health

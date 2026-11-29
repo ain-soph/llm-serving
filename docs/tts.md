@@ -56,6 +56,14 @@ done
 16 句 × 3 变体的 ASR 回写错误都是 0%（与 BF16 相同）。三个 `-q8` 目录合计 7.19 GB（BF16 原版 12.2 GB，只在重新生成时需要，
 生成后可以删除）。要改回 BF16，把 `tts.yaml` 里的 `--model` 指回不带 `-q8` 的目录即可。
 
+## 精度：TF32 关闭（2026-11-29）
+
+MLX 在 M5 上默认把 float32 矩阵乘、SDPA、卷积的 GEMM 路径按 TF32（10 位尾数）算（`MLX_ENABLE_TF32`，上游默认 1）。
+`qwen3-tts`／`-clone`／`-design`、`fish-drama-3`、`indextts-2.5` 的 llama-swap 条目都设 `MLX_ENABLE_TF32=0`，让各自的 FP32 部分
+（Qwen3-TTS 语音解码器、说话人编码器、参考 mel；Drama 3 的 DAC 参考编码；IndexTTS 的 w2v-BERT 与 fbank）真正按 FP32 计算；
+实测不变慢。另外 mlx-audio fork 把 Qwen3-TTS talker 的 M-RoPE 角度从“K=1 矩阵乘”改成逐元素乘（TF32 开着也精确，关着与旧写法逐位相同）。
+依据：`reports/tf32-audit.md`。图片入口未改，嵌入入口 `embeddinggemma-2` 按用户选择保持 `=1`。
+
 ## Fish Audio Drama 3（`fish-drama-3`，2026-11-23）
 
 同一个 `services/tts/server.py`，模型目录的 `config.json` 是 `fish_drama3` 时走 mlx-audio 的 `fish_drama3`。路由模板：`platform/llama-swap/conf.d/tts-drama.yaml`。
@@ -63,7 +71,10 @@ done
 模型自己分块并保持同一音色。权重 39 GiB，放不进聊天模型旁边，所以是**独占入口**（加载时卸下其他模型）。许可：Fish Audio Community / Research License（非商用）。
 
 - `voice`：`--voices` 里的内置提示音（JSON `{名字: {wav, text}}`，例如 `zh`、`en`）；OpenAI 音色名或不填 = 模型自选音色（随 seed 变）；
-  也可以发 `ref_audio`（1–60 s）+ `ref_text`（必须）克隆。`instructions` 不支持（400）。
+  也可以发 `ref_audio` + `ref_text`（必须）克隆，可多段（数组）。限制只留真实约束（2026-11-29）：每段 ≥ 1 s，合计 ≤ 60 min，
+  单段长度和段数不另设上限（编解码器把长于 40 s 的参考按 20 s 分块流式编码，任意长度内存增量约 2.2 GB；60 min 的上限来自首段时间：
+  60 min 参考首段约 133 s，90 min 约 263 s，会超过 SWAG 的 240 s 读超时）。依据见 `services/tts/server.py` 的 `DRAMA_REF_*` 注释。
+  `instructions` 不支持（400）。
 - 输出 44.1 kHz 单声道 float32（格式见上文“输出格式”；`pcm` 也是 44.1 kHz，不再重采样到 24 kHz）。
 - 速度（M5 Ultra）：约 2.6 倍实时，首段音频约 0.17 s；锁定内存约 +41 GB。
 - 正确性：官方参照实现只能在 CUDA 上运行，这里用 ASR 回写（16 句错误 0%）验证，没有逐样本对官方的误差。

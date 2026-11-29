@@ -53,9 +53,9 @@
 | `whisper-large-v3` | 多语种转写 | mlx-whisper fork | 解码器 W8A16，编码器 FP16 | 4,500 | +3,198 MiB | 按需 | 是 |
 | `bs-roformer-leap-xe` | 人声分离（人声／伴奏），`/v1/audio/separations` | MLX 移植 | 权重 FP32 存储；transformer FP16 计算，其余 FP32（TF32 关） | 6,000 | +4,770 MiB（1–30 分钟）；2 小时双轨 +5,122 MiB（流式服务，内存与长度无关） | 按需 | 是 |
 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | 音频与音乐理解，40,960 上下文，并发连续批处理（最多 64 路） | mlx-audio fork | BF16，KV BF16 | 各 29,000 | +22,957 MiB（2,850 秒音频，40,791 token）；批处理 MLX 峰值 26,293 MiB | 按需 | **否** |
-| `qwen3-tts`／`-clone`／`-design` | 语音合成 | mlx-audio fork | W8A16（group 32），BF16 激活 | 6,500／7,000／6,500 | +3,554／+4,876／+3,853 MiB（8 位，16 句） | 按需 | 是 |
-| `indextts-2.5` | 五语参考音频克隆与情绪控制 | Swift MLX | FP16，w2v-BERT FP32 | 10,500 | +4,629 MiB（15 秒参考，0.5 倍速） | 按需 | 是（容量） |
-| `fish-drama-3` | 语音合成（多说话人、语气） | mlx-audio | 路由专家 8 位，其余 BF16 | 整个池 | +41,340 MiB | **独占** | **否** |
+| `qwen3-tts`／`-clone`／`-design` | 语音合成 | mlx-audio fork | W8A16（group 32），BF16 激活；解码器 FP32（TF32 关） | 6,500／7,000／6,500 | +3,554／+4,876／+3,853 MiB（8 位，16 句） | 按需 | 是 |
+| `indextts-2.5` | 五语参考音频克隆与情绪控制 | Swift MLX | FP16，w2v-BERT FP32（TF32 关） | 10,500 | +4,629 MiB（15 秒参考，0.5 倍速） | 按需 | 是（容量） |
+| `fish-drama-3` | 语音合成（多说话人、语气） | mlx-audio | 路由专家 8 位，其余 BF16；DAC 参考编码 FP32（TF32 关，20 s 分块） | 整个池 | +41,340 MiB | **独占** | **否** |
 | `minimax-h3-image` | 图片生成／编辑，单边 ≤ 4096 | h3-image-mlx fork | DiT 与文本编码器 INT8 ConvRot（W8A8），VAE FP16 | 10,000 | 约 2–6 GB（1024²–4096²），超长序列切片后 ≤ 8.3 GB | 按需 | 是 |
 | `minimax-h3-image-pe` | 同上 + 官方提示词扩写 | 同上 | 同上 | 10,000 | 同上 | 按需 | 出图时是；扩写时**否** |
 | `minimax-h3-image-pe-expander` | 上一项内部用的扩写模型 | mlx-vlm | NVFP4（约 4.5 bit），BF16 KV | 30,000 | +23.2 GB（单路）／+28.5 GB（8 路） | 按需 | **否** |
