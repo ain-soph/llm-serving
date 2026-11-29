@@ -36,14 +36,14 @@
 | 模型 ID | 用途 | 引擎 | 权重精度 | 预约 MiB | 实测 wired 峰值 | 加载方式 | 同驻 FN |
 | --- | --- | --- | --- | ---: | --- | --- | :---: |
 | `qwen3.8-flash-next` **（默认）** | 聊天、视觉、工具，262K × 2 路 | Strata Metal | AD-4.27 混合（专家 IQ4_NL／IQ3_S／IQ2_S，dense Q8_0，主体约 3.57 bpw），MTP Q2_0，KV INT8 | 69,500 | +68,468–68,489 MiB（11-24） | 常驻（预加载） | — |
-| `qwen3.8-flash-next-uncensored` | 同上，去审查权重 | 同上 | 同上 | 69,500 | +65,684 MiB（11-22，chunk 2048 之前） | 按需，**归档**（90.3 GiB） | 否（互斥） |
+| `qwen3.8-flash-next-uncensored` | 同上，去审查权重 | 同上 | 同上 | 69,500 | +65,684 MiB（11-22，chunk 2048 之前） | 按需，**本机常驻权重**（用户 11-28：永不归档） | 否（互斥） |
 | `hy4-flash` | 按需聊天、视觉，128K，一次一个请求 | Strata Hy4 Metal | SQ-64（路由专家约 3.0 bpw）+ Engram Q8（页缓存，不 wired），KV fp16 MLA | 71,000 | +68,037 MiB（服务峰值，11-23） | 按需 | **否**（分时切换） |
-| `inkling-2-mini` | 按需聊天、视觉、工具，131K × 2 路 | Strata Inkling Metal（M5U 白名单 M3） | SQ-20 + DFlash 2 + Vision v2，F16 trunk，FP16 KV | 39,000 | +36,694 MiB（服务含 118K needle，11-28） | 按需 | **否**（分时切换） |
+| `inkling-2-mini` | 按需聊天、视觉、工具，131K × 2 路 | Strata Inkling Metal（M5U 白名单 M3） | SQ-20 + DFlash 2 + Vision v2，F16 trunk，FP16 KV | 39,000 | +36,694 MiB（服务含 118K needle，11-28） | 按需，**归档**（19 GB，11-28） | **否**（分时切换） |
 | `embeddinggemma-2` | 文本嵌入（RAG） | MLX | BF16 权重，FP32 激活 | 不占池（预留 3,160） | +2,680 MiB | **常驻** | 是 |
 | `embeddinggemma-2-multimodal` | 图片／音频／视频嵌入 | llama.cpp | BF16 | 3,500 | +2,996 MiB | 按需 | 是 |
-| `qwen3-embedding-0.6b`／`4b`／`8b` | 文本嵌入，32K 输入 | MLX | FP16／FP16／按层类 W8A8 | 3,500／12,000／10,500 | +2,729／+11,218／9,983 MiB（32K 输入） | 按需 | 是 |
+| `qwen3-embedding-0.6b`／`4b`／`8b` | 文本嵌入，32K 输入 | MLX | FP16／FP16／按层类 W8A8 | 3,500／12,000／10,500 | +2,729／+11,218／9,983 MiB（32K 输入） | 按需，**归档**（16 GB，11-28） | 是 |
 | `voyage-4-nano` | 文本嵌入 | MLX | BF16 | 3,000 | +2,263 MiB | 按需 | 是 |
-| `qwen3-reranker-0.6b`／`4b`／`8b` | 重排 | MLX | 按层类 W8A8（0.6b／4b 的 down_proj 用 BF16／FP16） | 3,000／8,000／9,500 | 2,388／7,309／8,775 MiB（32K 文档） | 按需 | 是 |
+| `qwen3-reranker-0.6b`／`4b`／`8b` | 重排 | MLX | 按层类 W8A8（0.6b／4b 的 down_proj 用 BF16／FP16） | 3,000／8,000／9,500 | 2,388／7,309／8,775 MiB（32K 文档） | 按需，**归档**（13 GB，11-28） | 是 |
 | `pplx-decider-flash` | 决策（文本＋图片） | MLX 移植 | 按层类 W8A8，down_proj／视觉塔 FP16 | 10,000 | +8,783 MiB | 按需 | 是 |
 | `elephant-1` | 决策，9B | MLX 移植 | 按层类 W8A8 | 10,000 | +8,730 MiB | 按需 | 是 |
 | `joey-1` | 决策，2B | MLX 移植 | 按层类 W8A8 | 4,500 | +3,101 MiB | 按需 | 是 |
@@ -65,9 +65,10 @@
 | `flux-3-image-klein` | 文生图＋多图编辑（≤10 张） | mflux fork | 全 8-bit 页对齐零拷贝逐层流式 | 10,000 | 8.5 GiB（`1024²`） | 按需 | 是 |
 | `minimax-h3-video` | 视频＋立体声 | h3.c fork | DiT INT8（Hadamard 旋转 W8A8），文本编码器 W8A16，VAE BF16 计算 | 整个池 | 768p standard +14.3 GB；fast DiT 分配峰值 22.2 GiB（5 s）／33.0 GiB（15 s） | **独占** | **否** |
 
-- 只有 `qwen3.8-flash-next-uncensored` 的服务权重归档在另一台机器（90.3 GiB）。按归档报告的实测拷回速度（约 157–201 MiB/s）估计要 8–10 分钟，
-  且 `archive-restore` 要求拷完后本机仍剩 > 100 GiB，空间不够时返回 503 并给出手动恢复命令。其余入口的 `archive-restore` 只是在本机副本完整时直接启动。
-  决策模型、重排、嵌入的归档另有一份，但本机副本仍在；Qwen-Image Turbo／ControlNet、Qwen3-TTS／ASR、Whisper 归档的是原版（BF16／FP16），线上用本机的 8 位副本。
+- 服务权重只在另一台机器（Mac mini SSD 归档）的入口：`inkling-2-mini`（19 GB）、`qwen3-embedding-*`（16 GB）、`qwen3-reranker-*`（13 GB），2026-11-28 归档。
+  按归档报告的实测拷回速度（约 157–201 MiB/s），拷回需要 1–2 分钟；`archive-restore` 要求拷完后本机仍剩 > 100 GiB，空间不够时返回 503 并给出手动恢复命令。
+  `qwen3.8-flash-next-uncensored` 的权重始终留在本机（用户 11-28：永不归档），mini 上的旧归档只作备份。其余入口的 `archive-restore` 只是在本机副本完整时直接启动。
+  决策模型的归档另有一份，但本机副本仍在；Qwen-Image Turbo／ControlNet、Qwen3-TTS／ASR、Whisper 归档的是原版（BF16／FP16），线上用本机的 8 位副本。
 - `:worker` 后缀（`qwen3.8-flash-next:worker`）是同一个已加载模型的别名，不另占内存，不在 `/v1/models` 里。
 
 ## 3. 能否并存
