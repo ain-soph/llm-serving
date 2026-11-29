@@ -4,7 +4,9 @@
 # Runs on our MLX port ~/llm-serving/services/audio/bs-roformer/ (bs_roformer_mlx.py + server.py), weights converted by
 # convert.py to ~/models/bs-roformer-leap-xe/mlx (FP32 safetensors). Same chunking as the official MSST demix
 # (20 s chunks, overlap 2, linear fades); instrumental = mixture - vocals.
-# HTTP: POST /v1/audio/separations (multipart: file, stems both|vocals|instrumental, output_format flac|wav|mp3).
+# HTTP: POST /v1/audio/separations (multipart: file, stems both|vocals|instrumental, output_format wav|flac|mp3|aac;
+# default WAV 32-bit float = the model's own output; 2026-11-29 limits removed: no length / upload cap, any bitrate).
+# Memory does not grow with the input's length (temporary files, streamed chunking); see server.py's docstring.
 # llama-swap has no route for that path: the gateway (platform/gateway/Caddyfile) rewrites it to
 # /upstream/bs-roformer-leap-xe/v1/audio/separations, which loads this entry like any other request.
 models:
@@ -15,7 +17,8 @@ models:
       in: [audio]
       out: [audio]
       disableAuto: true
-    concurrencyLimit: 4
+    concurrencyLimit: 32    # the GPU runs one separation at a time (batch 2 is no faster); a waiting request holds only
+                            # temporary files (507 when the disk would drop below 20 GB free), so let them queue
     env:
       - "MLX_ENABLE_TF32=0"
     cmd: >
@@ -25,5 +28,6 @@ models:
     checkEndpoint: /health
     ttl: 600
     capacities:
-      gpu: 5500             # measured wired peak +4770 MiB (2026-11-29: 1-30 min inputs, MLX cache limit 4096 MB) + margin
+      gpu: 6000             # measured wired peak +4770 MiB (1-30 min inputs, MLX cache limit 4096 MB); streamed server
+                            # (2026-11-29): +4569 at 30 min, +5122 for a 2 h input (both stems, 6.8 GB JSON) + margin
     evict_cost: 10

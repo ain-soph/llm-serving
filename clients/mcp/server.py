@@ -780,15 +780,19 @@ async def transcribe(audio: str = "", language: str = "", timestamps: bool = Fal
 @mcp.tool()
 @friendly
 async def separate_vocals(audio: str = "", stems: Literal["both", "vocals", "instrumental"] = "both",
-                          model: str = "", ctx: Context = None) -> list:
+                          output_format: Literal["wav", "flac", "mp3", "aac"] = "wav", model: str = "",
+                          ctx: Context = None) -> list:
     """Split a song into its vocals and its accompaniment (instrumental / karaoke track). BS-RoFormer Leap Xe, the
     best openly downloadable single vocal model (MVSEP multisong SDR: vocals 11.8 dB, instrumental 18.1 dB); a
-    4-minute song takes about 12 s (15-22x real time), up to 60 minutes of audio. Takes audio or the soundtrack of a
-    video; returns MP3s (192 kbit/s, 44.1 kHz, the input's channel count).
+    4-minute song takes about 12 s (15-22x real time), any length. Takes audio or the soundtrack of a video; returns
+    the model's own output by default: WAV 32-bit float, 44.1 kHz, the input's channel count (about 21 MB per minute
+    of stereo per stem).
 
     Args:
         audio: "" = the newest audio or video attachment in this chat, "att:N", or a URL / data: URL
         stems: "both" (default), "vocals" (a cappella) or "instrumental" (accompaniment)
+        output_format: "wav" (default, 32-bit float, lossless), "flac" (24-bit, lossless up to that), "mp3"
+            (320 kbit/s) or "aac" (.m4a, 320 kbit/s); only ask for mp3 / aac when the user wants smaller files
         model: a separation model id from list_models; empty = bs-roformer-leap-xe
     """
     try:
@@ -797,26 +801,30 @@ async def separate_vocals(audio: str = "", stems: Literal["both", "vocals", "ins
         if audio:
             raise
         data, name, _ = await resolve_input("", ctx, "video", "audio")
-    form = {"model": await pick_model("separation", model), "stems": stems, "output_format": "mp3",
-            "bitrate": "192", "response_format": "json"}
+    form = {"model": await pick_model("separation", model), "stems": stems, "output_format": output_format,
+            "response_format": "json"}
     async with httpx.AsyncClient(timeout=3600) as c:
         r = await c.post(f"{LSW}/v1/audio/separations", data=form, files={"file": (name or "audio", data)},
                          headers=AUTH)
     if r.status_code != 200:
         return [f"Error: separation failed (HTTP {r.status_code}): {r.text[:300]}"]
     d = r.json()
+    if "error" in d:   # a long separation answers 200 at once and reports a later failure in the body
+        return [f"Error: separation failed: {d['error'].get('message', d['error'])}"]
     base = Path(name or "audio").stem[:60] or "audio"
     label = {"vocals": "Vocals", "instrumental": "Instrumental (accompaniment)"}
     out, lines = [], []
+    ext = {"aac": "m4a"}.get(output_format, output_format)
     for stem, item in d["stems"].items():
-        mp3 = base64.b64decode(item["data"])
-        url = await owui_upload(ctx, mp3, f"{base}-{stem}.mp3", "audio/mpeg")
+        audio_bytes = base64.b64decode(item["data"])
+        url = await owui_upload(ctx, audio_bytes, f"{base}-{stem}.{ext}", item["content_type"])
         if url:
             lines.append(f"{label.get(stem, stem)}: {url}")
         else:
-            out.append(Audio(data=mp3, format="mpeg"))
+            out.append(Audio(data=audio_bytes, format={"mp3": "mpeg", "aac": "mp4"}.get(output_format, output_format)))
             lines.append(f"{label.get(stem, stem)}: attached above as audio")
-    head = (f"Separated {d['duration']:.0f} s of audio in {d['processing_seconds']:.0f} s ({d['model']}, MP3):\n"
+    kind = {"wav": "WAV 32-bit float", "flac": "FLAC 24-bit", "mp3": "MP3", "aac": "AAC"}[output_format]
+    head = (f"Separated {d['duration']:.0f} s of audio in {d['processing_seconds']:.0f} s ({d['model']}, {kind}):\n"
             + "\n".join(lines))
     if any(l.endswith("/content") for l in lines):
         head += ("\nTo let the user play them, call display_file once per file path above (Open WebUI's built-in "

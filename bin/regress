@@ -14,7 +14,7 @@ Every request is deterministic (temperature 0 / fixed seed). Comparison per kind
   decide    identical probabilities -> PASS; same top answers, max |dp| <= 0.01 -> WARN; else FAIL
   asr       transcript identical                                              else FAIL
   tts       audio bytes identical -> PASS; duration within 10 % and the same qwen3-asr transcript -> WARN; else FAIL
-  separate  WAV bytes identical -> PASS; vocals SNR vs golden >= 40 dB -> WARN                  else FAIL
+  separate  audio bytes identical -> PASS; stem SNR vs golden >= 40 dB -> WARN                  else FAIL
   image     identical pixels -> PASS; PSNR >= 40 dB -> WARN                    else FAIL
   video     MP4 bytes identical -> PASS; ffmpeg PSNR >= 40 dB -> WARN         else FAIL
   smoke     request succeeds with the expected fields (non-deterministic paths such as prompt_enhance=llm)
@@ -291,12 +291,17 @@ def cases():
         "ref_text": ["<|speaker:0|> We asked over twenty different people, and they all said it was his.",
                      "<|speaker:1|> 希望你以后能够做的比我还好呦。"]}, order=3))
     out.append(case("tts-cosyvoice3", "tts", "cosyvoice3", {**tts, "voice": "zh", "input": "回归检查：今天天气很好。"}))
-    # vocal separation (2026-11-29): 12 s stereo music clip, vocals as 16-bit WAV; the JSON form (both stems, mp3) once
+    # vocal separation (2026-11-29): 12 s stereo music clip. Vocals in the default format (WAV 32-bit float since the
+    # 11-29 API change; the 16-bit golden of cf1a8cd was re-recorded), the instrumental (mixture - vocals) as 24-bit
+    # FLAC; the JSON form (both stems) once as mp3 and once as aac
     out.append(case("sep-bs-roformer-leap-xe", "separate", "bs-roformer-leap-xe",
-                    {"file": "music-12s.wav", "stems": "vocals", "output_format": "wav"}))
-    out.append(case("sepjson-bs-roformer-leap-xe", "smoke", "bs-roformer-leap-xe",
-                    {"file": "music-12s.wav", "stems": "both", "output_format": "mp3"}, quick=False,
-                    path="/v1/audio/separations", expect="stems"))
+                    {"file": "music-12s.wav", "stems": "vocals"}))
+    out.append(case("sepflac-bs-roformer-leap-xe", "separate", "bs-roformer-leap-xe",
+                    {"file": "music-12s.wav", "stems": "instrumental", "output_format": "flac"}, quick=False))
+    for f in ("mp3", "aac"):
+        out.append(case(f"sepjson{'' if f == 'mp3' else f}-bs-roformer-leap-xe", "smoke", "bs-roformer-leap-xe",
+                        {"file": "music-12s.wav", "stems": "both", "output_format": f}, quick=False,
+                        path="/v1/audio/separations", expect="stems"))
     img = {"prompt": "A red apple on a wooden table, soft daylight", "size": "512x512", "seed": 11}
     out.append(case("image-qwen-image-2.1-turbo", "image", "qwen-image-2.1-turbo", img, order=1))
     out.append(case("image-qwen-image-2.1", "image", "qwen-image-2.1", img, order=1))
@@ -442,12 +447,17 @@ def run_case(c):
 # ---------------------------------------------------------------- golden I/O and comparison
 
 
+def sep_golden(c):
+    """golden file name of a tts / separate case: golden.wav, or golden.<output_format> for a separation."""
+    return "golden." + (c["body"].get("output_format") or "wav" if c["kind"] == "separate" else "wav")
+
+
 def save_golden(c, out):
     d = GOLDEN / c["id"]
     d.mkdir(parents=True, exist_ok=True)
     k = c["kind"]
     if k in ("tts", "video", "separate"):
-        (d / ("golden.mp4" if k == "video" else "golden.wav")).write_bytes(out)
+        (d / ("golden.mp4" if k == "video" else sep_golden(c))).write_bytes(out)
         meta = {"md5": hashlib.md5(out).hexdigest()}
         if k == "tts":
             meta["seconds"] = wav_seconds(out)
@@ -572,13 +582,13 @@ def compare(c, out):
     if k == "separate":
         if hashlib.md5(out).hexdigest() == meta["md5"]:
             return "PASS", "identical"
-        g = (d / "golden.wav").read_bytes()
-        a = np.frombuffer(out[out.find(b"data") + 8:], "<i2").astype(np.float64)
-        b = np.frombuffer(g[g.find(b"data") + 8:], "<i2").astype(np.float64)
-        if a.size != b.size:
-            return "FAIL", f"{a.size} vs {b.size} samples"
-        snr = 10 * math.log10((b ** 2).sum() / max(((a - b) ** 2).sum(), 1e-9))
-        return ("WARN" if snr >= 40 else "FAIL"), f"vocals SNR vs golden {snr:.1f} dB"
+        import soundfile as sf
+        a = sf.read(io.BytesIO(out), dtype="float64")[0]
+        b = sf.read(d / sep_golden(c), dtype="float64")[0]
+        if a.shape != b.shape:
+            return "FAIL", f"{a.shape} vs {b.shape} samples"
+        snr = 10 * math.log10((b ** 2).sum() / max(((a - b) ** 2).sum(), 1e-18))
+        return ("WARN" if snr >= 40 else "FAIL"), f"{c['body'].get('stems')} SNR vs golden {snr:.1f} dB"
     if k == "image":
         if hashlib.md5(out).hexdigest() == meta["md5"]:
             return "PASS", "identical bytes"

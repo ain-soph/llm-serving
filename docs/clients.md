@@ -256,36 +256,53 @@ MCP `speak` 也接受 `reference_audio` / `reference_text` 列表（每项 `att:
 ## 人声分离（`POST /v1/audio/separations`，2026-11-29）
 
 `bs-roformer-leap-xe`（BS-Roformer Leap Xe，MVSEP 公开可下载单模型第一）把歌曲分成人声和伴奏（伴奏 = 混音 − 人声）。
-llama-swap 没有这个路由，由网关改写到该入口；按需加载（0.02 s），与 Flash-Next 同驻。一首 4 分钟的歌约 12 s（15–22 倍实时），最长 60 分钟、上传 ≤ 512 MB。
+llama-swap 没有这个路由，由网关改写到该入口；按需加载（0.02 s），与 Flash-Next 同驻。一首 4 分钟的歌约 12 s（15–22 倍实时）。
+**不限时长、不限上传大小**（2026-11-29 起；内存与长度无关，只在临时盘剩余不足 20 GB 时返回 507）。
 详细数字见 `reports/bs-roformer.md`（私有）与 `docs/models.md`。
 
-multipart/form-data 字段：
+multipart/form-data 字段（`Content-Length` 或 chunked 上传均可）：
 
 | 字段 | 说明 |
 | --- | --- |
-| `file` | 必填：ffmpeg 能读的任何音频或视频（取音轨）；输出 44.1 kHz，声道数同输入（单声道保持单声道，> 2 声道下混为立体声） |
-| `stems` | `both`（默认）、`vocals`、`instrumental` |
-| `output_format` | `flac`（默认，16 位）、`wav`（16 位）、`mp3`；别名 `format` |
-| `bitrate` | 仅 mp3：64–320 kbit/s，默认 320 |
+| `file` | 必填：ffmpeg 能读的任何音频或视频（取音轨），任意长度 |
+| `stems` | `both`（默认）、`vocals`、`instrumental`（模型只预测人声，伴奏 = 混音 − 人声） |
+| `output_format` | `wav`（默认）、`flac`、`mp3`、`aac`（别名 `m4a`）；字段别名 `format` |
+| `bitrate` | 仅 mp3 / aac：kbit/s，默认 320（各编码器在 44.1 kHz 的最高值；aac 单声道最高 256）；任意正数，编码器取最近的合法码率（lame 32–320，AAC 立体声 64–320） |
 | `response_format` | `json`：单轨也返回 JSON |
 | `model` | 可省略；给了必须是 `bs-roformer-leap-xe` |
 
-单轨直接返回音频文件（`Content-Type` audio/flac / audio/wav / audio/mpeg）；`both` 返回 JSON：
+输出就是模型本身的输出：**44.1 kHz**（模型采样率；其他采样率的输入先由 ffmpeg 重采样到 44.1 kHz，不提供输出采样率参数），
+声道数同输入（单声道输入输出单声道 = 模型两声道的平均；> 2 声道先下混为立体声，模型只分离立体声）。各格式取它能存的最多信息：
+
+| `output_format` | 内容 | Content-Type |
+| --- | --- | --- |
+| `wav`（默认） | 32 位浮点 PCM，**不截断**（伴奏可能略超 ±1.0），> 4 GiB 时为 RF64 | audio/wav |
+| `flac` | 24 位整数（FLAC 不能存浮点：浮点 → 整数量化并截断到 ±1.0；32 位 FLAC 需 ffmpeg 实验编码器、libsndfile 读不了） | audio/flac |
+| `mp3` | libmp3lame CBR 320 kbit/s，浮点输入 | audio/mpeg |
+| `aac` | AudioToolbox AAC-LC（`aac_at`）CBR 320 kbit/s，MP4 容器（.m4a） | audio/mp4 |
+
+**默认值变更（2026-11-29）**：原来默认 `flac` 16 位、`wav` 也是 16 位、mp3 默认 320（MCP 用 192）；现在默认 `wav` 32 位浮点，
+不再提供 16 位输出（要小文件用 `flac` 24 位或 mp3 / aac）。60 分钟、512 MB、mp3 码率 64–320 的限制已去掉。
+
+单轨直接返回音频文件；`both` 返回 JSON：
 `{"object": "audio.separation", "model", "sample_rate", "channels", "duration", "processing_seconds", "stems": {"vocals": {"format", "content_type", "data"}, "instrumental": {...}}}`，
-`data` 为 base64。响应头 `X-Audio-Duration`、`X-Processing-Seconds`。
+`data` 为 base64。响应头 `X-Audio-Duration`、`X-Processing-Seconds`。JSON 形式处理超过 30 s 时立刻回 200 并每 15 s 发一个空格
+（JSON 前导空白合法，chunked 传输），防止 SWAG 的 240 s 读超时；此后的失败以 `{"error": ...}` 作为正文返回。单轨音频无法这样保活：
+经公网域名（SWAG）时单轨请求的处理须在 240 s 内完成（约 80 分钟音频），更长的用 JSON 形式或内网 `:8080`（无超时）。
 
 ```sh
-# 只要伴奏（卡拉 OK），flac
+# 只要伴奏（卡拉 OK），32 位浮点 WAV（默认）
 curl -s http://127.0.0.1:8080/v1/audio/separations -H "Authorization: Bearer $KEY" \
-  -F file=@song.mp3 -F stems=instrumental -o instrumental.flac
-# 两轨 mp3（JSON），解出文件
+  -F file=@song.mp3 -F stems=instrumental -o instrumental.wav
+# 两轨 flac 24 位（JSON），解出文件
 curl -s http://127.0.0.1:8080/v1/audio/separations -H "Authorization: Bearer $KEY" \
-  -F file=@song.m4a -F output_format=mp3 -F bitrate=192 \
-  | python3 -c 'import json,sys,base64; d=json.load(sys.stdin); [open(k+".mp3","wb").write(base64.b64decode(v["data"])) for k,v in d["stems"].items()]'
+  -F file=@song.m4a -F output_format=flac \
+  | python3 -c 'import json,sys,base64; d=json.load(sys.stdin); [open(k+".flac","wb").write(base64.b64decode(v["data"])) for k,v in d["stems"].items()]'
 ```
 
-MCP 工具 `separate_vocals(audio="", stems="both")`：`audio` 留空 = 对话里最新的音频（没有则最新视频）附件，或 `att:N`、URL、data URL；
-返回 MP3（192 kbit/s）。在 Open WebUI 里存进对话文件库并用 `display_file` 显示为播放卡片，其他客户端内联音频。
+MCP 工具 `separate_vocals(audio="", stems="both", output_format="wav")`：`audio` 留空 = 对话里最新的音频（没有则最新视频）附件，
+或 `att:N`、URL、data URL；默认返回 32 位浮点 WAV（立体声每轨约 21 MB/分钟），可选 flac / mp3 / aac。在 Open WebUI 里存进对话文件库
+并用 `display_file` 显示为播放卡片，其他客户端内联音频。
 
 ## MCP 服务（`clients/mcp/server.py`）
 
@@ -296,7 +313,7 @@ MCP 工具 `separate_vocals(audio="", stems="both")`：`audio` 留空 = 对话�
 | 工具 | 后端 | 默认 |
 | --- | --- | --- |
 | `speak` | `/v1/audio/speech` | `qwen3-tts`、`vivian`；`-design` 用 `instructions` 描述音色（粤语用它）；`-clone` 用参考音频 + 文字稿；`fish-drama-3` 可给参考音频 / 文字稿列表（多说话人，见上节）；`output_format` 默认 `wav`（模型原样的 32 位浮点，24 kHz 约 5.8 MB／分钟），可选 `flac`（24 位）、`mp3`／`aac`／`opus`（最高码率）；2026-11-29 以前固定 MP3 128k |
-| `separate_vocals` | `/v1/audio/separations` | `bs-roformer-leap-xe`；`stems` = both／vocals／instrumental，返回 MP3（见上节） |
+| `separate_vocals` | `/v1/audio/separations` | `bs-roformer-leap-xe`；`stems` = both／vocals／instrumental，`output_format` 默认 wav（32 位浮点，见上节） |
 | `rerank` | `/v1/rerank` | `qwen3-reranker-4b`，返回按分数排序的 `[{index, score, text}]` |
 | `decide` | `/v1/decisions`（或 SystemOne） | `elephant-1`（能与聊天模型共存）；`joey-1`（2B，最快，也能共存，16K token 约 0.95 s）；`mammoth-1` 会卸下聊天模型 |
 | `generate_image`／`edit_image` | `/v1/images/*` | `prompt_enhance`、`background=transparent` 只对 `qwen-image-*` 生效，返回 `revised_prompt` |

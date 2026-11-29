@@ -308,38 +308,62 @@ def _fade_window(size, fade):
 
 def separate(model: BSRoFormer, mix: np.ndarray, batch_size: int | None = None, chunk_size: int | None = None,
              num_overlap: int | None = None, progress=None) -> np.ndarray:
+    """separate_stream() on an in-memory track: mix float32 [S, T] (S = 1 or 2, any strides; never copied) ->
+    target stem float32 [2, T]."""
+    out = np.empty((2, mix.shape[-1]), np.float32)
+    pos = 0
+
+    def write(block):
+        nonlocal pos
+        out[:, pos:pos + block.shape[1]] = block
+        pos += block.shape[1]
+
+    separate_stream(model, lambda a, b: mix[:, a:b], mix.shape[-1], write, batch_size, chunk_size, num_overlap,
+                    progress)
+    return out
+
+
+def separate_stream(model: BSRoFormer, read, T0: int, write, batch_size: int | None = None,
+                    chunk_size: int | None = None, num_overlap: int | None = None, progress=None) -> None:
     """Chunked overlap-add inference, the same schedule as MSST demix (generic mode): reflect-pad the track by
     `border` on both sides when it is longer than 2 * border, chunks of chunk_size every chunk_size // num_overlap
     samples (last one reflect- or zero-padded), linear fades of chunk_size // 10 except at the track's ends,
-    weighted average. mix: float32 [2, T] (any strides) -> target stem float32 [2, T].
+    weighted average.
 
-    Memory: besides `mix` (never copied) only the output and one weight row of the track's length are allocated;
-    the reflect padding is built per chunk and only the unpadded region is accumulated (MSST drops the borders)."""
+    read(a, b) -> float32 [S, b - a]: samples a..b of the track (S = 1 or 2; a mono track is fed to the model as two
+    identical channels). write(block float32 [2, n]) receives the separated stem in order, in finished pieces.
+    Memory does not depend on the track's length: the reflect padding is built per chunk, and the output is
+    accumulated in a window of (batch - 1) * step + chunk_size samples that is flushed as soon as no later chunk
+    overlaps it. The additions happen in the same order as a whole-track accumulator (bit-identical result)."""
     c = model.c
     C = chunk_size or c.chunk_size
     N = num_overlap or c.num_overlap
     bs = batch_size or c.batch_size
     fade, step = C // 10, C // N
     border = C - step
-    T0 = mix.shape[-1]
     pad = border if (T0 > 2 * border and border > 0) else 0
     L = T0 + 2 * pad                               # length of the (virtual) padded track
 
-    def padded(a, b):                              # padded[:, a:b] with padded = np.pad(mix, pad, "reflect")
+    def padded(a, b):                              # padded[:, a:b] with padded = np.pad(track, pad, "reflect")
         if a >= pad and b <= T0 + pad:
-            return mix[:, a - pad:b - pad]
+            return read(a - pad, b - pad)
         idx = np.abs(np.arange(a - pad, b - pad))     # reflection at the start (pad < T0, so one fold suffices)
         idx = np.where(idx >= T0, 2 * (T0 - 1) - idx, idx)
-        return mix[:, idx]
+        lo = int(idx.min())
+        return read(lo, int(idx.max()) + 1)[:, idx - lo]
 
     win = _fade_window(C, fade)
-    result = np.zeros((mix.shape[0], T0), np.float32)
-    counter = np.zeros(T0, np.float32)
+    W = (bs - 1) * step + C                        # accumulator window, unpadded positions base .. base + W
+    result = np.zeros((2, W), np.float32)
+    counter = np.zeros(W, np.float32)
+    base = 0
     starts = list(range(0, L, step))
     for b0 in range(0, len(starts), bs):
         batch, locs = [], []
         for i in starts[b0:b0 + bs]:
             part = padded(i, min(i + C, L))
+            if part.shape[0] == 1:
+                part = np.repeat(part, 2, axis=0)
             n = part.shape[-1]
             if n < C:
                 part = np.pad(part, ((0, 0), (0, C - n)), mode="reflect" if n > C // 2 else "constant")
@@ -358,9 +382,19 @@ def separate(model: BSRoFormer, mix: np.ndarray, batch_size: int | None = None, 
                     w[-fade:] = 1
             a, b = max(i, pad), min(i + n, pad + T0)          # the part of this chunk inside the unpadded track
             if a < b:
-                result[:, a - pad:b - pad] += y[j, :, a - i:b - i] * w[a - i:b - i]
-                counter[a - pad:b - pad] += w[a - i:b - i]
+                ra, rb = a - pad - base, b - pad - base
+                result[:, ra:rb] += y[j, :, a - i:b - i] * w[a - i:b - i]
+                counter[ra:rb] += w[a - i:b - i]
+        nxt = starts[b0 + bs] if b0 + bs < len(starts) else None
+        done = T0 if nxt is None else min(T0, max(nxt - pad, 0))   # positions before this are final
+        if done > base:
+            k = done - base
+            out = result[:, :k] / counter[:k]
+            write(np.nan_to_num(out, copy=False, nan=0.0))
+            result[:, :W - k] = result[:, k:].copy()
+            result[:, W - k:] = 0
+            counter[:W - k] = counter[k:].copy()
+            counter[W - k:] = 0
+            base = done
         if progress:
             progress(min(len(starts), b0 + bs), len(starts))
-    result /= counter
-    return np.nan_to_num(result, copy=False, nan=0.0)
