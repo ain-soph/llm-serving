@@ -115,5 +115,7 @@ VAE 两段条带解码（行数按图宽选）是上游 mflux 自 #1000 起的�
 
 W8A8 GEMM 使用 M5 的 Metal TensorOps INT8 指令；其他机型未验证。
 
+精度：图片入口仍用 MLX 默认的 TF32（`MLX_ENABLE_TF32` 未设）。文本编码器（Qwen3-VL）的 RoPE 角度自 2026-11-29（mflux 1cbf215）起用逐元素乘算，不再用 K=1 矩阵乘：后者在 TF32 下把位置和频率舍入到 10 位尾数，角度误差随位置增长（4096 个位置 cos/sin 最大差 1.65）。同 seed 输出因此变化（regress 对旧 golden PSNR 37–47 dB，已重录）。依据：`reports/tf32-audit.md`。
+
 曾有两个 INT8 文本编码器入口（`-int8`，Comfy-Org `qwen3vl_8b_int8_convrot`）：文本编码只占整张图很小一部分，换 INT8 不提速，只少 8.8 GB 页缓存，embedding 误差却从 2.6% 升到 6.2%，2026-11-17 撤下。W8A8 只用在能提速的地方（DiT）。同日改为 W8A16 文本编码器：激活不量化，误差接近 BF16（embedding 2.58% → 3.55%，
 W8A8 是 6.2%），32 条提示词评判打平（46%），编码 0.22 → 0.17 s，硬盘与页缓存少 5.5 GB。
