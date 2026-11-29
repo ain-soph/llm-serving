@@ -41,7 +41,9 @@ POST /v1/videos fields (JSON values or multipart form fields):
                     default empty: clients may explicitly allow their upload host).
   Ref2VA references (need ~/models/minimax-h3/Ref2VA; cannot be mixed with first/last frames):
   reference_images  up to 9 images -> <Picture 1>, <Picture 2>, ...
-  reference_videos  up to 3 videos (2-15 s each, 15 s in total) -> <Video 1>, ...; an item is a video (its soundtrack is
+  reference_videos  up to 3 videos (2-15 s each, 15 s in total) -> <Video 1>, ...; h3 reads at most as many frames of a
+                    reference as it renders. With sound a reference and the render both need at least 56 frames =
+                    2.33 s (the rule of extend_context_seconds below; seconds > 1.625). An item is a video (its soundtrack is
                     used, if any) or {"video": ..., "audio": false | true | <replacement audio>}. Multipart:
                     reference_videos[] (with sound) / reference_silent_videos[].
   reference_audio   up to 3 audio clips. <Audio N> numbers video soundtracks first (in video order), then these.
@@ -277,8 +279,10 @@ def legal_frames(n):
 # count covering 2 s at 24 fps is 56 frames = 2.33 s (48 frames = 2 s would be cut to 39).
 H3_MIN_REF_SOUND_S = 2.0
 MIN_CONTEXT_FRAMES = legal_frames(math.ceil(H3_MIN_REF_SOUND_S * FPS))
+# The same floor holds for every reference video with sound (reference_videos with their soundtrack or a replacement
+# audio); a silent one only needs h3's 5 decoded frames, so it keeps the 2-15 s check.
 MIN_CONTEXT_WHY = (f"at least {MIN_CONTEXT_FRAMES} frames = {MIN_CONTEXT_FRAMES / FPS:.3f} s at {FPS} fps: h3 keeps only "
-                   f"the first 5+17k frames of the context and needs {H3_MIN_REF_SOUND_S:g} s of their sound")
+                   f"the first 5+17k frames of a reference video and needs {H3_MIN_REF_SOUND_S:g} s of their sound")
 
 
 def parse_size(value, name="size", default=DEFAULT_SIZE):
@@ -408,6 +412,16 @@ def video_seconds(path):
     """Length of the picture (frames / FPS; the soundtrack of a render runs a few ms longer), else the file's."""
     n = video_frames(path)
     return n / FPS if n else media_seconds(path)
+
+
+def picture_seconds(path):
+    """Length of the first video stream (h3 decodes a reference at FPS, so ~round(this * FPS) frames), else the file's."""
+    r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration", "-of",
+                        "default=nw=1:nk=1", str(path)], capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return media_seconds(path)
 
 
 def has_audio_stream(path):
@@ -1095,6 +1109,17 @@ class Handler(BaseHTTPRequestHandler):
             total += secs
             if audio is True and not has_audio_stream(f):
                 audio = False
+            if audio is not False:   # with sound (its own or a replacement): the 56-frame floor, see MIN_CONTEXT_FRAMES
+                pic = picture_seconds(f) or secs
+                if round(pic * FPS) < MIN_CONTEXT_FRAMES:
+                    raise BadRequest(f"a reference video with sound ({f.name}: {pic:.2f} s = {round(pic * FPS)} frames) "
+                                     f"needs {MIN_CONTEXT_WHY}; send a shorter one without sound "
+                                     f"(reference_silent_videos[] or audio: false)")
+                if frames < MIN_CONTEXT_FRAMES:   # h3 reads at most as many reference frames as it renders
+                    raise BadRequest(f"a reference video with sound needs a render of {MIN_CONTEXT_WHY} (h3 reads at most "
+                                     f"as many reference frames as it renders); this one is {frames} frames: ask for "
+                                     f"more than {(MIN_CONTEXT_FRAMES - 17) / FPS:.3f} seconds, or send the video "
+                                     f"without sound")
             argv += (["--ref-video", str(f)] if audio is True else ["--ref-silent-video", str(f)] if audio is False
                      else ["--ref-video-audio", str(f), str(audio)])
         if total > 15.1:

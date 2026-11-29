@@ -34,6 +34,7 @@ H3 渲染 24 fps RGB（VAE 输出在 h3 内取整为每通道 8 位）和 32 kHz
 - 取预览：`/content?format=mp4`（`?format=mkv` 只要无损，没有时 404）；`response_format=b64_json` 加 `output_format=mp4` 内嵌预览；
   `Accept: video/x-matroska`／`video/mp4` 等同 `response_format=mkv`／`mp4`。分享链接默认 MP4，加 `&format=mkv` 取无损。
 - 续写上下文 `extend_context_seconds`（默认 3 s，最多 15 s）**最少 56 帧 = 2.33 s**（2026-11-29 起；以前允许 2 s，但必然失败）。原因：h3 只取参考视频的前 5+17k 帧（向下取整，`h3_ffmpeg.c`），参考视频的声音只取这些帧对应的长度且必须 ≥ 2 s（`h3.c`）；覆盖 2 s（48 帧）的最小 5+17k 是 56。服务端由 `FPS` 和这条规则算出 `MIN_CONTEXT_FRAMES`，低于它返回 400 并说明原因；要续写的视频（或上传的起始视频 `video`）本身短于 56 帧也一样 400。介于两个合法帧数之间的上下文会被 h3 截短：默认 3 s = 72 帧，模型只看到前 56 帧（2.33 s）和它们的声音，4 s = 96 帧只看到前 90 帧；渲染时长和拼接仍按完整的上下文长度（重现的部分仍是 3 s）。没有为此另加限制。MCP `extend_video` 把 `context_seconds` 夹到 2.34–8。
+  同一条规则也用于**带声音的参考视频** `reference_videos`（自带音轨，或 `{"video": …, "audio": <替换音频>}`）：按 24 fps 计不足 56 帧返回 400（以前 2–2.33 s 的带声参考会在 h3 里失败）。h3 读参考视频时最多只读渲染帧数那么多帧（`temporal.frame_count`），再取整到 5+17k，所以带声参考还要求**渲染本身 ≥ 56 帧**（`seconds` > 1.625，即 1.7 s 起），否则同样 400；长参考配短渲染时只用到参考的开头（例如 5 s 渲染 124 帧只读参考前 124 帧）。不带声音的参考（`reference_silent_videos[]`、`audio: false`、或文件本身没有音轨）h3 只要求 ≥ 5 帧，保持原来的 2–15 s 检查。
 - 续写和上传也保持无损：续写的上下文片段 `context.mkv`、上传起始视频归一化后的 `source.mkv`、拼接后的成片都是 FFV1 + float PCM，
   只有预览有一次有损编码（以前上下文 CRF 12、上传 CRF 14、拼接 CRF 16 各编码一次）。
 - 体积（实测）：512×512 1.6 s 的 MKV 7.8 MB（约 4.8 MB/s，其中 float 音频 0.26 MB/s），MP4 预览 0.34 MB（约 1/23）；
