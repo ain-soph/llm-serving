@@ -275,6 +275,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "haas-ja-local"
+version = "0.1.0"
+source = { git = "https://github.com/ain-soph/haas-ja-local?rev=99d74db9bea5ae57e279b61eb5111a8fcf1d5ad7#99d74db9bea5ae57e279b61eb5111a8fcf1d5ad7" }
+dependencies = [
+    { name = "numpy" },
+    { name = "sentencepiece" },
+    { name = "soundfile" },
+    { name = "soxr" },
+]
+
+[[package]]
 name = "hf-transfer"
 version = "0.1.9"
 source = { registry = "https://pypi.org/simple" }
@@ -510,6 +521,7 @@ dependencies = [
     { name = "audiobox-aesthetics" },
     { name = "fireredvad" },
     { name = "h3-image-mlx" },
+    { name = "haas-ja-local" },
     { name = "jinja2" },
     { name = "jiwer" },
     { name = "mflux" },
@@ -544,6 +556,7 @@ requires-dist = [
     { name = "audiobox-aesthetics", specifier = ">=0.0.4" },
     { name = "fireredvad", specifier = ">=0.0.2" },
     { name = "h3-image-mlx", git = "https://github.com/ain-soph/h3-image-mlx?rev=0affd27d732403bb045ab04d53de13bbffd79321" },
+    { name = "haas-ja-local", git = "https://github.com/ain-soph/haas-ja-local?rev=99d74db9bea5ae57e279b61eb5111a8fcf1d5ad7" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "jiwer", specifier = ">=4.0.0" },
     { name = "mflux", git = "https://github.com/ain-soph/mflux?rev=1cbf215d29c2ab455e3f8f49a599d318830d17d3" },
