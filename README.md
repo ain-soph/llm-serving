@@ -29,6 +29,7 @@
 | 语音转写 | `whisper-large-v3` | [mlx-whisper fork](https://github.com/ain-soph/mlx-examples/tree/serving/whisper) | 多语种 |
 | 音频理解 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | mlx-audio | 语音、环境音与音乐理解，支持流式聊天接口，见[调用与安装](docs/moss-8b.md) |
 | 人声分离 | `bs-roformer-leap-xe` | MLX 移植（自写） | BS-Roformer Leap Xe：人声／伴奏两轨，`/v1/audio/separations`；MVSEP 公开模型第一（vocals SDR 11.79）；与聊天模型共存 |
+| 音频分析 | `audio-analysis`（9 个模型） | MLX + PyTorch MPS | 强制对齐（Qwen3-ForcedAligner）、VAD／音频事件（FireRedVAD／AED）、说话人嵌入（ReDimNet2+、ReDimNet2-B6 CN-Celeb）、AudioSet 标签（CED-Base）、分说话人（Nemotron 3 Diarization）、质量分（Audiobox Aesthetics、UTMOSv2）；`/v1/audio/{alignments,vad,events,speaker-embeddings,tags,diarizations,quality}`；与聊天模型共存 |
 | 语音合成 | `qwen3-tts`、`-clone`、`-design` | [mlx-audio fork](https://github.com/ain-soph/mlx-audio/tree/serving) | 预设音色（含四川话、北京话）、声音克隆、声音设计；边生成边输出 |
 | 语音合成 | `indextts-2.5` | Swift MLX | 参考音频克隆，中英日西阿五语，情绪、原生语速和发音控制。见[调用与安装](docs/tts.md#indextts-25) |
 | 语音合成 | `fish-drama-3` | [mlx-audio fork](https://github.com/ain-soph/mlx-audio/tree/serving) | Fish Audio Drama 3（35B MoE，8 位）：文本内语气提示、多说话人、克隆；约 2.6 倍实时；独占入口；非商用许可 |
@@ -64,6 +65,7 @@ GPU 调度池 **82,032 MiB**（wired 上限 88,064 − 系统 2,872 − 常驻�
 | `qwen3-asr-1.7b`／`whisper-large-v3` | 6,500／4,500 | 是（两者可同时） | 约 60 倍实时（长音频约 220–290 倍）／约 35 倍实时 |
 | `qwen3-tts`（三个变体） | 6,500–7,000 | 是（与 ASR 二选一，与 Whisper 可同时） | 首段 0.1 s，约 6 倍实时 |
 | `bs-roformer-leap-xe` | 5,500 | 是 | 1 分钟歌 4 s（15 倍实时），长音频约 22 倍 |
+| `audio-analysis` | 11,000 | 是 | VAD／分说话人 60 分钟约 2–3 s（1,100–1,600 倍实时），对齐约 290–700 倍 |
 | 嵌入、重排、决策（除 `mammoth-1`） | 3,000–12,000 | 是（两三个小的可同时） | 毫秒到数秒，见一览 |
 | `mammoth-1`、`minimax-h3-image-pe`（扩写时） | 28,500、30,000 | 否，卸下 Flash-Next | 16K token 7.8 s；扩写 + 出图约 26 s |
 | `fish-drama-3` | 整个池（独占） | 否 | 约 2.6 倍实时 |

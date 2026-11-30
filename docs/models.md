@@ -52,6 +52,7 @@
 | `qwen3-asr-1.7b` **（默认 ASR）** | 语音转写，词级时间戳 | mlx-audio fork | W8A16（8 位权重） | 6,500 | +4,599 MiB（含对齐器） | 按需 | 是 |
 | `whisper-large-v3` | 多语种转写 | mlx-whisper fork | 解码器 W8A16，编码器 FP16 | 4,500 | +3,198 MiB | 按需 | 是 |
 | `bs-roformer-leap-xe` | 人声分离（人声／伴奏），`/v1/audio/separations` | MLX 移植 | 权重 FP32 存储；transformer FP16 计算，其余 FP32（TF32 关） | 6,000 | +4,770 MiB（1–30 分钟）；2 小时双轨 +5,122 MiB（流式服务，内存与长度无关） | 按需 | 是 |
+| `audio-analysis` | 音频分析（数据集流水线）：强制对齐、VAD、音频事件、说话人嵌入、AudioSet 标签、分说话人、质量分，`/v1/audio/{alignments,vad,events,speaker-embeddings,tags,diarizations,quality}`，9 个模型（`model` 字段选） | MLX（对齐器）＋ PyTorch MPS | 对齐器 W8A16；其余 FP32 权重与激活 | 11,000 | 空闲 +1,456 MiB；峰值 +9,944 MiB（16 段 × 60 s 说话人嵌入）；3 h 分说话人／VAD／标签 +2.1–2.8 GiB | 按需 | 是 |
 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | 音频与音乐理解，40,960 上下文，并发连续批处理（最多 64 路） | mlx-audio fork | BF16，KV BF16 | 各 29,000 | +22,957 MiB（2,850 秒音频，40,791 token）；批处理 MLX 峰值 26,293 MiB | 按需 | **否** |
 | `qwen3-tts`／`-clone`／`-design` | 语音合成 | mlx-audio fork | W8A16（group 32），BF16 激活；解码器 FP32（TF32 关） | 6,500／7,000／6,500 | +3,554／+4,876／+3,853 MiB（8 位，16 句） | 按需 | 是 |
 | `indextts-2.5` | 五语参考音频克隆与情绪控制 | Swift MLX | FP16，w2v-BERT FP32（TF32 关） | 10,500 | +4,629 MiB（15 秒参考，0.5 倍速） | 按需 | 是（容量） |
@@ -86,6 +87,7 @@
 | + `qwen3-asr-1.7b` 或 `whisper-large-v3` | 76,000／74,000 | 可以 |
 | + `qwen3-tts` | 76,000 | 可以（实测 1449 字合成 + 11.6 万 token 提示同时计算） |
 | + `bs-roformer-leap-xe` | 75,000 | 可以（还能再加一个 ≤ 7,000 的 ASR／TTS） |
+| + `audio-analysis` | 80,500 | 可以（旁边只剩 1,532：再加任何按需入口都会卸下其中一个） |
 | + `qwen3-asr-1.7b` + `whisper-large-v3` | 80,500 | 可以 |
 | + `whisper-large-v3` + `qwen3-tts` | 80,500 | 可以 |
 | + `qwen3-asr-1.7b` + `qwen3-tts` | 82,500 | **不行**（超 468），后加载的会卸下前一个 |
@@ -178,6 +180,7 @@
 | `qwen3-tts`／`-clone`／`-design` | 首段音频 0.08–0.14 s；实时率 0.17／0.18／0.17（约 5.5–6 倍实时） | 11-23，8 位，进程内 |
 | `fish-drama-3` | 首段 0.17–0.20 s；实时率 0.37（约 2.6 倍实时）；加载约 2 s | 11-23 |
 | `bs-roformer-leap-xe` | 1 分钟歌 4.0 s（15 倍实时）；10 分钟 27.6 s（21.7 倍）；30 分钟 80 s（22.5 倍）；加载 0.02 s | 11-29，服务直测 |
+| `audio-analysis` | VAD／事件 60 min 2.3／2.6 s（1,400–1,570 倍）；分说话人 60 min 3.2 s（1,125 倍）；整段标签 3 h 4.1 s；对齐 100 句 1.8 s（290 倍）；说话人嵌入 1.5 s 窗 41 倍、等长 30 s 段 290 倍；Audiobox 60 min 4.4 s；UTMOSv2 100 句 35 s；冷启动约 9 s | 11-29，服务直测 |
 
 ### 嵌入、重排、决策
 

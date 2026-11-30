@@ -305,6 +305,98 @@ MCP 工具 `separate_vocals(audio="", stems="both", output_format="wav")`：`aud
 或 `att:N`、URL、data URL；默认返回 32 位浮点 WAV（立体声每轨约 21 MB/分钟），可选 flac / mp3 / aac。在 Open WebUI 里存进对话文件库
 并用 `display_file` 显示为播放卡片，其他客户端内联音频。
 
+## 音频分析（`audio-analysis`，2026-11-29）
+
+一个 llama-swap 入口 `audio-analysis` 承载下列小模型（同一进程，启动时全部加载，第一次请求约 9 s；容量 11,000，与 Flash-Next 同驻；
+空闲 600 s 后卸载）。llama-swap 没有这些路由，由网关改写到 `/upstream/audio-analysis/...`；请求里的 `model` 字段在入口内选模型（不给则用
+每个接口的默认模型）。**GPU 计算一次一个请求**（所有模型共用一把锁，内存峰值 = 最大的单个请求；上传、解码并行），并发请求排队即可
+（`concurrencyLimit` 64），同一请求里的多段 / 多窗口成批计算。数字与正确性对照见 `docs/performance.md`“音频分析”。
+适合数据集流水线：一次请求传一个长文件 + `segments`，或多个 `file`，比逐条小请求快得多。
+
+| 接口 | `model`（默认在前） | 输出 |
+| --- | --- | --- |
+| `POST /v1/audio/alignments` | `qwen3-forcedaligner-0.6b` | 每个字（中日韩）/ 词的起止时间，80 ms 一档 |
+| `POST /v1/audio/vad` | `firered-vad` | 每 10 ms 一帧的说话概率 + 说话区间 |
+| `POST /v1/audio/events` | `firered-aed` | 每 10 ms 一帧的 speech / singing / music 概率 + 各自区间 |
+| `POST /v1/audio/speaker-embeddings` | `redimnet2-plus`、`redimnet2-b6-cnc` | 每段 / 每窗一个 192 维说话人嵌入（L2 归一化）+ 原始范数 |
+| `POST /v1/audio/tags` | `ced-base` | 每段 / 每窗 AudioSet 527 类的概率 |
+| `POST /v1/audio/diarizations` | `nemotron-3-diarization` | 最多 8 个说话人每 10 ms 的概率（可重叠）+ 区间 |
+| `POST /v1/audio/quality` | `audiobox-aesthetics`、`utmosv2` | CE/CU/PC/PQ（1–10，含每 10 s 窗口）；或 MOS（1–5） |
+
+**通用请求格式**：`multipart/form-data`（`file=@a.wav`，可重复传多个 `file`；其他字段为文本，JSON 值写成字符串）或 `application/json`
+（`{"audio": "<base64 或 data: URL>" 或它们的数组, 其他字段}`；JSON 里的字符串绝不会被当作本地路径或 URL 打开）。
+音频：ffmpeg 能读的任何格式、任何长度（视频取第一条音轨）。所有模型都是 16 kHz 单声道：其他采样率由 ffmpeg 在内存里重采样到
+16 kHz，多声道取各声道平均（不落盘、不返回音频）。
+
+| 通用字段 | 说明 |
+| --- | --- |
+| `model` | 见上表；给了别的接口的模型返回 400 |
+| `segments` | JSON 列表：`[start, end]` 或 `{"start", "end", "file", ...}`（秒；`file` = 第几个上传文件，默认 0）。只处理这些区间；对象里的其他键原样带回（对齐接口用 `text` / `language`） |
+| `window`、`hop` | 秒。把每个区间（或整个文件）切成长 `window`、每 `hop` 一个的窗口（嵌入、标签、质量分）；窗口完整落在区间内，短于一个窗口的区间整段算一个 |
+| `encoding` | `float`（默认，JSON 数字，9 位有效数字 = float32 精确值）或 `base64`（小端 float32 的 base64，大数组更小更快） |
+| `batch_size` | 批大小（嵌入默认 16、标签 32、质量 16）；只影响速度和内存。上限按内存：嵌入一批 ≤ 16 × 1.5 s 样本、标签 ≤ 32 × 10.1 s 样本、质量 ≤ 16 个 10 s 窗口，更大的值按上限处理 |
+
+返回 JSON 都带 `model`、`durations`（每个文件秒数）、`sample_rate`（16000）、`encoding`、`timings`（解码 / 模型秒数）。处理超过 30 s 的请求
+立即回 200 并每 15 s 发一个空格保活（JSON 前导空白合法，经 SWAG 的 240 s 读超时也不断），之后的失败以 `{"error": ...}` 作为正文。
+错误：参数不对 400，模型名不存在 404，单个请求需要的 GPU 内存超过服务上限 507（实测最坏的 16 段 × 60 s 嵌入也在上限内）。
+
+### 强制对齐 `/v1/audio/alignments`
+字段：`text`（每个文件一条，顺序对应；或在 `segments` 的每个对象里给 `text`）、`language`（可选：ISO 代码或模型的语言名，11 种：
+Chinese、Cantonese、English、German、Spanish、French、Italian、Portuguese、Russian、Korean、Japanese；不给按中文规则处理，中英混合同样适用：
+汉字逐字、其他按空格分词；日语 / 韩语必须给，分词规则不同）。标点不参与对齐。
+返回 `items[]`：`{file, start, end, language, text, units: [{text, start, end}], raw_boundaries, confidence}`。时间为文件内绝对秒；`units` 是官方结果
+（模型逐边界 argmax 后做单调修正）；`raw_boundaries` 是修正前的边界（每个单元两个：起、止），`confidence` 是每个边界所选 80 ms 档的 softmax
+概率，可用来找对不准的字。**单段不超过 400 s**（模型时间戳只有 5000 档 × 80 ms；训练与官方说明为 5 分钟以内），更长的音频按句或按 ASR 分段传
+`segments`。
+
+### VAD `/v1/audio/vad` 与音频事件 `/v1/audio/events`
+默认就是官方参数，全部可改：`smooth_window_size` 5、`speech_threshold` 0.4（事件另有 `singing_threshold` 0.5、`music_threshold` 0.5）、
+`min_speech_frame` / `min_event_frame` 20、`max_speech_frame` / `max_event_frame` 2000、`min_silence_frame` 20、`merge_silence_frame` 0、
+`extend_speech_frame` 0、`chunk_max_frame` 30000（单位都是 10 ms 帧）；`probabilities=none` 不返回帧概率。
+返回 `files[]`：VAD `{duration, frames, segments: [[start, end]...], ratio, probabilities}`；事件
+`{duration, frames, events: {speech|singing|music: {segments, ratio, probabilities}}}`。`ratio` = 超过阈值的帧占比。
+官方推理把长音频每 300 s（30000 帧）切开分别算，切点前后几帧的概率与整段计算略有不同，与官方一致保留。
+
+### 说话人嵌入 `/v1/audio/speaker-embeddings`
+默认 `redimnet2-plus`（ReDimNet2+，对信道 / 编码失配更稳）；`redimnet2-b6-cnc` = ReDimNet2-B6 官方发布的 VoxBlink2 + VoxCeleb2 + CN-Celeb2
+混训版（中文说话人更多；VoxCeleb1-O EER 0.26 %，CN-Celeb EER 3.59 %）。默认模型待试点比较后再定。不给 `segments` / `window` 时整个文件一个嵌入。
+返回 `items[]`（每段 / 每窗的 `file, start, end` 及 `segments` 对象里的其他键）、`embeddings`（n × 192，已 L2 归一化，余弦 = 点积）、`norms`
+（归一化前的范数）。**单段不超过 60 s**（模型说明的上限；内存随长度增长：16 段 60 s 峰值约 9.9 GiB），更长的用 `window` / `hop`。
+例：`-F window=1.5 -F hop=0.5 -F encoding=base64`。速度：等长窗口成批最快（1.5 s 窗约 83 窗/s，16 段 30 s 约 290 倍实时）；长度各不相同的整句
+每种长度单独算一次（不能补零合批，会改变统计池化），100 句约 13–20 s（约 35 倍实时）。
+
+### 音频标签 `/v1/audio/tags`
+返回 `labels`（527 个 AudioSet 类名）、`items[]`、`probabilities`（n × 527，sigmoid 概率）；`top_k=5` 另在每项加 `top`。任意长度：超过 10.1 s 的段
+按模型自己的方式切成 10.1 s 块、对全部块的特征取平均（模型训练长度 10 s；要时间分辨率就用 `window`）。
+
+### 分说话人 `/v1/audio/diarizations`
+`threshold`（默认 0.5）。返回 `files[]`：`{segments: [{speaker, start, end}], speakers, frames, probabilities}`；`probabilities` 为 frames × 8，
+说话人编号按首次出现排序；同一时刻多个说话人超过阈值即重叠说话。任意长度（模型按 30.4 s 块流式处理，带说话人缓存）。
+说话人编号只在一个请求内有意义；跨文件比对用说话人嵌入。在 MPS 上计算，与 NeMo 原版 FP32 的帧判决差 ≤ 0.1 %（60 分钟 3.2 s）。
+
+### 质量分 `/v1/audio/quality`
+`audiobox-aesthetics`（默认）：每段 `scores {CE, CU, PC, PQ}`（内容喜爱度、内容有用度、制作复杂度、制作质量，1–10）及 `windows`（每 10 s 窗口
+各轴的分数；段分 = 窗口按实际长度加权平均）。`utmosv2`：每段 `scores {MOS}`（自然度 1–5）；可选 `num_repetitions`（默认 1，官方默认：
+随机取一段计算）、`seed`（默认 0，同请求同结果）、`domain`（默认 `sarulab`）、`remove_silent_section`（默认 true）。UTMOSv2 单次取样
+波动较大（实测同一句换种子差 0.3–0.6），排序用建议 `num_repetitions` ≥ 5。两者都只适合排序，不宜作硬门槛。
+UTMOSv2 逐段计算（约 0.35 s／段，`num_repetitions` 成倍增加），大批量时比 Audiobox（60 分钟 4.4 s）慢得多。
+
+```sh
+# 对齐：一条长录音 + 已知分段文字
+curl -s http://127.0.0.1:8080/v1/audio/alignments -H "Authorization: Bearer $KEY" -F file=@talk.flac \
+  -F 'segments=[{"start": 12.3, "end": 18.9, "text": "今天我们聊一聊"}, {"start": 19.0, "end": 27.5, "text": "next topic"}]'
+# 帧级 speech / singing / music，概率用 base64
+curl -s http://127.0.0.1:8080/v1/audio/events -H "Authorization: Bearer $KEY" -F file=@stream.m4a -F encoding=base64
+# 1.5 s 窗 0.5 s 步的说话人嵌入
+curl -s http://127.0.0.1:8080/v1/audio/speaker-embeddings -H "Authorization: Bearer $KEY" -F file=@vocals.wav \
+  -F window=1.5 -F hop=0.5 -F encoding=base64
+```
+
+Mac mini 流水线接入要点：网关地址 `http://<Mac Studio>:8080`（或经 SWAG 的公网域名），`Authorization: Bearer <key>`；长文件直接上传
+（multipart，任意长度，3 小时的 VAD / 分说话人 / 标签都在 10 s 内），大数组用 `encoding=base64`；同一 GPU 一次一个请求，客户端并发 2–4 个
+即可让解码与计算重叠，更多只会排队。
+
+
 ## MCP 服务（`clients/mcp/server.py`）
 
 把本机模型包装成 MCP 工具（streamable HTTP，`/mcp`，Bearer 令牌）。工具：`list_models`、`chat`、`web_search`、`fetch_url`、
