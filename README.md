@@ -27,9 +27,12 @@
 | 决策 | `drex-v1.5` | nace-ai llama.cpp 分支（未改） | 9B，文本，最长 16K token |
 | 语音转写 | `qwen3-asr-1.7b` | [mlx-audio fork](https://github.com/ain-soph/mlx-audio/tree/serving) + 自写引擎 | 默认；中文、中英混合、长音频；词级时间戳 |
 | 语音转写 | `whisper-large-v3` | [mlx-whisper fork](https://github.com/ain-soph/mlx-examples/tree/serving/whisper) | 多语种 |
+| 语音转写 | `fireredasr2-aed`（`-lid`） | [FireRedASR2S fork](https://github.com/ain-soph/FireRedASR2S/tree/serving)（PyTorch MPS） | 普通话／英语／方言，VAD + 标点 + 词级时间戳与置信度（`-lid` 另给语种） |
+| 语音转写 | `parakeet-ultra` | [mlx-audio fork](https://github.com/ain-soph/mlx-audio/tree/serving) | 英语及 24 种欧洲语言，约 340 倍实时 |
+| 语音转写 | `thewhisper-large-v3-turbo` | [mlx-whisper fork](https://github.com/ain-soph/mlx-examples/tree/serving/whisper) | 多语种（Whisper turbo 微调） |
 | 音频理解 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | mlx-audio | 语音、环境音与音乐理解，支持流式聊天接口，见[调用与安装](docs/moss-8b.md) |
 | 人声分离 | `bs-roformer-leap-xe` | MLX 移植（自写） | BS-Roformer Leap Xe：人声／伴奏两轨，`/v1/audio/separations`；MVSEP 公开模型第一（vocals SDR 11.79）；与聊天模型共存 |
-| 音频分析 | `audio-analysis`（9 个模型） | MLX + PyTorch MPS | 强制对齐（Qwen3-ForcedAligner）、VAD／音频事件（FireRedVAD／AED）、说话人嵌入（ReDimNet2+、ReDimNet2-B6 CN-Celeb）、AudioSet 标签（CED-Base）、分说话人（Nemotron 3 Diarization）、质量分（Audiobox Aesthetics、UTMOSv2）；`/v1/audio/{alignments,vad,events,speaker-embeddings,tags,diarizations,quality}`；与聊天模型共存 |
+| 音频分析 | `audio-analysis`（13 个模型） | MLX + PyTorch MPS | 强制对齐（Qwen3-ForcedAligner、-Ultra）、VAD／音频事件（FireRedVAD／AED、Silero VAD）、说话人嵌入（ReDimNet2+、ReDimNet2-B6 CN-Celeb）、AudioSet 标签（CED-Base）、分说话人（Nemotron 3 Diarization）、质量分（Audiobox Aesthetics、UTMOSv2、TorchAudio-Squim、TTS-Suitability）；`/v1/audio/{alignments,vad,events,speaker-embeddings,tags,diarizations,quality}`；与聊天模型共存 |
 | 语音合成 | `qwen3-tts`、`-clone`、`-design` | [mlx-audio fork](https://github.com/ain-soph/mlx-audio/tree/serving) | 预设音色（含四川话、北京话）、声音克隆、声音设计；边生成边输出 |
 | 语音合成 | `indextts-2.5` | Swift MLX | 参考音频克隆，中英日西阿五语，情绪、原生语速和发音控制。见[调用与安装](docs/tts.md#indextts-25) |
 | 语音合成 | `fish-drama-3` | [mlx-audio fork](https://github.com/ain-soph/mlx-audio/tree/serving) | Fish Audio Drama 3（35B MoE，8 位）：文本内语气提示、多说话人、克隆；约 2.6 倍实时；独占入口；非商用许可 |
@@ -63,6 +66,8 @@ GPU 调度池 **82,032 MiB**（wired 上限 88,064 − 系统 2,872 − 常驻�
 | `moss-image-base` | 10,000 | 是（同上） | 512² 18.9–19.5 s |
 | `flux-3-image-klein` | 10,000 | 是（实测与 Flash-Next 同驻） | 512² 5.7–6.1 s；1024² 10.8 s（编辑 13.7 s）；2048² 69.2 s |
 | `qwen3-asr-1.7b`／`whisper-large-v3` | 6,500／4,500 | 是（两者可同时） | 约 60 倍实时（长音频约 220–290 倍）／约 35 倍实时 |
+| `fireredasr2-aed`／`-lid` | 10,000／14,000 | 是／否 | 12 分钟 20 s（35 倍实时）；zh CER 2.06% |
+| `parakeet-ultra`／`thewhisper-large-v3-turbo` | 6,000／4,000 | 是 | 约 340／200 倍实时 |
 | `qwen3-tts`（三个变体） | 6,500–7,000 | 是（与 ASR 二选一，与 Whisper 可同时） | 首段 0.1 s，约 6 倍实时 |
 | `bs-roformer-leap-xe` | 5,500 | 是 | 1 分钟歌 4 s（15 倍实时），长音频约 22 倍 |
 | `audio-analysis` | 11,000 | 是 | VAD／分说话人 60 分钟约 2–3 s（1,100–1,600 倍实时），对齐约 290–700 倍 |

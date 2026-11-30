@@ -28,6 +28,9 @@
 | 决策 | `drex-v1.5` | nace-ai llama.cpp 分支（未改） | Q8_0 GGUF（官方发布），KV F16 | 短请求 120–270 ms；12.8K token 4.3 s | wired 峰值 +11.0 GiB（`-ub 512`；2048 时 +12.5） | 9.5 GB |
 | 语音转写 | `qwen3-asr-1.7b`（默认） | mlx-audio fork + 自写引擎（`--fast --batch 8`） | 8 位存盘（W8A16，组 32，零拷贝），FP16 激活，KV FP16 | en100 11.0 s（进程内）／12.3 s（HTTP）；long_en（15.8 min）4.26 s；WER 1.48% | wired +4011–4462 MiB；MLX 峰值 4.59 GB | 2.65 + 1.04 GB（含对齐器） |
 | 语音转写 | `whisper-large-v3` | mlx-whisper fork | 8 位存盘（解码器、交叉 k/v、词嵌入 W8A16），编码器 FP16 | en100 19.1 s（进程内）；decode 230 tok/s；WER 2.80% | wired +3198 MiB（FP16 时 +4545） | 2.29 GB |
+| 语音转写 | `fireredasr2-aed`（`-lid`） | 官方 FireRedASR2S fork，PyTorch MPS | FP32 | 12 min 20.4 s；60 min 131 s；zh100 CER 2.06%、long_en WER 0.63% | wired +8,937（含 LID +13,092）MiB | 4.4 GB（+ LID 3.3 GB、标点 0.4 GB） |
+| 语音转写 | `parakeet-ultra` | mlx-audio fork | 16 位权重，FP32 计算 | 3 h 31.7 s（341 倍）；en100 WER 2.14% | wired +5,162 MiB | 1.26 GB |
+| 语音转写 | `thewhisper-large-v3-turbo` | mlx-whisper fork | 解码器 W8A16，编码器 FP16 | 60 min 17.7 s；en100 WER 1.76% | wired +3,013 MiB | 1.4 GB |
 | 图片 | `minimax-h3-image` | h3-image-mlx fork | INT8 ConvRot（W8A8） | DiT 去噪 1024² 2.00 s；2048² 8.14 s；4096² 56.4 s（6 步） | DiT wired +1733／+2374 MiB | 49.32 GB |
 | 图片 | `qwen-image-2.1-turbo` | mflux fork | W8A8 DiT + W8A16 文本编码器 | 1024² 7.8 s（经 API，中位）；2048² 约 43 s（8 步，融合前） | 生成期 wired 6.7–9.0 GB | 26.80 GB¹ |
 | 图片 | `qwen-image-2.1` | mflux fork | 同上 | 1024² 约 28 s（40 步） | 同上 | 同上¹ |
@@ -1394,6 +1397,50 @@ fork 把零拷贝加载／页对齐保存和缓存上限收进 MLX 本体，下�
 注意：长度各不相同的整句嵌入每种长度单独前向（不能补零），比等长窗口慢；UTMOSv2 逐段（官方 predict），是最慢的一项。
 分说话人 MPS 与 CPU 的差异：12 min 0.005 %、60 min 0.069 % 的帧；NeMo 原版自己 CPU 与 MPS 之间 0.007 % / 0.003 %，HF 移植与 NeMo（同为 CPU）
 0.005 % / 0.036 %：同一量级，保持 MPS（60 min CPU 22 s）。
+
+## 第二批音频模型（2026-11-29）
+
+2026-11-29，M5 Ultra，独占 GPU，服务直测（181xx 端口，热态单请求），:8080 验收。测试集：zh100（AISHELL）、en100（LibriSpeech）、mix60（中英混说）、
+long_zh（12.0 min）、long_en（15.8 min）、60 min 与 3 h 拼接录音。全部非自回归或束搜索 ASR：无 prefill tok/s；KV 缓存 n/a（AED 解码器缓存 FP32）。
+
+| 模型 ID | 权重／计算 | 错误率（我们 vs 官方 FP32） | 速度 | wired 峰值 | 容量 |
+| --- | --- | --- | --- | ---: | ---: |
+| `fireredasr2-aed` | FP32，PyTorch MPS | 不切段：zh 1.86／en 1.21／mix 9.86%，与官方 CPU FP32 逐字相同（260/260）；默认管线 2.06／1.26／10.50%，long_zh 0.69／long_en 0.63% | 12 min 20.4 s；60 min 131 s | +8,937 MiB | 10,000 |
+| `fireredasr2-aed-lid` | 同上 + FireRedLID FP32 | 同上 | long_en 44.9 s；60 min 143 s | +13,092 MiB | 14,000 |
+| `parakeet-ultra` | 发布的 16 位权重，FP32 计算，MLX | en 2.14%（官方 Transformers FP32 2.14%，98/100 逐字相同）；long_en 0.85% | 15.8 min 2.7 s；3 h 31.7 s | +5,162 MiB | 6,000 |
+| `thewhisper-large-v3-turbo` | 解码器 W8A16，编码器 FP16，MLX | en 1.76／zh 7.38／mix 12.97%（官方 FP32 1.81／8.18／12.97%） | en100 5.6 s；60 min 17.7 s | +3,013 MiB | 4,000 |
+| `qwen3-forcedaligner-ultra` | W8A16 + Local Head FP32，MLX | 8498 个边界 ≤ 1 ms 99.81%、≤ 80 ms 99.94%，均值 0.45 ms | 100 句 4.5 s；392 s 单段 1.3–1.6 s | +7.4 GiB | 在 `audio-analysis` |
+| `silero-vad` | FP32，CPU 单线程 | 22 个文件区间与官方完全相同 | 60 min 7.4 s；3 h 32 s | — | 同上 |
+| `squim` | FP32，CPU | MPS 与 torchaudio CPU ≤ 1.9e-5；CPU 逐位相同 | 100 句 35 s；16 × 30 s 30.5 s | RSS 9.7 GB | 同上 |
+| `tts-suitability` | FP32，PyTorch MPS（由 ONNX 转出） | logits 与官方 ONNX 差 ≤ 1.05e-5 | 60 min 9.1 s；100 句 2.0 s | +9.2 GiB（16 × 60 s） | 同上 |
+
+FireRedASR2-AED（官方 FireRedASR2S，Apache-2.0）：
+
+| 用例 | 结果 |
+| --- | --- |
+| 引擎选择（zh／en／mix，b1） | 官方 PyTorch MPS FP32 1.86／1.21／9.86%，37.1／73.3／24.7 s；b16 误差相同，10.4／30.7／9.8 s；mlx-audio 移植 FP32 1.86／1.15／10.72%（fbank 与 kaldi-native-fbank 最大差 5.1，无 CTC 时间戳、无批处理）→ 用官方代码 |
+| 同集 Qwen3-ASR 1.7B | zh 3.06／en 1.48／mix 11.58%；long_zh 1.28／long_en 0.76% |
+| VAD 段合并 `merge_seconds` | 0（官方逐段）：2.93／1.48／10.72%，long 0.79／0.85%；15（默认）：2.06／1.26／10.50%，0.69／0.63%；20：long 0.64／0.80%；30 在 6 GiB 上限内放不下 11 × 30 s 的批 |
+| 速度（默认，无 LID） | zh100 逐条 50.2 s；12 min 20.4 s（35 倍）；60 min 131 s（27 倍）；官方逐段（merge 0，含 LID）12 min 15.2 s、60 min 86.5 s、3 h 239 s |
+| 内存 | 空闲 +3,335 MiB；峰值 +8,937 MiB（MPS 权重 5.05 GiB，上限 = 权重 + 6 GiB）；含 LID 权重 8.09 GiB、峰值 +13,092 MiB；RSS 3 h 10.7 GB |
+
+我们的修改及收益：
+
+| 修改 | 前 → 后 |
+| --- | --- |
+| fork：任意 torch 设备、token／词置信度、`weights_only` 加载、Punc 不需 BERT bin | MPS 上运行（zh100 b16 37.1 → 10.4 s），省 412 MB 下载 |
+| fork：MPS 下 CTC 强制对齐放到 CPU | 词时间戳从全部为空（NotImplementedError 被吞掉）→ 正常 |
+| VAD 段合并成 ≤ 15 s | zh100 CER 2.93 → 2.06%，long_en WER 0.85 → 0.63%；60 min 86.5 → 131 s |
+| 批大小按 行数 × 长度² 限制，超限对半拆批 | 长段不再整批失败；上限 3.5 GiB 时拆批太多（60 min 275 s），故保持 6 GiB |
+| 两个入口（LID 单独） | 无 LID 的入口容量 10,000，可与 Flash-Next 同驻（LID 在 CPU 上只有 2 倍实时，放弃） |
+
+Parakeet：nvidia/parakeet-tdt-0.6b-v3 en 2.20%，12 min 单次解码 15–16%（30 s 分块 1.79%）；Parakeet-Ultra（同架构后训练）分块与否都稳（0.85–0.94%），
+MLX bf16 与 fp32 误差相同但保持 FP32 计算。TheWhisper：时间戳模式 en 5.44%（丢首词）→ 不用时间戳 token；q8 与 fp16 误差相同，60 min 17.7 vs 18.7 s；
+long_en 2.99%（官方 1.79%）的差距是 57 个附和词插入（参照稿不收），替换 + 删除只有 15 个。
+
+audio-analysis（13 个模型）：空闲 +2,307 MiB（第一批 +1,456）；最坏 16 段 × 60 s 说话人嵌入 +10,358 MiB；Ultra 对齐 392 s +7.4 GiB；全部接口同时
++8,953 MiB（其中 16 × 60 s 嵌入一次 507）。MPS 权重 4.56 GiB、上限 11.56 GiB。SQUIM 在 MPS 上每种新输入长度留下约 0.35 GiB 非张量分配（33 句不同长度就占满上限，
+之后所有请求 507），所以放在 CPU；整段 10／30／60／120 s 的 MPS wired +0.7／+3.0／+4.9／+10.8 GiB，CPU RSS 30 s 6.2 GB、2 × 30 s 13.4 GB → 每批最多 30 s。
 
 ## 测量方法与口径
 

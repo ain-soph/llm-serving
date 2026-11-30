@@ -270,6 +270,15 @@ def cases():
     for m, order in (("qwen3-asr-1.7b", 1), ("whisper-large-v3", 1)):
         out.append(case(f"asr-{m}", "asr", m, {"file": EN_WAV}, order=order))
         out.append(case(f"asrzh-{m}", "asr", m, {"file": ZH_WAV, "language": "zh"}, quick=False, order=order))
+    # second batch (2026-11-29, conf.d/asr-extra.yaml): FireRedASR2-AED (zh first: its main language), Parakeet-Ultra
+    # (no Chinese), TheWhisper turbo
+    out.append(case("asrzh-fireredasr2-aed", "asr", "fireredasr2-aed", {"file": ZH_WAV}, order=1))
+    out.append(case("asr-fireredasr2-aed", "asr", "fireredasr2-aed", {"file": EN_WAV}, quick=False, order=1))
+    out.append(case("asrzh-fireredasr2-aed-lid", "asr", "fireredasr2-aed-lid", {"file": ZH_WAV}, quick=False, order=1))
+    out.append(case("asr-parakeet-ultra", "asr", "parakeet-ultra", {"file": EN_WAV}, order=1))
+    out.append(case("asr-thewhisper-large-v3-turbo", "asr", "thewhisper-large-v3-turbo", {"file": EN_WAV}, order=1))
+    out.append(case("asrzh-thewhisper-large-v3-turbo", "asr", "thewhisper-large-v3-turbo",
+                    {"file": ZH_WAV, "language": "zh"}, quick=False, order=1))
     # MOSS audio understanding (2026-11-29): an audio part and a question with no sampling fields, so the default
     # (greedy) path is what is compared; they unload Flash-Next (order 3). Thinking variants: full mode only.
     for m, wav, q in (("moss-audio-8b-instruct", EN_WAV, "Transcribe the speech in English."),
@@ -327,7 +336,13 @@ def cases():
              True),
             ("diar-nemotron-3", "/v1/audio/diarizations", {"file": EN_WAV, "model": "nemotron-3-diarization"}, True),
             ("quality-audiobox", "/v1/audio/quality", {"file": "music-12s.wav", "model": "audiobox-aesthetics"}, True),
-            ("quality-utmosv2", "/v1/audio/quality", {"file": EN_WAV, "model": "utmosv2"}, True)):
+            ("quality-utmosv2", "/v1/audio/quality", {"file": EN_WAV, "model": "utmosv2"}, True),
+            # second batch (2026-11-29)
+            ("align-qwen3-forcedaligner-ultra", "/v1/audio/alignments",
+             {"file": ZH_WAV, "model": "qwen3-forcedaligner-ultra", "text": "安徽铜陵结束了当地契税补贴政策"}, True),
+            ("vad-silero", "/v1/audio/vad", {"file": ZH_WAV, "model": "silero-vad"}, True),
+            ("quality-squim", "/v1/audio/quality", {"file": EN_WAV, "model": "squim"}, True),
+            ("quality-tts-suitability", "/v1/audio/quality", {"file": EN_WAV, "model": "tts-suitability"}, True)):
         out.append(case(cid, "analysis", "audio-analysis", body, quick=quick, path=path))
     img = {"prompt": "A red apple on a wooden table, soft daylight", "size": "512x512", "seed": 11}
     out.append(case("image-qwen-image-2.1-turbo", "image", "qwen-image-2.1-turbo", img, order=1))

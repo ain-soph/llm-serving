@@ -305,9 +305,51 @@ MCP 工具 `separate_vocals(audio="", stems="both", output_format="wav")`：`aud
 或 `att:N`、URL、data URL；默认返回 32 位浮点 WAV（立体声每轨约 21 MB/分钟），可选 flac / mp3 / aac。在 Open WebUI 里存进对话文件库
 并用 `display_file` 显示为播放卡片，其他客户端内联音频。
 
+## 语音转写：第二批模型（2026-11-29）
+
+和 `qwen3-asr-1.7b`／`whisper-large-v3` 同一个接口 `POST /v1/audio/transcriptions`（multipart：`file`、`model`、`response_format`
+json | text | srt | vtt | verbose_json），按需加载，空闲 600 s 卸载。处理超过 30 s 的 JSON 请求立即回 200 并每 15 s 发一个空格保活。
+
+| `model` | 适合 | 默认输出 | 与 Flash-Next 同驻 |
+| --- | --- | --- | --- |
+| `fireredasr2-aed` | 普通话、英语、中英混说、方言；长音频 | `verbose_json`：带标点的句子、词级时间戳与置信度 | 是（10,000） |
+| `fireredasr2-aed-lid` | 同上，另给每段语种／方言 | 同上 + `language` | **否**（14,000，加载时卸下 Flash-Next） |
+| `parakeet-ultra` | 英语及 24 种欧洲语言（**不支持中文**），带标点、大小写 | `json`；`verbose_json` 有 words / tokens | 是（6,000） |
+| `thewhisper-large-v3-turbo` | 多语种（Whisper turbo 微调），建议给 `language` | `json`；`timestamp_granularities[]=word` 给词级时间戳 | 是（4,000） |
+
+**FireRedASR2-AED**（官方 FireRedASR2S 管线：FireRedVAD → AED 束搜索 → CTC 词时间戳 → FireRedPunc → FireRedLID）。`verbose_json` 字段：
+`text`、`language`、`segments`（带标点的句子：`start`、`end`、`text`、`confidence`、`language`、`utterance`）、`words`（`word`、`start`、`end`、
+`confidence`）、`utterances`（送进模型的每一段：`text`、`confidence`、`token_confidences`、`language`、`language_confidence`）、`vad_segments`、
+`timings`。可选字段（全部有默认值）：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `vad` | true | false = 整段送模型（模型训练长度 ≤ 60 s，位置表到 200 s 为止，更长请保持 VAD） |
+| `segments` | — | JSON `[[start, end], ...]`（秒）：只转写这些区间，不跑 VAD |
+| `merge_seconds` | 15 | 相邻 VAD 段连同中间停顿合成不超过这么长的一段再送模型；0 = 官方逐段（VAD 在句内 200 ms 停顿处也会切，上下文丢失：zh100 CER 2.93% vs 2.06%） |
+| `merge_gap` | 不限 | 停顿超过这么多秒就不合并 |
+| VAD 参数 | 官方 | 同 `/v1/audio/vad`：`speech_threshold` 0.4、`min_silence_frame` 20、`max_speech_frame` 2000 等 |
+| `punctuation`、`lid` | true | 关掉标点／语种（`fireredasr2-aed` 本来就不加载 LID，`language` 为 null） |
+| `beam_size`、`nbest`、`softmax_smoothing`、`length_penalty`、`eos_penalty`、`decode_max_len` | 3、1、1.25、0.6、1.0、0 | 官方解码参数 |
+| `batch_size` | 16 | 每批最多几段；只影响速度与内存（另按长度平方限制，超出 GPU 上限时自动对半拆批） |
+
+`language`／`prompt`／`temperature` 接受但不使用（模型自己识别语言，束搜索解码）。
+
+**Parakeet-Ultra**：`chunk_seconds`（默认 60）、`overlap_seconds`（默认 5）：长音频按块解码再合并（3 小时 32 s）。`verbose_json` 的
+`segments` 是句子，`words`／`tokens` 带时间戳，没有置信度。
+
+**TheWhisper turbo**：解码时不用时间戳 token（这个检查点在时间戳模式会丢掉第一个词）；超过 30 s 的音频在 FireRedVAD 语音段处切成 ≤ 30 s 的片段。
+长英文访谈里会把附和声（“yeah”“okay”）也转写出来。
+
+```sh
+curl -s http://127.0.0.1:8080/v1/audio/transcriptions -H "Authorization: Bearer $KEY" -F model=fireredasr2-aed -F file=@talk.m4a
+curl -s http://127.0.0.1:8080/v1/audio/transcriptions -H "Authorization: Bearer $KEY" -F model=parakeet-ultra \
+  -F response_format=verbose_json -F file=@podcast.mp3
+```
+
 ## 音频分析（`audio-analysis`，2026-11-29）
 
-一个 llama-swap 入口 `audio-analysis` 承载下列小模型（同一进程，启动时全部加载，第一次请求约 9 s；容量 11,000，与 Flash-Next 同驻；
+一个 llama-swap 入口 `audio-analysis` 承载下列 13 个小模型（同一进程，启动时全部加载，第一次请求约 10–12 s；容量 11,000，与 Flash-Next 同驻；
 空闲 600 s 后卸载）。llama-swap 没有这些路由，由网关改写到 `/upstream/audio-analysis/...`；请求里的 `model` 字段在入口内选模型（不给则用
 每个接口的默认模型）。**GPU 计算一次一个请求**（所有模型共用一把锁，内存峰值 = 最大的单个请求；上传、解码并行），并发请求排队即可
 （`concurrencyLimit` 64），同一请求里的多段 / 多窗口成批计算。数字与正确性对照见 `docs/performance.md`“音频分析”。
@@ -315,13 +357,13 @@ MCP 工具 `separate_vocals(audio="", stems="both", output_format="wav")`：`aud
 
 | 接口 | `model`（默认在前） | 输出 |
 | --- | --- | --- |
-| `POST /v1/audio/alignments` | `qwen3-forcedaligner-0.6b` | 每个字（中日韩）/ 词的起止时间，80 ms 一档 |
-| `POST /v1/audio/vad` | `firered-vad` | 每 10 ms 一帧的说话概率 + 说话区间 |
+| `POST /v1/audio/alignments` | `qwen3-forcedaligner-0.6b`、`qwen3-forcedaligner-ultra` | 每个字（中日韩）/ 词的起止时间，80 ms 一档；Ultra 再细化到 10 ms 级 |
+| `POST /v1/audio/vad` | `firered-vad`、`silero-vad` | 每 10 ms（Silero 32 ms）一帧的说话概率 + 说话区间 |
 | `POST /v1/audio/events` | `firered-aed` | 每 10 ms 一帧的 speech / singing / music 概率 + 各自区间 |
 | `POST /v1/audio/speaker-embeddings` | `redimnet2-plus`、`redimnet2-b6-cnc` | 每段 / 每窗一个 192 维说话人嵌入（L2 归一化）+ 原始范数 |
 | `POST /v1/audio/tags` | `ced-base` | 每段 / 每窗 AudioSet 527 类的概率 |
 | `POST /v1/audio/diarizations` | `nemotron-3-diarization` | 最多 8 个说话人每 10 ms 的概率（可重叠）+ 区间 |
-| `POST /v1/audio/quality` | `audiobox-aesthetics`、`utmosv2` | CE/CU/PC/PQ（1–10，含每 10 s 窗口）；或 MOS（1–5） |
+| `POST /v1/audio/quality` | `audiobox-aesthetics`、`utmosv2`、`squim`、`tts-suitability` | CE/CU/PC/PQ（1–10，含每 10 s 窗口）；MOS（1–5）；SQUIM MOS + STOI／PESQ／SI-SDR；是否适合作 TTS 训练数据 |
 
 **通用请求格式**：`multipart/form-data`（`file=@a.wav`，可重复传多个 `file`；其他字段为文本，JSON 值写成字符串）或 `application/json`
 （`{"audio": "<base64 或 data: URL>" 或它们的数组, 其他字段}`；JSON 里的字符串绝不会被当作本地路径或 URL 打开）。
@@ -338,7 +380,7 @@ MCP 工具 `separate_vocals(audio="", stems="both", output_format="wav")`：`aud
 
 返回 JSON 都带 `model`、`durations`（每个文件秒数）、`sample_rate`（16000）、`encoding`、`timings`（解码 / 模型秒数）。处理超过 30 s 的请求
 立即回 200 并每 15 s 发一个空格保活（JSON 前导空白合法，经 SWAG 的 240 s 读超时也不断），之后的失败以 `{"error": ...}` 作为正文。
-错误：参数不对 400，模型名不存在 404，单个请求需要的 GPU 内存超过服务上限 507（实测最坏的 16 段 × 60 s 嵌入也在上限内）。
+错误：参数不对 400，模型名不存在 404，单个请求需要的 GPU 内存超过服务上限 507（最坏的 16 段 × 60 s 嵌入单独发在上限内，+10.4 GiB；和其他大请求同时排队时可能 507，重试或用 ≤ 30 s 的段）。
 
 ### 强制对齐 `/v1/audio/alignments`
 字段：`text`（每个文件一条，顺序对应；或在 `segments` 的每个对象里给 `text`）、`language`（可选：ISO 代码或模型的语言名，11 种：
@@ -349,6 +391,10 @@ Chinese、Cantonese、English、German、Spanish、French、Italian、Portuguese
 概率，可用来找对不准的字。**单段不超过 400 s**（模型时间戳只有 5000 档 × 80 ms；训练与官方说明为 5 分钟以内），更长的音频按句或按 ASR 分段传
 `segments`。
 
+`qwen3-forcedaligner-ultra`（17slever17，官方对齐器微调 + Local Head）：同样的字段，另有 `refine`（默认 true：Local Head 把每个边界在 80 ms
+档内细化；false = 只用微调后的对齐器）；返回多 `coarse_units`（细化前）和 `refinement_ms`（每个边界的修正量）。与官方运行时 FP32 对照：
+8498 个边界 99.81% 差 ≤ 1 ms。100 句 4.5 s（不细化 1.8 s）。
+
 ### VAD `/v1/audio/vad` 与音频事件 `/v1/audio/events`
 默认就是官方参数，全部可改：`smooth_window_size` 5、`speech_threshold` 0.4（事件另有 `singing_threshold` 0.5、`music_threshold` 0.5）、
 `min_speech_frame` / `min_event_frame` 20、`max_speech_frame` / `max_event_frame` 2000、`min_silence_frame` 20、`merge_silence_frame` 0、
@@ -356,6 +402,10 @@ Chinese、Cantonese、English、German、Spanish、French、Italian、Portuguese
 返回 `files[]`：VAD `{duration, frames, segments: [[start, end]...], ratio, probabilities}`；事件
 `{duration, frames, events: {speech|singing|music: {segments, ratio, probabilities}}}`。`ratio` = 超过阈值的帧占比。
 官方推理把长音频每 300 s（30000 帧）切开分别算，切点前后几帧的概率与整段计算略有不同，与官方一致保留。
+
+`silero-vad`（Silero VAD v6，CPU）：官方 `get_speech_timestamps` 的参数全部可改：`threshold` 0.5、`neg_threshold`（默认 threshold − 0.15）、
+`min_speech_duration_ms` 250、`max_speech_duration_s` 不限、`min_silence_duration_ms` 100、`speech_pad_ms` 30、`min_silence_at_max_speech` 98、
+`use_max_poss_sil_at_max_speech` true；帧 32 ms，区间按样点精度，与官方逐个区间相同。60 分钟 7.4 s（FireRedVAD 2.3 s）。
 
 ### 说话人嵌入 `/v1/audio/speaker-embeddings`
 默认 `redimnet2-plus`（ReDimNet2+，对信道 / 编码失配更稳）；`redimnet2-b6-cnc` = ReDimNet2-B6 官方发布的 VoxBlink2 + VoxCeleb2 + CN-Celeb2
@@ -380,6 +430,12 @@ Chinese、Cantonese、English、German、Spanish、French、Italian、Portuguese
 随机取一段计算）、`seed`（默认 0，同请求同结果）、`domain`（默认 `sarulab`）、`remove_silent_section`（默认 true）。UTMOSv2 单次取样
 波动较大（实测同一句换种子差 0.3–0.6），排序用建议 `num_repetitions` ≥ 5。两者都只适合排序，不宜作硬门槛。
 UTMOSv2 逐段计算（约 0.35 s／段，`num_repetitions` 成倍增加），大批量时比 Audiobox（60 分钟 4.4 s）慢得多。
+
+`squim`（TorchAudio-Squim，CPU）：每段 `scores {MOS, STOI, PESQ, SI_SDR}`；MOS 需要一条不配对的干净参考（NMR），默认 torchaudio 教程那条
+LibriSpeech，`reference_file=N` 改用第 N 个上传文件（它自己不打分）。模型对整段做注意力（内存随长度平方增长），超过 `chunk_seconds`
+（默认 30，0 = 整段）的段切成等长块分别算，段分 = 按长度加权平均，另返回 `chunks`。CPU 上约 0.3 s／句、30 s 块 1.9 s（100 句 35 s）。
+`tts-suitability`（lab260 TTS-Suitability-Classifier）：每段 `label`（`tts`／`not_tts`）、`scores {p_tts, p_not_tts}`、`logits`、`chunks`（官方按 10 s
+块取平均；短于 10 s 的段 logits 偏小，照官方实现）。公开评测很少，只宜粗筛。60 分钟 9 s。
 
 ```sh
 # 对齐：一条长录音 + 已知分段文字

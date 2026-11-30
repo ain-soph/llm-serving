@@ -51,8 +51,12 @@
 | `drex-v1.5` | 决策，9B | llama.cpp（nace-ai 分支） | Q8_0，KV F16 | 12,000 | +11,028 MiB | 按需 | 是 |
 | `qwen3-asr-1.7b` **（默认 ASR）** | 语音转写，词级时间戳 | mlx-audio fork | W8A16（8 位权重） | 6,500 | +4,599 MiB（含对齐器） | 按需 | 是 |
 | `whisper-large-v3` | 多语种转写 | mlx-whisper fork | 解码器 W8A16，编码器 FP16 | 4,500 | +3,198 MiB | 按需 | 是 |
+| `fireredasr2-aed` | 普通话／英语／方言转写：VAD + 标点 + 词级时间戳与置信度 | 官方 FireRedASR2S（ain-soph fork），PyTorch MPS | FP32（官方精度） | 10,000 | +8,937 MiB（60 分钟） | 按需 | 是 |
+| `fireredasr2-aed-lid` | 同上 + 每段语种／方言（FireRedLID） | 同上 | FP32 | 14,000 | +13,092 MiB（60 分钟） | 按需 | **否** |
+| `parakeet-ultra` | 英语及 24 种欧洲语言转写（不支持中文），词／token 时间戳 | mlx-audio fork | 发布的 16 位权重，FP32 计算 | 6,000 | +5,162 MiB（3 小时） | 按需 | 是 |
+| `thewhisper-large-v3-turbo` | 多语种转写（Whisper turbo 微调），词级时间戳 | mlx-whisper fork | 解码器 W8A16，编码器 FP16 | 4,000 | +3,013 MiB（60 分钟） | 按需 | 是 |
 | `bs-roformer-leap-xe` | 人声分离（人声／伴奏），`/v1/audio/separations` | MLX 移植 | 权重 FP32 存储；transformer FP16 计算，其余 FP32（TF32 关） | 6,000 | +4,770 MiB（1–30 分钟）；2 小时双轨 +5,122 MiB（流式服务，内存与长度无关） | 按需 | 是 |
-| `audio-analysis` | 音频分析（数据集流水线）：强制对齐、VAD、音频事件、说话人嵌入、AudioSet 标签、分说话人、质量分，`/v1/audio/{alignments,vad,events,speaker-embeddings,tags,diarizations,quality}`，9 个模型（`model` 字段选） | MLX（对齐器）＋ PyTorch MPS | 对齐器 W8A16；其余 FP32 权重与激活 | 11,000 | 空闲 +1,456 MiB；峰值 +9,944 MiB（16 段 × 60 s 说话人嵌入）；3 h 分说话人／VAD／标签 +2.1–2.8 GiB | 按需 | 是 |
+| `audio-analysis` | 音频分析（数据集流水线）：强制对齐、VAD、音频事件、说话人嵌入、AudioSet 标签、分说话人、质量分，`/v1/audio/{alignments,vad,events,speaker-embeddings,tags,diarizations,quality}`，13 个模型（`model` 字段选；2026-11-29 第二批加 Ultra 对齐器、Silero VAD、SQUIM、TTS-Suitability） | MLX（两个对齐器）＋ PyTorch MPS（Silero、SQUIM 在 CPU） | 对齐器 W8A16；其余 FP32 权重与激活 | 11,000 | 空闲 +2,307 MiB；峰值 +10,358 MiB（16 段 × 60 s 说话人嵌入）；3 h 分说话人／VAD／标签 +2.1–4.6 GiB | 按需 | 是 |
 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | 音频与音乐理解，40,960 上下文，并发连续批处理（最多 64 路） | mlx-audio fork | BF16，KV BF16 | 各 29,000 | +22,957 MiB（2,850 秒音频，40,791 token）；批处理 MLX 峰值 26,293 MiB | 按需 | **否** |
 | `qwen3-tts`／`-clone`／`-design` | 语音合成 | mlx-audio fork | W8A16（group 32），BF16 激活；解码器 FP32（TF32 关） | 6,500／7,000／6,500 | +3,554／+4,876／+3,853 MiB（8 位，16 句） | 按需 | 是 |
 | `indextts-2.5` | 五语参考音频克隆与情绪控制 | Swift MLX | FP16，w2v-BERT FP32（TF32 关） | 10,500 | +4,629 MiB（15 秒参考，0.5 倍速） | 按需 | 是（容量） |
@@ -85,6 +89,8 @@
 | + `moss-image-sft` / `-base` | 79,500 | 可以（实测 wired +8.2 GiB，低内存 VAE + 512 MiB 缓存） |
 | + `flux-3-image-klein` | 79,500 | 可以（实测与 Flash-Next 同驻并完成 1024² HTTP 编辑） |
 | + `qwen3-asr-1.7b` 或 `whisper-large-v3` | 76,000／74,000 | 可以 |
+| + `fireredasr2-aed`／`parakeet-ultra`／`thewhisper-large-v3-turbo` | 79,500／75,500／73,500 | 可以（`fireredasr2-aed` 旁边只剩 2,532） |
+| + `fireredasr2-aed-lid` | 83,500 | **不行**：卸下 Flash-Next（要语种标签时才用；纯转写用 `fireredasr2-aed`） |
 | + `qwen3-tts` | 76,000 | 可以（实测 1449 字合成 + 11.6 万 token 提示同时计算） |
 | + `bs-roformer-leap-xe` | 75,000 | 可以（还能再加一个 ≤ 7,000 的 ASR／TTS） |
 | + `audio-analysis` | 80,500 | 可以（旁边只剩 1,532：再加任何按需入口都会卸下其中一个） |
@@ -177,6 +183,9 @@
 | --- | --- | --- |
 | `qwen3-asr-1.7b` | 11.3 分钟英文（100 条）11.0 s（约 60 倍实时）；15.8 分钟长英文 4.26 s（约 220 倍）；12 分钟长中文 2.44 s（约 290 倍）；decode 311–322 tok/s | 11-22，进程内 |
 | `whisper-large-v3` | 11.3 分钟英文 19.1 s（约 35 倍实时）；decode 230 tok/s | 11-18，进程内 |
+| `fireredasr2-aed` | 12 分钟中文 20.4 s（35 倍实时）；60 分钟 131 s（27 倍）；100 条短句逐条 50 s；CER zh100 2.06%、long_zh 0.69%，long_en WER 0.63% | 11-29，服务直测 |
+| `parakeet-ultra` | 15.8 分钟英文 2.7 s（约 350 倍）；3 小时 31.7 s（341 倍）；en100 WER 2.14%（= 官方 FP32） | 11-29，服务直测 |
+| `thewhisper-large-v3-turbo` | 60 分钟 17.7 s（203 倍）；en100 5.6 s，WER 1.76%；zh100 CER 7.38% | 11-29，服务直测 |
 | `qwen3-tts`／`-clone`／`-design` | 首段音频 0.08–0.14 s；实时率 0.17／0.18／0.17（约 5.5–6 倍实时） | 11-23，8 位，进程内 |
 | `fish-drama-3` | 首段 0.17–0.20 s；实时率 0.37（约 2.6 倍实时）；加载约 2 s | 11-23 |
 | `bs-roformer-leap-xe` | 1 分钟歌 4.0 s（15 倍实时）；10 分钟 27.6 s（21.7 倍）；30 分钟 80 s（22.5 倍）；加载 0.02 s | 11-29，服务直测 |
