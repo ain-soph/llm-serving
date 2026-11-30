@@ -1,4 +1,10 @@
-"""Whisper large-v3 MLX behind the shared local OpenAI audio HTTP API."""
+"""Whisper MLX models behind the shared local OpenAI audio HTTP API.
+
+--no-timestamp-tokens (TheWhisper large-v3-turbo): decode without timestamp tokens. That checkpoint was fine-tuned
+without them; in timestamp mode it starts at a late timestamp and drops the first word (en100 WER 5.66 % vs 1.81 % for
+the official Transformers short-form decode). Audio up to 30 s is one window; longer audio is cut at FireRedVAD speech
+segments merged into pieces of at most 30 s (mlx_whisper clip_timestamps), so no word is cut by a fixed 30 s window.
+Word timestamps come from the cross-attention alignment heads either way."""
 import argparse
 import concurrent.futures as cf
 import logging
@@ -14,9 +20,9 @@ log = logging.getLogger("whisper-mlx-server")
 
 
 class Engine:
-    def __init__(self, path):
+    def __init__(self, path, no_ts=False, vad_dir=None):
         self.ready = False
-        self.path = path
+        self.path, self.no_ts, self.vad_dir = path, no_ts, vad_dir
         self.pool = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper-mlx")
         self.pool.submit(self._load).result()
 
@@ -27,6 +33,11 @@ class Engine:
         t = time.time()
         model = ModelHolder.get_model(self.path, mx.float16)
         mx.eval(model.parameters())
+        self.vad = None
+        if self.no_ts and self.vad_dir:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "audio" / "analysis"))
+            from firered import FireRed, VAD_DEFAULTS
+            self.vad, self.vad_params = FireRed(self.vad_dir, "vad", "cpu"), dict(VAD_DEFAULTS)
         self.ready = True
         log.info("loaded %s in %.1fs", self.path, time.time() - t)
 
@@ -43,12 +54,30 @@ class Engine:
                 from http_api import BadRequest
                 raise BadRequest("unsupported language")
         t = time.time()
+        extra = {}
+        if self.no_ts:
+            extra["without_timestamps"] = True
+            if len(audio) > 30 * SR and self.vad is not None:
+                extra["clip_timestamps"] = self.clips(audio)
         r = mlx_whisper.transcribe(audio, path_or_hf_repo=self.path, language=language,
                                   initial_prompt=context or None, word_timestamps=timestamps,
-                                  condition_on_previous_text=False, temperature=0.0, verbose=None)
+                                  condition_on_previous_text=False, temperature=0.0, verbose=None, **extra)
         log.info("transcribed %.1fs in %.2fs (lang=%s, timestamps=%s)",
                  len(audio) / SR, time.time() - t, r.get("language"), timestamps)
         return r
+
+
+    def clips(self, audio, max_s=30.0):
+        """FireRedVAD speech segments (official defaults: at most 20 s each) merged in order into pieces of at most
+        max_s seconds -> [start, end, start, end, ...] for mlx_whisper's clip_timestamps."""
+        segs = self.vad.detect(audio, self.vad_params)["events"]["speech"]["segments"]
+        out = []
+        for a, b in segs:
+            if out and b - out[-2] <= max_s:
+                out[-1] = b
+            else:
+                out += [a, b]
+        return out or [0.0, len(audio) / SR]
 
 
 def build_response(r, fmt, duration, words_wanted):
@@ -78,6 +107,9 @@ def main():
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--model", default=str(Path.home() / "models/whisper-large-v3-mlx"))
     p.add_argument("--model-id", default="whisper-large-v3")
+    p.add_argument("--no-timestamp-tokens", action="store_true",
+                   help="decode without timestamp tokens; long audio cut at VAD speech segments (--vad)")
+    p.add_argument("--vad", default=None, help="FireRedVAD model dir (VAD) for --no-timestamp-tokens")
     a = p.parse_args()
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     logging.basicConfig(level=logging.INFO, format="[whisper-mlx] %(message)s")
@@ -86,7 +118,7 @@ def main():
     server.response_builder = build_response
     server.engine = type("Loading", (), {"ready": False})()
     import threading
-    threading.Thread(target=lambda: setattr(server, "engine", Engine(a.model)), daemon=True).start()
+    threading.Thread(target=lambda: setattr(server, "engine", Engine(a.model, a.no_timestamp_tokens, a.vad)), daemon=True).start()
     server.serve_forever()
 
 
