@@ -24,7 +24,7 @@ models:
     cmd: >
       ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model qwen3-forcedaligner-0.6b-q8 --model firered-vad
       --model redimnet2-plus --model redimnet2-b6-cnc --model ced-base --model nemotron-3-diarization --model audiobox-aesthetics
-      --model utmosv2 --model wav2vec2-base
+      --model utmosv2 --model wav2vec2-base --model qwen3-forcedaligner-ultra-q8 --model squim --model tts-suitability-classifier
       -- ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/audio/analysis/server.py --port ${PORT}
       --models-dir ${env.LLM_MODELS}
     checkEndpoint: /health

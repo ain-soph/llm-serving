@@ -1,0 +1,93 @@
+# More speech-to-text models (agent audio-batch2, 2026-11-29). Clients POST multipart to /v1/audio/transcriptions with
+# model=<id>, like the entries in asr.yaml. Code: services/asr/{fireredasr2,parakeet,whisper}/server.py; weights ~/models/.
+# Correctness vs the official implementations (FP32) and measurements: docs/performance.md ("第二批音频模型").
+# capacities.gpu = measured GPU-wired peak (exclusive lock, vs before the server started) plus margin.
+models:
+  # FireRedASR2-AED (FireRedTeam, Apache-2.0): Mandarin / English / Chinese dialects, official FireRedASR2S pipeline
+  # (ain-soph fork): FireRedVAD -> AED beam search in length-sorted batches -> CTC word timestamps + confidences ->
+  # FireRedPunc (-> FireRedLID in the -lid entry). Every model FP32 on MPS (official precision; MPS limit = weights +
+  # 6 GiB, a batch that runs out is split in halves). VAD segments are joined into utterances of <= 15 s
+  # (merge_seconds; the official per-segment decode cuts sentences at 200 ms pauses: zh100 CER 2.93 % vs 2.06 %).
+  # Two entries (same code and weights): without LID it fits beside Flash-Next; FireRedLID adds 3.3 GiB of weights,
+  # and on the CPU it ran at 2x real time only (s5 lid_cpu), so the language-id entry does not.
+  "fireredasr2-aed":
+    name: "FireRedASR2-AED"
+    capabilities:
+      in: [audio]
+      out: [text]
+      disableAuto: true
+    concurrencyLimit: 4      # one request computes at a time; waiting ones hold their decoded audio (3 h: RSS 10.7 GB)
+    cmd: >
+      ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model fireredasr2-aed --model firered-punc --model firered-vad
+      -- ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/asr/fireredasr2/server.py
+      --port ${PORT} --model ${env.LLM_MODELS}/fireredasr2-aed --punc ${env.LLM_MODELS}/firered-punc
+      --lid none --vad ${env.LLM_MODELS}/firered-vad/VAD
+    checkEndpoint: /health
+    ttl: 600
+    capacities:
+      gpu: FR_CAPACITY
+    evict_cost: 10
+
+  # The same plus FireRedLID: language / dialect per utterance (verbose_json segments[].language, top-level language).
+  "fireredasr2-aed-lid":
+    name: "FireRedASR2-AED + language ID"
+    capabilities:
+      in: [audio]
+      out: [text]
+      disableAuto: true
+    concurrencyLimit: 4
+    cmd: >
+      ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model fireredasr2-aed --model firered-punc --model firered-lid
+      --model firered-vad -- ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/asr/fireredasr2/server.py
+      --port ${PORT} --model-id fireredasr2-aed-lid --model ${env.LLM_MODELS}/fireredasr2-aed
+      --punc ${env.LLM_MODELS}/firered-punc --lid ${env.LLM_MODELS}/firered-lid --vad ${env.LLM_MODELS}/firered-vad/VAD
+    checkEndpoint: /health
+    ttl: 600
+    capacities:
+      gpu: FRL_CAPACITY
+    evict_cost: 10
+
+  # Parakeet-Ultra (moondream, CC-BY-4.0; post-trained nvidia/parakeet-tdt-0.6b-v3): English and 24 other European
+  # languages (no Chinese), punctuation + capitalization, token / word timestamps. mlx-audio (ain-soph fork), float32
+  # compute on the released 16-bit weights; long audio in 60 s chunks overlapping 5 s.
+  "parakeet-ultra":
+    name: "Parakeet-Ultra (TDT 0.6B)"
+    capabilities:
+      in: [audio]
+      out: [text]
+      disableAuto: true
+    concurrencyLimit: 4
+    env:
+      - "MLX_ZERO_COPY_LOAD=1"
+    cmd: >
+      ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model parakeet-ultra -- ${env.LLM_SERVING}/.venv/bin/python
+      ${env.LLM_SERVING}/services/asr/parakeet/server.py --port ${PORT} --model ${env.LLM_MODELS}/parakeet-ultra
+      --model-id parakeet-ultra
+    checkEndpoint: /health
+    ttl: 600
+    capacities:
+      gpu: 6000            # wired delta peak 5162 MiB (3 h file; 12 min 4554, 60 min 4720), 2026-11-29 s3
+    evict_cost: 10
+
+  # TheWhisper large-v3-turbo (TheStageAI, CC-BY-4.0; fine-tuned openai/whisper-large-v3-turbo). MLX, stored 8-bit
+  # (decoder, cross-attention k/v, token embedding W8A16; encoder float16), mapped zero-copy. Decoded without timestamp
+  # tokens (the checkpoint drops the first word in timestamp mode: en100 WER 5.4 % vs 1.8 %); audio > 30 s is cut at
+  # FireRedVAD speech segments merged into <= 30 s clips. Word timestamps from the alignment heads.
+  "thewhisper-large-v3-turbo":
+    name: "TheWhisper large-v3-turbo"
+    capabilities:
+      in: [audio]
+      out: [text]
+      disableAuto: true
+    concurrencyLimit: 4
+    env:
+      - "MLX_ZERO_COPY_LOAD=1"
+    cmd: >
+      ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model thewhisper-large-v3-turbo-q8 --model firered-vad --
+      ${env.LLM_SERVING}/services/asr/whisper/serve-mlx.sh ${PORT} --model ${env.LLM_MODELS}/thewhisper-large-v3-turbo-q8
+      --model-id thewhisper-large-v3-turbo --no-timestamp-tokens --vad ${env.LLM_MODELS}/firered-vad/VAD
+    checkEndpoint: /health
+    ttl: 600
+    capacities:
+      gpu: 4000            # wired delta peak 3013 MiB (60 min file, q8), 2026-11-29 s3
+    evict_cost: 10

@@ -133,12 +133,25 @@ class DeploymentTests(unittest.TestCase):
             served += re.findall(r"--(?:model|aligner) \$\{env\.LLM_MODELS\}/(\S+)",
                                  (ROOT / "platform/llama-swap/conf.d" / name).read_text())
         self.assertTrue(served)
+        # the audio-analysis entry names its aligner directories only to archive-restore
+        served += re.findall(r"--model (qwen3-forcedaligner\S+)",
+                             (ROOT / "platform/llama-swap/conf.d/audio-analysis.yaml").read_text())
         for directory in served:
             self.assertTrue(directory.endswith("-q8"), directory)
             self.assertIn(directory, required["directories"])
         speech = ("whisper-", "qwen3-asr", "qwen3-forced", "qwen3-tts")
-        listed = [d for d in required["directories"] if d.startswith(speech)]
+        listed = [d for d in required["directories"] if d.startswith(speech) and not re.match(r"[^/]+-q8/", d)]
         self.assertEqual(sorted(listed), sorted(set(served)))
+
+    def test_second_batch_asr_models_are_required(self):
+        # conf.d/asr-extra.yaml (2026-11-29): every model directory a command line reads is checked by doctor
+        required = json.loads((ROOT / "models.required.json").read_text())
+        text = (ROOT / "platform/llama-swap/conf.d/asr-extra.yaml").read_text()
+        served = re.findall(r"--(?:model|punc|lid|vad) \$\{env\.LLM_MODELS\}/(\S+)", text)
+        self.assertEqual(len(set(served)), 6)
+        for directory in served:   # listed itself or through a subdirectory (firered-punc/chinese-lert-base)
+            self.assertTrue(any(d == directory or d.startswith(directory + "/") for d in required["directories"]),
+                            directory)
 
     def test_privacy_scanner_checks_actual_content(self):
         name = Path("sample.py")

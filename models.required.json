@@ -53,7 +53,17 @@
     "nemotron-3-diarization",
     "audiobox-aesthetics",
     "utmosv2",
-    "wav2vec2-base"
+    "wav2vec2-base",
+    "fireredasr2-aed",
+    "firered-punc/chinese-lert-base",
+    "firered-lid",
+    "parakeet-ultra",
+    "thewhisper-large-v3-turbo-q8",
+    "qwen3-forcedaligner-ultra-q8",
+    "qwen3-forcedaligner-ultra-q8/local_head",
+    "qwen3-forcedaligner-ultra-q8/qwen_fa_ultra",
+    "squim",
+    "tts-suitability-classifier/torch"
   ],
   "files": [
     "strata-mtp/mtp-q2_0.gguf",
@@ -186,6 +196,27 @@
     "utmosv2/fold0_s42_best_model.pth",
     "wav2vec2-base/pytorch_model.bin",
     "wav2vec2-base/config.json",
-    "wav2vec2-base/preprocessor_config.json"
+    "wav2vec2-base/preprocessor_config.json",
+    "fireredasr2-aed/model.pth.tar",
+    "fireredasr2-aed/cmvn.ark",
+    "fireredasr2-aed/dict.txt",
+    "fireredasr2-aed/train_bpe1000.model",
+    "firered-punc/model.pth.tar",
+    "firered-punc/out_dict",
+    "firered-punc/chinese-bert-wwm-ext_vocab.txt",
+    "firered-lid/model.pth.tar",
+    "firered-lid/cmvn.ark",
+    "firered-lid/dict.txt",
+    "parakeet-ultra/model.safetensors",
+    "parakeet-ultra/config.json",
+    "parakeet-ultra/tokenizer.json",
+    "thewhisper-large-v3-turbo-q8/weights.safetensors",
+    "thewhisper-large-v3-turbo-q8/config.json",
+    "qwen3-forcedaligner-ultra-q8/model.safetensors",
+    "qwen3-forcedaligner-ultra-q8/local_head/model.safetensors",
+    "squim/squim_objective_dns2020.pth",
+    "squim/squim_subjective_bvcc_daps.pth",
+    "squim/1688-142285-0007.wav",
+    "tts-suitability-classifier/torch/model.safetensors"
   ]
 }

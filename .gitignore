@@ -61,6 +61,12 @@
 !/services/asr/
 /services/asr/*
 !/services/asr/http_api.py
+!/services/asr/fireredasr2/
+/services/asr/fireredasr2/*
+!/services/asr/fireredasr2/server.py
+!/services/asr/parakeet/
+/services/asr/parakeet/*
+!/services/asr/parakeet/server.py
 !/services/asr/qwen3-asr-mlx/
 /services/asr/qwen3-asr-mlx/*
 !/services/asr/qwen3-asr-mlx/mlxaudio_engine.py
@@ -71,6 +77,7 @@
 !/services/asr/w8a8/asr_quant.py
 !/services/asr/whisper/
 /services/asr/whisper/*
+!/services/asr/whisper/convert_hf.py
 !/services/asr/whisper/save_q8.py
 !/services/asr/whisper/serve-mlx.sh
 !/services/asr/whisper/server.py
@@ -79,12 +86,15 @@
 !/services/audio/analysis/
 /services/audio/analysis/*
 !/services/audio/analysis/aligner.py
+!/services/audio/analysis/convert_tts_suitability.py
 !/services/audio/analysis/diarization.py
 !/services/audio/analysis/firered.py
 !/services/audio/analysis/quality.py
 !/services/audio/analysis/server.py
+!/services/audio/analysis/silero.py
 !/services/audio/analysis/speaker.py
 !/services/audio/analysis/tagging.py
+!/services/audio/analysis/tts_suitability.py
 !/services/audio/bs-roformer/
 /services/audio/bs-roformer/*
 !/services/audio/bs-roformer/bs_roformer_mlx.py
