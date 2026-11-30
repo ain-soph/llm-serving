@@ -1,16 +1,17 @@
-# Audio analysis (agent audio-analysis, 2026-11-29): small models for dataset pipelines, one process, one entry.
+# Audio analysis (agent audio-analysis, 2026-11-29; second batch agent audio-batch2, 2026-11-29): small models for
+# dataset pipelines, one process, one entry.
 # Server: ~/llm-serving/services/audio/analysis/server.py (model per request field `model`; docs/clients.md):
-#   POST /v1/audio/alignments          qwen3-forcedaligner-0.6b  (MLX, the qwen3-asr entry's stored 8-bit copy)
-#   POST /v1/audio/vad                 firered-vad               (FireRedVAD, fireredvad 0.0.2, MPS)
+#   POST /v1/audio/alignments          qwen3-forcedaligner-0.6b | qwen3-forcedaligner-ultra  (MLX 8-bit; Ultra + Local Head)
+#   POST /v1/audio/vad                 firered-vad (MPS) | silero-vad (silero-vad 6.3, CPU)
 #   POST /v1/audio/events              firered-aed               (FireRedAED speech / singing / music, MPS)
 #   POST /v1/audio/speaker-embeddings  redimnet2-plus (default) | redimnet2-b6-cnc  (ReDimNet2 code, ain-soph fork, MPS)
 #   POST /v1/audio/tags                ced-base                  (CED-Base, the model repo's own code, MPS)
 #   POST /v1/audio/diarizations        nemotron-3-diarization    (transformers nemotron3_diarization, MPS)
-#   POST /v1/audio/quality             audiobox-aesthetics | utmosv2  (audiobox_aesthetics 0.0.4 | utmosv2 cc2700d, MPS)
+#   POST /v1/audio/quality             audiobox-aesthetics | utmosv2 | tts-suitability (MPS) | squim (torchaudio, CPU)
 # llama-swap has no routes for these paths: the gateway (platform/gateway/Caddyfile) rewrites them to
 # /upstream/audio-analysis/..., which loads this entry like any other request.
-# Correctness vs the official implementations (FP32) and measurements: docs/performance.md ("音频分析").
-# Every model loads at start (~10 s together). GPU requests run one at a time (one lock for the MLX aligner and the
+# Correctness vs the official implementations (FP32) and measurements: docs/performance.md ("音频分析", "第二批音频模型").
+# Every model loads at start (~10 s together). GPU requests run one at a time (one lock for the MLX aligners and the
 # PyTorch MPS models; decoding and parsing run in parallel), several pieces / windows of one request are batched.
 models:
   "audio-analysis":
@@ -30,8 +31,9 @@ models:
     checkEndpoint: /health
     ttl: 600
     capacities:
-      # measured 2026-11-29 (exclusive lock, wired delta vs before the server started): idle +1.5 GiB; peak
-      # +9,944 MiB (16 x 60 s speaker pieces; MPS limit = PyTorch weights + 7 GiB); all 7 endpoints at once +7.5 GiB;
-      # 3 h diarization / VAD / tags +2.3-2.8 GiB. Beside Flash-Next (12,532 left).
+      # measured 2026-11-29 (exclusive lock, wired delta vs before the server started; MPS limit = PyTorch weights + 7 GiB):
+      # first batch: idle +1.5 GiB, peak +9,944 MiB (16 x 60 s speaker pieces). Second batch (13 models, PyTorch MPS
+      # weights 4.56 GiB, SQUIM on the CPU): idle +2.3-3.4 GiB, peak +9,501 MiB (16 x 60 s speaker pieces; TTS-Suitability
+      # 16 x 60 s +8.9 GiB, Ultra aligner 392 s +6.8 GiB), all endpoints at once +7.8 GiB. Beside Flash-Next (12,532 left).
       gpu: 11000
     evict_cost: 10

@@ -25,7 +25,7 @@ models:
     checkEndpoint: /health
     ttl: 600
     capacities:
-      gpu: FR_CAPACITY
+      gpu: 10000           # wired delta peak 8920 MiB (12 min long_en; 60 min 8874), 2026-11-29 golive; beside Flash-Next
     evict_cost: 10
 
   # The same plus FireRedLID: language / dialect per utterance (verbose_json segments[].language, top-level language).
@@ -44,7 +44,7 @@ models:
     checkEndpoint: /health
     ttl: 600
     capacities:
-      gpu: FRL_CAPACITY
+      gpu: 14000           # wired delta peak 13092 MiB (60 min; MPS limit 14.09 GiB), 2026-11-29 golive; unloads Flash-Next
     evict_cost: 10
 
   # Parakeet-Ultra (moondream, CC-BY-4.0; post-trained nvidia/parakeet-tdt-0.6b-v3): English and 24 other European

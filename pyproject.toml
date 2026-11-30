@@ -58,5 +58,5 @@ mlx-audio = { git = "https://github.com/ain-soph/mlx-audio", rev = "64945c3b56c9
 mlx-qwen3-asr = { git = "https://github.com/ain-soph/mlx-qwen3-asr", rev = "38568173399a013b2856fc480a2dc06604d7a2e5" }
 mlx-whisper = { git = "https://github.com/ain-soph/mlx-examples", rev = "46502543022c044396b44c83dd8848fcf4a1c168", subdirectory = "whisper" }
 redimnet2 = { git = "https://github.com/ain-soph/redimnet2", rev = "bc492b97343bbaa8f1948072396cd96beb5c0644" }
-fireredasr2s = { git = "https://github.com/ain-soph/FireRedASR2S", rev = "0a2758633f32ff5f42897068bb6909a875d64e6c" }
+fireredasr2s = { git = "https://github.com/ain-soph/FireRedASR2S", rev = "03dfe967bab0061664a3620ddfa51a6476df452c" }
 utmosv2 = { git = "https://github.com/sarulab-speech/UTMOSv2", rev = "cc2700db57bb83ee13dc31ebe1b868c254e15d09" }

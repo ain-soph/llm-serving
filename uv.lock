@@ -219,7 +219,7 @@ wheels = [
 [[package]]
 name = "fireredasr2s"
 version = "0.0.1"
-source = { git = "https://github.com/ain-soph/FireRedASR2S?rev=0a2758633f32ff5f42897068bb6909a875d64e6c#0a2758633f32ff5f42897068bb6909a875d64e6c" }
+source = { git = "https://github.com/ain-soph/FireRedASR2S?rev=03dfe967bab0061664a3620ddfa51a6476df452c#03dfe967bab0061664a3620ddfa51a6476df452c" }
 dependencies = [
     { name = "kaldi-native-fbank" },
     { name = "kaldiio" },
@@ -571,7 +571,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "audiobox-aesthetics", specifier = ">=0.0.4" },
-    { name = "fireredasr2s", git = "https://github.com/ain-soph/FireRedASR2S?rev=0a2758633f32ff5f42897068bb6909a875d64e6c" },
+    { name = "fireredasr2s", git = "https://github.com/ain-soph/FireRedASR2S?rev=03dfe967bab0061664a3620ddfa51a6476df452c" },
     { name = "fireredvad", specifier = ">=0.0.2" },
     { name = "h3-image-mlx", git = "https://github.com/ain-soph/h3-image-mlx?rev=0affd27d732403bb045ab04d53de13bbffd79321" },
     { name = "haas-ja-local", git = "https://github.com/ain-soph/haas-ja-local?rev=99d74db9bea5ae57e279b61eb5111a8fcf1d5ad7" },
