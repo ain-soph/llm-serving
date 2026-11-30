@@ -31,6 +31,7 @@
 | 语音转写 | `fireredasr2-aed`（`-lid`） | 官方 FireRedASR2S fork，PyTorch MPS | FP32 | 12 min 20.4 s；60 min 131 s；zh100 CER 2.06%、long_en WER 0.63% | wired +8,937（含 LID +13,092）MiB | 4.4 GB（+ LID 3.3 GB、标点 0.4 GB） |
 | 语音转写 | `parakeet-ultra` | mlx-audio fork | 16 位权重，FP32 计算 | 3 h 31.7 s（341 倍）；en100 WER 2.14% | wired +5,162 MiB | 1.26 GB |
 | 语音转写 | `thewhisper-large-v3-turbo` | mlx-whisper fork | 解码器 W8A16，编码器 FP16 | 60 min 17.7 s；en100 WER 1.76% | wired +3,013 MiB | 1.4 GB |
+| 语音转写 | `haas-ja-v1.0` | haas-ja-local fork（MLX） | BF16；预测／联合网络 FP32（TF32 关）；无 KV（TDT） | 日语长音频 250 倍实时（HTTP）；FLEURS CER strict 3.68%、JVNV 4.53%（jacer 1.2） | wired +3208 MiB；RSS 2.4 GB | 1.2 GB |
 | 图片 | `minimax-h3-image` | h3-image-mlx fork | INT8 ConvRot（W8A8） | DiT 去噪 1024² 2.00 s；2048² 8.14 s；4096² 56.4 s（6 步） | DiT wired +1733／+2374 MiB | 49.32 GB |
 | 图片 | `qwen-image-2.1-turbo` | mflux fork | W8A8 DiT + W8A16 文本编码器 | 1024² 7.8 s（经 API，中位）；2048² 约 43 s（8 步，融合前） | 生成期 wired 6.7–9.0 GB | 26.80 GB¹ |
 | 图片 | `qwen-image-2.1` | mflux fork | 同上 | 1024² 约 28 s（40 步） | 同上 | 同上¹ |

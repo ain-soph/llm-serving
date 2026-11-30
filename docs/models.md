@@ -55,6 +55,7 @@
 | `fireredasr2-aed-lid` | 同上 + 每段语种／方言（FireRedLID） | 同上 | FP32 | 14,000 | +13,092 MiB（60 分钟） | 按需 | **否** |
 | `parakeet-ultra` | 英语及 24 种欧洲语言转写（不支持中文），词／token 时间戳 | mlx-audio fork | 发布的 16 位权重，FP32 计算 | 6,000 | +5,162 MiB（3 小时） | 按需 | 是 |
 | `thewhisper-large-v3-turbo` | 多语种转写（Whisper turbo 微调），词级时间戳 | mlx-whisper fork | 解码器 W8A16，编码器 FP16 | 4,000 | +3,013 MiB（60 分钟） | 按需 | 是 |
+| `haas-ja-v1.0` | 日语转写（只日语），token 级时间戳（80 ms） | haas-ja-local fork（MLX） | BF16；预测／联合网络 FP32（TF32 关）；无 KV | 4,000 | +3,208 MiB | 按需 | 是 |
 | `bs-roformer-leap-xe` | 人声分离（人声／伴奏），`/v1/audio/separations` | MLX 移植 | 权重 FP32 存储；transformer FP16 计算，其余 FP32（TF32 关） | 6,000 | +4,770 MiB（1–30 分钟）；2 小时双轨 +5,122 MiB（流式服务，内存与长度无关） | 按需 | 是 |
 | `audio-analysis` | 音频分析（数据集流水线）：强制对齐、VAD、音频事件、说话人嵌入、AudioSet 标签、分说话人、质量分，`/v1/audio/{alignments,vad,events,speaker-embeddings,tags,diarizations,quality}`，13 个模型（`model` 字段选；2026-11-29 第二批加 Ultra 对齐器、Silero VAD、SQUIM、TTS-Suitability） | MLX（两个对齐器）＋ PyTorch MPS（Silero、SQUIM 在 CPU） | 对齐器 W8A16；其余 FP32 权重与激活 | 11,000 | 空闲 +2,307 MiB；峰值 +10,358 MiB（16 段 × 60 s 说话人嵌入）；3 h 分说话人／VAD／标签 +2.1–4.6 GiB | 按需 | 是 |
 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | 音频与音乐理解，40,960 上下文，并发连续批处理（最多 64 路） | mlx-audio fork | BF16，KV BF16 | 各 29,000 | +22,957 MiB（2,850 秒音频，40,791 token）；批处理 MLX 峰值 26,293 MiB | 按需 | **否** |
@@ -186,6 +187,7 @@
 | `fireredasr2-aed` | 12 分钟中文 20.4 s（35 倍实时）；60 分钟 131 s（27 倍）；100 条短句逐条 50 s；CER zh100 2.06%、long_zh 0.69%，long_en WER 0.63% | 11-29，服务直测 |
 | `parakeet-ultra` | 15.8 分钟英文 2.7 s（约 350 倍）；3 小时 31.7 s（341 倍）；en100 WER 2.14%（= 官方 FP32） | 11-29，服务直测 |
 | `thewhisper-large-v3-turbo` | 60 分钟 17.7 s（203 倍）；en100 5.6 s，WER 1.76%；zh100 CER 7.38% | 11-29，服务直测 |
+| `haas-ja-v1.0` | 2.7 小时日语长音频（11 条）38.8 s（250 倍实时）；FLEURS／JVNV 短句 193／173 倍；FLEURS CER 3.68%、JVNV 4.53%（与模型卡一致） | 11-30，经 HTTP |
 | `qwen3-tts`／`-clone`／`-design` | 首段音频 0.08–0.14 s；实时率 0.17／0.18／0.17（约 5.5–6 倍实时） | 11-23，8 位，进程内 |
 | `fish-drama-3` | 首段 0.17–0.20 s；实时率 0.37（约 2.6 倍实时）；加载约 2 s | 11-23 |
 | `bs-roformer-leap-xe` | 1 分钟歌 4.0 s（15 倍实时）；10 分钟 27.6 s（21.7 倍）；30 分钟 80 s（22.5 倍）；加载 0.02 s | 11-29，服务直测 |

@@ -61,6 +61,9 @@
 !/services/asr/
 /services/asr/*
 !/services/asr/http_api.py
+!/services/asr/haas/
+/services/asr/haas/*
+!/services/asr/haas/server.py
 !/services/asr/fireredasr2/
 /services/asr/fireredasr2/*
 !/services/asr/fireredasr2/server.py

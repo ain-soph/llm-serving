@@ -9,7 +9,7 @@
 | Open WebUI | 按需对话模型 | OpenAI 连接的模型列表在两个 Flash-Next 之后加 `hy4-flash`，模型设置名称 “Tencent Hy4 Flash”、`temperature 0.9`、`top_p 1.0`（官方建议）、原生函数调用，能力和工具同 Flash-Next；默认模型仍是 Flash-Next，任务模型跟随当前对话模型（见“任务模型”一行）。说明写“按需加载，与 Flash-Next 互相切换，切换后第一次请求多等约 10–15 秒” |
 | Open WebUI | 无审查对话模型 | `qwen3.8-flash-next-uncensored`：名称 “Qwen3.8 Flash Next Uncensored”，说明写“按需加载，与 Flash-Next 互相切换，切换后第一次请求多等约 20–30 秒”。11-24 至 11-26 权重只在 Mac mini 归档里，名称和说明曾标“已归档”；2026-11-26 首次请求时由 `bin/archive-restore` 拷回本机（按清单校验），标注已去掉。名称和说明的唯一来源是 `clients/open-webui/set_default_model.py` 的 `LABELS`（`labels` 模式重写）；以后再归档、本机缺副本时，在那里改标注再跑 |
 | Open WebUI | 朗读（TTS） | 引擎 OpenAI，地址网关，模型 `qwen3-tts`，音色 `vivian` |
-| Open WebUI | 语音转文字 | 引擎 OpenAI，模型 `qwen3-asr-1.7b`（默认；中文、中英混合、长音频）；另有 `whisper-large-v3`（多语种，词级时间戳） |
+| Open WebUI | 语音转文字 | 引擎 OpenAI，模型 `qwen3-asr-1.7b`（默认；中文、中英混合、长音频）；另有 `whisper-large-v3`（多语种，词级时间戳）；`haas-ja-v1.0`（只日语，2026-11-30 起可选，未设为默认；MCP `transcribe` 的 `model` 可选它，`list_models` 自动列出） |
 | Open WebUI | 出图／编辑 | 图片连接 → 网关；默认 `qwen-image-2.1-turbo`，可选 `-turbo-pe`、`qwen-image-2.1`、`minimax-h3-image`、`minimax-h3-image-pe`（官方提示词扩写，多 15–30 s；只是加进图片连接的模型列表，默认不变；`-pe-expander` 是内部模型，不列出） |
 | Open WebUI | 检索 | 嵌入 `embeddinggemma-2`；混合检索 + 重排 `qwen3-reranker-4b`（TOP_K 20 → 6） |
 | Open WebUI | 图片型 PDF | `PDF_EXTRACT_IMAGES=true`：上传扫描件／图片型 PDF 时对页内图片做 OCR（Open WebUI 自带 RapidOCR，不经网关）。2026-11-23 端到端：4 行中英文发票 2.0 s 识别正确 |

@@ -158,6 +158,9 @@ DOCS = ["Paris is the capital and largest city of France.", "Berlin is the capit
 EMBED_IN = ["regression test sentence one", "第二句测试：服务回归检查", "The quick brown fox jumps over the lazy dog."]
 EN_WAV, EN_REF = "en/1089-134691-0015.wav", "WORDS WAS IT THEIR COLOURS"
 ZH_WAV = "zh/aishell_00050.wav"
+# Japanese (haas-ja-v1.0, 2026-11-30): one FLEURS ja test clip (CC BY 4.0), and four joined (> 30 s, so the model's
+# quiet-point split runs)
+JA_WAV, JA_LONG_WAV = "ja/fleurs_ja_1.wav", "ja/fleurs_ja_4x.wav"
 
 
 def decide_image():
@@ -270,6 +273,8 @@ def cases():
     for m, order in (("qwen3-asr-1.7b", 1), ("whisper-large-v3", 1)):
         out.append(case(f"asr-{m}", "asr", m, {"file": EN_WAV}, order=order))
         out.append(case(f"asrzh-{m}", "asr", m, {"file": ZH_WAV, "language": "zh"}, quick=False, order=order))
+    out.append(case("asr-haas-ja-v1.0", "asr", "haas-ja-v1.0", {"file": JA_WAV, "language": "ja"}, order=1))
+    out.append(case("asrlong-haas-ja-v1.0", "asr", "haas-ja-v1.0", {"file": JA_LONG_WAV}, quick=False, order=1))
     # second batch (2026-11-29, conf.d/asr-extra.yaml): FireRedASR2-AED (zh first: its main language), Parakeet-Ultra
     # (no Chinese), TheWhisper turbo
     out.append(case("asrzh-fireredasr2-aed", "asr", "fireredasr2-aed", {"file": ZH_WAV}, order=1))

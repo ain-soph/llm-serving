@@ -41,6 +41,7 @@ platform/llama-swap/stop.sh
 public-paths.txt
 pyproject.toml
 services/asr/http_api.py
+services/asr/haas/server.py
 services/asr/fireredasr2/server.py
 services/asr/parakeet/server.py
 services/asr/qwen3-asr-mlx/mlxaudio_engine.py

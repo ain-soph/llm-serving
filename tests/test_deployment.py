@@ -127,6 +127,9 @@ class DeploymentTests(unittest.TestCase):
 
     def test_speech_models_are_required(self):
         # ASR / TTS entries load stored 8-bit copies (<name>-q8); doctor checks exactly the directories they read.
+        # Exceptions load a Hub checkpoint unchanged (directory = the repo's name), each with the reason it is not 8-bit
+        # (precision per layer class by speed, error and space):
+        unquantized = {"haas-ja-v1.0-mlx": "BF16 (the official precision), 1.2 GB; no 8-bit copy measured yet"}
         required = json.loads((ROOT / "models.required.json").read_text())
         served = []
         for name in ("asr.yaml", "tts.yaml"):
@@ -137,9 +140,9 @@ class DeploymentTests(unittest.TestCase):
         served += re.findall(r"--model (qwen3-forcedaligner\S+)",
                              (ROOT / "platform/llama-swap/conf.d/audio-analysis.yaml").read_text())
         for directory in served:
-            self.assertTrue(directory.endswith("-q8"), directory)
+            self.assertTrue(directory.endswith("-q8") or directory in unquantized, directory)
             self.assertIn(directory, required["directories"])
-        speech = ("whisper-", "qwen3-asr", "qwen3-forced", "qwen3-tts")
+        speech = ("whisper-", "qwen3-asr", "qwen3-forced", "qwen3-tts", *unquantized)
         listed = [d for d in required["directories"] if d.startswith(speech) and not re.match(r"[^/]+-q8/", d)]
         self.assertEqual(sorted(listed), sorted(set(served)))
 
