@@ -347,7 +347,9 @@ def cases():
              {"file": ZH_WAV, "model": "qwen3-forcedaligner-ultra", "text": "安徽铜陵结束了当地契税补贴政策"}, True),
             ("vad-silero", "/v1/audio/vad", {"file": ZH_WAV, "model": "silero-vad"}, True),
             ("quality-squim", "/v1/audio/quality", {"file": EN_WAV, "model": "squim"}, True),
-            ("quality-tts-suitability", "/v1/audio/quality", {"file": EN_WAV, "model": "tts-suitability"}, True)):
+            ("quality-tts-suitability", "/v1/audio/quality", {"file": EN_WAV, "model": "tts-suitability"}, True),
+            # reverberation / SNR (2026-11-30)
+            ("quality-brouhaha", "/v1/audio/quality", {"file": EN_WAV, "model": "brouhaha", "grid": 1}, True)):
         out.append(case(cid, "analysis", "audio-analysis", body, quick=quick, path=path))
     img = {"prompt": "A red apple on a wooden table, soft daylight", "size": "512x512", "seed": 11}
     out.append(case("image-qwen-image-2.1-turbo", "image", "qwen-image-2.1-turbo", img, order=1))

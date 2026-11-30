@@ -349,7 +349,7 @@ curl -s http://127.0.0.1:8080/v1/audio/transcriptions -H "Authorization: Bearer 
 
 ## 音频分析（`audio-analysis`，2026-11-29）
 
-一个 llama-swap 入口 `audio-analysis` 承载下列 13 个小模型（同一进程，启动时全部加载，第一次请求约 10–12 s；容量 11,000，与 Flash-Next 同驻；
+一个 llama-swap 入口 `audio-analysis` 承载下列 14 个小模型（同一进程，启动时全部加载，第一次请求约 10–12 s；容量 11,000，与 Flash-Next 同驻；
 空闲 600 s 后卸载）。llama-swap 没有这些路由，由网关改写到 `/upstream/audio-analysis/...`；请求里的 `model` 字段在入口内选模型（不给则用
 每个接口的默认模型）。**GPU 计算一次一个请求**（所有模型共用一把锁，内存峰值 = 最大的单个请求；上传、解码并行），并发请求排队即可
 （`concurrencyLimit` 64），同一请求里的多段 / 多窗口成批计算。数字与正确性对照见 `docs/performance.md`“音频分析”。
@@ -363,7 +363,7 @@ curl -s http://127.0.0.1:8080/v1/audio/transcriptions -H "Authorization: Bearer 
 | `POST /v1/audio/speaker-embeddings` | `redimnet2-plus`、`redimnet2-b6-cnc` | 每段 / 每窗一个 192 维说话人嵌入（L2 归一化）+ 原始范数 |
 | `POST /v1/audio/tags` | `ced-base` | 每段 / 每窗 AudioSet 527 类的概率 |
 | `POST /v1/audio/diarizations` | `nemotron-3-diarization` | 最多 8 个说话人每 10 ms 的概率（可重叠）+ 区间 |
-| `POST /v1/audio/quality` | `audiobox-aesthetics`、`utmosv2`、`squim`、`tts-suitability` | CE/CU/PC/PQ（1–10，含每 10 s 窗口）；MOS（1–5）；SQUIM MOS + STOI／PESQ／SI-SDR；是否适合作 TTS 训练数据 |
+| `POST /v1/audio/quality` | `audiobox-aesthetics`、`utmosv2`、`squim`、`tts-suitability`、`brouhaha` | CE/CU/PC/PQ（1–10，含每 10 s 窗口）；MOS（1–5）；SQUIM MOS + STOI／PESQ／SI-SDR；是否适合作 TTS 训练数据；每 16.875 ms 的说话概率、SNR、C50 清晰度（混响） |
 
 **通用请求格式**：`multipart/form-data`（`file=@a.wav`，可重复传多个 `file`；其他字段为文本，JSON 值写成字符串）或 `application/json`
 （`{"audio": "<base64 或 data: URL>" 或它们的数组, 其他字段}`；JSON 里的字符串绝不会被当作本地路径或 URL 打开）。
@@ -437,6 +437,16 @@ LibriSpeech，`reference_file=N` 改用第 N 个上传文件（它自己不打�
 `tts-suitability`（lab260 TTS-Suitability-Classifier）：每段 `label`（`tts`／`not_tts`）、`scores {p_tts, p_not_tts}`、`logits`、`chunks`（官方按 10 s
 块取平均；短于 10 s 的段 logits 偏小，照官方实现）。公开评测很少，只宜粗筛。60 分钟 9 s。
 
+`brouhaha`（Brouhaha，Lavechin et al. 2023，MIT；2026-11-30）：盲估计，每 16.875 ms 一帧给出说话概率 `vad`、语音对噪声比 `snr`（dB，
+−15…80）和 C50 清晰度 `c50`（dB，−10…60：冲激响应前 50 ms 与其后能量之比，**越低越混响**；近讲干声通常 > 40，开了混响效果器的人声
+约 15–25）。用来找混响（房间或效果器）与底噪。每段（不给 `segments` 时每个文件）当作一个输入，按官方方式 6 s 窗、`step`（默认 0.6 s）
+滑动、Hamming 加权平均；任意长度（4 小时整轨一次请求即可）。
+返回 `items[]`：`scores {C50, C50_p10, C50_mean, SNR, SNR_mean, speech_ratio, speech_frames}`（C50／SNR 取 `vad` ≥ `onset` 的语音帧，
+`onset` 默认 0.78 = 官方阈值；语音帧少于 10 帧时取全部帧）、`frames {vad, snr, c50}`（`frames=none` 不返回）、可选 `grid`
+（`grid=1` → 每 1 s 一格的 `speech_ratio`、语音帧 C50／SNR 中位数；语音帧少于 5 帧的格取全部帧，用 `speech_ratio` 屏蔽）。
+帧 i 覆盖样点 [270 i, 270 i + 991)。与官方 brouhaha-vad（pyannote.audio 3.3，CPU FP32）对照：221 段 + 60 分钟整段帧数全部一致，
+C50 最大差 0.007 dB（MPS）。`batch_size`（6 s 窗，默认 32，上限 64）。60 分钟 7.0 s（约 510 倍实时），100 段 15 s 共 2.0 s；4 小时整轨约 30 s（按 60 分钟外推）。
+
 ```sh
 # 对齐：一条长录音 + 已知分段文字
 curl -s http://127.0.0.1:8080/v1/audio/alignments -H "Authorization: Bearer $KEY" -F file=@talk.flac \
@@ -446,6 +456,9 @@ curl -s http://127.0.0.1:8080/v1/audio/events -H "Authorization: Bearer $KEY" -F
 # 1.5 s 窗 0.5 s 步的说话人嵌入
 curl -s http://127.0.0.1:8080/v1/audio/speaker-embeddings -H "Authorization: Bearer $KEY" -F file=@vocals.wav \
   -F window=1.5 -F hop=0.5 -F encoding=base64
+# 整轨混响时间线：每 1 s 一格的 C50 / SNR / 说话占比，不要逐帧数组
+curl -s http://127.0.0.1:8080/v1/audio/quality -H "Authorization: Bearer $KEY" -F file=@vocals.wav -F model=brouhaha \
+  -F grid=1 -F frames=none -F encoding=base64
 ```
 
 Mac mini 流水线接入要点：网关地址 `http://<Mac Studio>:8080`（或经 SWAG 的公网域名），`Authorization: Bearer <key>`；长文件直接上传

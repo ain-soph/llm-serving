@@ -1443,6 +1443,20 @@ audio-analysis（13 个模型）：空闲 +2,307 MiB（第一批 +1,456）；最
 +8,953 MiB（其中 16 × 60 s 嵌入一次 507）。MPS 权重 4.56 GiB、上限 11.56 GiB。SQUIM 在 MPS 上每种新输入长度留下约 0.35 GiB 非张量分配（33 句不同长度就占满上限，
 之后所有请求 507），所以放在 CPU；整段 10／30／60／120 s 的 MPS wired +0.7／+3.0／+4.9／+10.8 GiB，CPU RSS 30 s 6.2 GB、2 × 30 s 13.4 GB → 每批最多 30 s。
 
+## Brouhaha 混响 / SNR（2026-11-30）
+
+`audio-analysis` 第 14 个模型 `brouhaha`（`/v1/audio/quality`）：Brouhaha（marianne-m/brouhaha-vad @9132cbe，MIT，GitHub 上的 best.ckpt；
+HF 上的 pyannote/brouhaha 为 gated 版本，未用），PyanNet（SincNet + 3 层双向 LSTM），FP32，PyTorch MPS；权重 47 MB（safetensors 45 MB），
+无 KV 缓存。移植不依赖 pyannote.audio：SincNet 的 80 个带通滤波器由官方代码算一次存成卷积权重，滑窗聚合（6 s 窗、0.6 s 步、Hamming 加权、
+末段平铺、loose 裁剪）逐项照官方 `BrouhahaInference`。
+
+| 项目 | 结果 |
+| --- | --- |
+| 正确性（vs 官方 pyannote.audio 3.3.0 CPU FP32） | 221 段 15 s 人声：帧数全部一致；CPU C50 最大差 0.0021 dB（中位 0），MPS 0.0072 dB；60 分钟整段 213,334 帧一致，CPU 最大差 1.1e-5 dB，MPS 0.011 dB（SNR 0.04 dB，vad 4e-4） |
+| 速度（独占，服务直测） | 60 分钟 7.0 s（约 510 倍实时）；100 段 × 15 s 一次请求 2.0 s；单段 15 s 热态 1.1 s |
+| 内存 | 13 → 14 个模型空闲 +2,323 MiB（不变）；60 分钟请求峰值 +4,503 MiB（服务启动前基线）；`batch_size` 128 超出 MPS 工作上限（507），上限定为 64；容量 11,000 不变 |
+| 选型对照 | anvuew dereverb Mel-Band RoFormer（mono，GPL-3.0，913 MB，MSST 官方 CPU FP32 约 1.3 倍实时）在同一标注集上同样可分（干湿比），但要 44.1 kHz 立体声输入、慢两个数量级，只作离线交叉验证，未部署 |
+
 ## 测量方法与口径
 
 - **单位**：GB = 10⁹ bytes；MiB = 2²⁰ bytes；GiB = 2³⁰ bytes。EmbeddingGemma 原记录写 MB、实际按 2²⁰ 计算，这里统一为 MiB。

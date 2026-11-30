@@ -8,9 +8,10 @@ events, speaker embeddings, audio tagging, diarization and quality scores with s
   POST /v1/audio/speaker-embeddings  redimnet2-plus | redimnet2-b6-cnc 192-d speaker embedding per piece / window
   POST /v1/audio/tags                ced-base                      527 AudioSet class probabilities per piece / window
   POST /v1/audio/diarizations        nemotron-3-diarization        who spoke when: up to 8 speakers per 10 ms frame
-  POST /v1/audio/quality             audiobox-aesthetics | utmosv2 | squim | tts-suitability
+  POST /v1/audio/quality             audiobox-aesthetics | utmosv2 | squim | tts-suitability | brouhaha
                                      CE / CU / PC / PQ (1-10) per piece and 10 s window | naturalness MOS (1-5) |
-                                     MOS + STOI / PESQ / SI-SDR (per <= 30 s chunk) | p(suitable as TTS training data)
+                                     MOS + STOI / PESQ / SI-SDR (per <= 30 s chunk) | p(suitable as TTS training data) |
+                                     speech activity + SNR + C50 clarity (reverberation) per 16.875 ms frame
   GET  /health, GET /v1/models
 
 Request: multipart/form-data (file=@a.wav [, file=@b.wav ...], other fields as text) or JSON
@@ -67,6 +68,7 @@ MODELS = {
     "squim": ("quality", "TorchAudio-Squim: MOS against a non-matching clean reference + STOI / PESQ / SI-SDR"),
     "tts-suitability": ("quality", "TTS-Suitability-Classifier (lab260; omniASR wav2vec2 300M): suitable as TTS "
                                    "training data?"),
+    "brouhaha": ("quality", "Brouhaha (blind): speech activity, SNR and C50 clarity per frame; low C50 = reverberant"),
 }
 ENDPOINTS = {}
 for _id, (_ep, _) in MODELS.items():
@@ -464,11 +466,15 @@ def loaders(models_dir, devices):
         from quality import Squim
         return Squim(M / "squim", devices["squim"])
 
+    def brouhaha():
+        from brouhaha import Brouhaha
+        return Brouhaha(M / "brouhaha", devices["brouhaha"])
+
     def tts():
         from tts_suitability import TTSSuitability
         return TTSSuitability(M / "tts-suitability-classifier", devices["tts-suitability"])
 
-    return {"qwen3-forcedaligner-ultra": ultra, "silero-vad": silero, "squim": squim, "tts-suitability": tts,
+    return {"brouhaha": brouhaha, "qwen3-forcedaligner-ultra": ultra, "silero-vad": silero, "squim": squim, "tts-suitability": tts,
             "audiobox-aesthetics": aes, "utmosv2": utmos, "nemotron-3-diarization": diar, "qwen3-forcedaligner-0.6b": aligner, "firered-vad": fire("vad", "VAD"),
             "firered-aed": fire("aed", "AED"),
             "redimnet2-plus": spk("redimnet2-plus/pytorch_model_fsdp.bin", "plus", "redimnet2-plus"),
@@ -621,6 +627,8 @@ def task_quality(m, audios, params, b64):
                 "reference": "file %d" % rf if rf is not None else "default (torchaudio tutorial NMR)",
                 "items": [{"file": fi, "start": round(a, 3), "end": round(b, 3), **extra, **r}
                           for (fi, a, b, extra), r in zip(items, res)]}
+    if kind == "Brouhaha":
+        return _brouhaha(m, audios, items, params, b64)
     if kind == "TTSSuitability":
         res = m.score([cut(audios[fi], a, b) for fi, a, b, _ in items], bs)
         return {"object": "audio.quality", "axes": ["p_tts", "p_not_tts"], "chunk_seconds": 10.0,
@@ -632,6 +640,32 @@ def task_quality(m, audios, params, b64):
         out.append({"file": fi, "start": round(a, 3), "end": round(b, 3), **extra, "scores": r["scores"],
                     "windows": {k: Arr(v, b64) for k, v in r["windows"].items()}})
     return {"object": "audio.quality", "axes": m.axes, "window_seconds": 10.0, "items": out}
+
+
+def _brouhaha(m, audios, items, params, b64):
+    """Each span (default: each file) is one input, as the official code treats a file: frames + span summary
+    (+ an optional `grid` of `grid` seconds for long tracks)."""
+    step = params.num("step", 0.6, float, lo=0.1, hi=6.0)
+    onset = params.num("onset", m.cfg["vad_onset"], float, lo=0.0, hi=1.0)
+    g = params.num("grid", None, float, lo=0.1)
+    want = params.text("frames", "float", ("float", "none"))
+    bs = min(params.num("batch_size", 32, int, lo=1), 64)   # 128 x 6 s chunks exceeded the MPS work limit (507)
+    pieces = [cut(audios[fi], a, b) for fi, a, b, _ in items]
+    if any(len(p) < 1 for p in pieces):
+        raise BadRequest("an empty span")
+    frs = m.frames_many(pieces, step, bs)
+    out = []
+    for (fi, a, b, extra), fr in zip(items, frs):
+        r = {"file": fi, "start": round(a, 3), "end": round(b, 3), **extra, "scores": m.summarize(fr, onset)}
+        if want == "float":
+            r["frames"] = {k: Arr(fr[:, i], b64) for i, k in enumerate(m.AXES)}
+        if g is not None:
+            r["grid"] = {k: Arr(v, b64) for k, v in m.grid(fr, g, onset).items()}
+        out.append(r)
+    return {"object": "audio.quality", "axes": ["C50", "SNR", "speech_ratio"],
+            "frame": {"step": m.frame_step, "duration": m.frame_duration, "rate": SR / 270},
+            "parameters": {"step": step, "onset": onset, "grid": g}, "units": {"C50": "dB", "SNR": "dB"},
+            "items": out}
 
 
 def task_diarizations(m, audios, params, b64):

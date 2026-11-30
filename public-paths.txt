@@ -53,6 +53,8 @@ services/asr/whisper/save_q8.py
 services/asr/whisper/serve-mlx.sh
 services/asr/whisper/server.py
 services/audio/analysis/aligner.py
+services/audio/analysis/brouhaha.py
+services/audio/analysis/convert_brouhaha.py
 services/audio/analysis/convert_tts_suitability.py
 services/audio/analysis/diarization.py
 services/audio/analysis/firered.py

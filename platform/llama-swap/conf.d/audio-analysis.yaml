@@ -8,6 +8,7 @@
 #   POST /v1/audio/tags                ced-base                  (CED-Base, the model repo's own code, MPS)
 #   POST /v1/audio/diarizations        nemotron-3-diarization    (transformers nemotron3_diarization, MPS)
 #   POST /v1/audio/quality             audiobox-aesthetics | utmosv2 | tts-suitability (MPS) | squim (torchaudio, CPU)
+#                                      | brouhaha (speech activity + SNR + C50 clarity / reverberation per frame, MPS; 2026-11-30)
 # llama-swap has no routes for these paths: the gateway (platform/gateway/Caddyfile) rewrites them to
 # /upstream/audio-analysis/..., which loads this entry like any other request.
 # Correctness vs the official implementations (FP32) and measurements: docs/performance.md ("音频分析", "第二批音频模型").
@@ -25,7 +26,7 @@ models:
     cmd: >
       ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model qwen3-forcedaligner-0.6b-q8 --model firered-vad
       --model redimnet2-plus --model redimnet2-b6-cnc --model ced-base --model nemotron-3-diarization --model audiobox-aesthetics
-      --model utmosv2 --model wav2vec2-base --model qwen3-forcedaligner-ultra-q8 --model squim --model tts-suitability-classifier
+      --model utmosv2 --model wav2vec2-base --model qwen3-forcedaligner-ultra-q8 --model squim --model tts-suitability-classifier --model brouhaha
       -- ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/audio/analysis/server.py --port ${PORT}
       --models-dir ${env.LLM_MODELS}
     checkEndpoint: /health
