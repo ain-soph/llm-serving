@@ -67,7 +67,7 @@ class AudioAnalysisRequestTests(unittest.TestCase):
     def test_every_endpoint_has_a_task_and_a_default_model(self):
         self.assertEqual(set(self.s.TASKS), set(self.s.ENDPOINTS))
         self.assertEqual(self.s.ENDPOINTS["speaker-embeddings"][0], "redimnet2-plus")
-        self.assertEqual(set(self.s.loaders("/nonexistent", "cpu")), set(self.s.MODELS))
+        self.assertEqual(set(self.s.loaders("/nonexistent", {m: "cpu" for m in self.s.MODELS})), set(self.s.MODELS))
 
     def test_json_audio_never_opens_paths(self):
         with tempfile.TemporaryDirectory() as d:

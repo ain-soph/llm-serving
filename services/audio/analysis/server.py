@@ -4,7 +4,7 @@ events, speaker embeddings and audio tagging with small models that share one pr
   POST /v1/audio/alignments          qwen3-forcedaligner-0.6b      text <-> audio: start / end of every unit
   POST /v1/audio/vad                 firered-vad                   speech probability per 10 ms frame + segments
   POST /v1/audio/events              firered-aed                   speech / singing / music per 10 ms frame + segments
-  POST /v1/audio/speaker-embeddings  redimnet2-plus | redimnet2-b6 192-d speaker embedding per piece / window
+  POST /v1/audio/speaker-embeddings  redimnet2-plus | redimnet2-b6-cnc 192-d speaker embedding per piece / window
   POST /v1/audio/tags                ced-base                      527 AudioSet class probabilities per piece / window
   POST /v1/audio/diarizations        nemotron-3-diarization        who spoke when: up to 8 speakers per 10 ms frame
   POST /v1/audio/quality             audiobox-aesthetics | utmosv2  CE / CU / PC / PQ (1-10) per piece and 10 s window |
@@ -54,7 +54,7 @@ MODELS = {
     "firered-vad": ("vad", "FireRedVAD non-streaming DFSMN"),
     "firered-aed": ("events", "FireRedAED: speech / singing / music"),
     "redimnet2-plus": ("speaker-embeddings", "ReDimNet2+ (B6, LMFT; channel / codec robust)"),
-    "redimnet2-b6": ("speaker-embeddings", "ReDimNet2-B6 vb2+vox2+cnc2 LM"),
+    "redimnet2-b6-cnc": ("speaker-embeddings", "ReDimNet2-B6 trained on VoxBlink2 + VoxCeleb2 + CN-Celeb2 (release b6-vb2+vox2+cnc2_v0-lm)"),
     "ced-base": ("tags", "CED-Base AudioSet tagging (527 classes)"),
     "audiobox-aesthetics": ("quality", "Audiobox Aesthetics: content enjoyment / usefulness, production complexity / quality"),
     "utmosv2": ("quality", "UTMOSv2 naturalness MOS (fusion_stage3, fold 0)"),
@@ -332,11 +332,32 @@ def dumps(obj):
 
 
 # ---------------------------------------------------------------- engines
-class Worker:
-    """One model, one thread (MLX / MPS state stays on the thread that created it)."""
+class GpuLock:
+    """The lock every GPU model shares (MLX aligner and PyTorch MPS models), with the PyTorch MPS cache size kept
+    between requests (set after loading)."""
 
-    def __init__(self, mid, load):
-        self.mid, self.load_fn = mid, load
+    def __init__(self):
+        self.lock, self.keep = threading.Lock(), float("inf")
+
+    def __enter__(self):
+        self.lock.acquire()
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
+class Worker:
+    """One model, one thread (MLX / MPS state stays on the thread that created it).
+
+    The GPU models share `gpu_lock`: one request computes at a time (PyTorch runs MPS work on one stream anyway and
+    the aligner takes < 1 s per 400 s item), so the process peak is the largest single request, which is what
+    capacities.gpu is measured on. PyTorch MPS memory is bounded by a hard allocation limit (weights +
+    --mps-work-gb); a request that runs out retries once with the allocator cache emptied, then fails with 507.
+    After a request the cache is emptied when it holds more than --mps-keep-gb: emptying it after every request
+    would make every new input length allocate fresh buffers (100 utterances of different lengths: 4 s -> 15 s)."""
+
+    def __init__(self, mid, load, gpu_lock=None, torch_mps=False):
+        self.mid, self.load_fn, self.gpu_lock, self.torch_mps = mid, load, gpu_lock, torch_mps
         self.pool = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix=mid)
         self.model, self.error = None, None
 
@@ -352,10 +373,39 @@ class Worker:
     def run(self, fn, *a):
         if self.model is None:
             raise BadRequest(f"model {self.mid} is not available: {self.error or 'loading'}", 503)
-        return self.pool.submit(fn, self.model, *a).result()
+        return self.pool.submit(self._call, fn, *a).result()
+
+    def _call(self, fn, *a):
+        if self.gpu_lock is None:
+            return fn(self.model, *a)
+        with self.gpu_lock:
+            if not self.torch_mps:
+                return fn(self.model, *a)
+            import torch
+            try:
+                try:
+                    return fn(self.model, *a)
+                except RuntimeError as e:
+                    if "out of memory" not in str(e):
+                        raise
+                    torch.mps.empty_cache()
+                try:
+                    return fn(self.model, *a)
+                except RuntimeError as e:
+                    if "out of memory" not in str(e):
+                        raise
+                    raise BadRequest("this request needs more GPU memory than the service's limit (--mps-work-gb): "
+                                     "send shorter pieces / windows or a smaller batch_size", 507)
+            finally:
+                if torch.mps.driver_allocated_memory() > self.gpu_lock.keep:
+                    torch.mps.empty_cache()
 
 
-def loaders(models_dir, device):
+MLX_MODELS = {"qwen3-forcedaligner-0.6b"}
+
+
+def loaders(models_dir, devices):
+    """devices: model id -> torch device of that PyTorch model ("mps" | "cpu")."""
     M = Path(models_dir)
 
     def aligner():
@@ -365,35 +415,35 @@ def loaders(models_dir, device):
     def fire(kind, sub):
         def f():
             from firered import FireRed
-            return FireRed(M / "firered-vad" / sub, kind, device)
+            return FireRed(M / "firered-vad" / sub, kind, devices[f"firered-{kind}"])
         return f
 
-    def spk(path, kind):
+    def spk(path, kind, mid):
         def f():
             from speaker import SpeakerEmbedder
-            return SpeakerEmbedder(M / path, kind, device)
+            return SpeakerEmbedder(M / path, kind, devices[mid])
         return f
 
     def ced():
         from tagging import Tagger
-        return Tagger(M / "ced-base", device)
+        return Tagger(M / "ced-base", devices["ced-base"])
 
     def diar():
         from diarization import Diarizer
-        return Diarizer(M / "nemotron-3-diarization", device)
+        return Diarizer(M / "nemotron-3-diarization", devices["nemotron-3-diarization"])
 
     def aes():
         from quality import Aesthetics
-        return Aesthetics(M / "audiobox-aesthetics", device)
+        return Aesthetics(M / "audiobox-aesthetics", devices["audiobox-aesthetics"])
 
     def utmos():
         from quality import UTMOS
-        return UTMOS(M / "utmosv2", M / "wav2vec2-base", device)
+        return UTMOS(M / "utmosv2", M / "wav2vec2-base", devices["utmosv2"])
 
     return {"audiobox-aesthetics": aes, "utmosv2": utmos, "nemotron-3-diarization": diar, "qwen3-forcedaligner-0.6b": aligner, "firered-vad": fire("vad", "VAD"),
             "firered-aed": fire("aed", "AED"),
-            "redimnet2-plus": spk("redimnet2-plus/pytorch_model_fsdp.bin", "plus"),
-            "redimnet2-b6": spk("redimnet2-b6/b6-vb2+vox2+cnc2_v0-lm.pt", "release"),
+            "redimnet2-plus": spk("redimnet2-plus/pytorch_model_fsdp.bin", "plus", "redimnet2-plus"),
+            "redimnet2-b6-cnc": spk("redimnet2-b6-cnc/b6-vb2+vox2+cnc2_v0-lm.pt", "release", "redimnet2-b6-cnc"),
             "ced-base": ced}
 
 
@@ -728,6 +778,11 @@ def main():
     ap.add_argument("--models-dir", default=os.environ.get("LLM_MODELS", str(root.parent / "models")))
     ap.add_argument("--models", default=",".join(MODELS), help="comma-separated model ids to load")
     ap.add_argument("--device", default="mps", help="torch device for the PyTorch models (mps | cpu)")
+    ap.add_argument("--cpu-models", default="", help="comma-separated PyTorch model ids that run on the CPU instead")
+    ap.add_argument("--mps-work-gb", type=float, default=7.0,
+                    help="MPS memory for computation on top of the PyTorch weights (hard limit; requests needing more fail)")
+    ap.add_argument("--mps-keep-gb", type=float, default=2.0,
+                    help="MPS allocator cache kept between requests on top of the weights (more is emptied)")
     ap.add_argument("--tmp-dir", default=tempfile.gettempdir())
     ap.add_argument("--disk-reserve-gb", type=float, default=20)
     ap.add_argument("--cache-limit-mb", type=int, default=1024, help="MLX allocator cache limit")
@@ -740,8 +795,15 @@ def main():
             ap.error(f"unknown model {m}")
     server = Server((a.host, a.port), Handler)   # bind first so llama-swap sees the port while loading
     server.tmp_dir, server.disk_reserve = a.tmp_dir, int(a.disk_reserve_gb * (1 << 30))
-    L = loaders(a.models_dir, a.device)
-    server.workers = {m: Worker(m, L[m]) for m in want}
+    cpu = {m.strip() for m in a.cpu_models.split(",") if m.strip()}
+    for m in cpu:
+        if m not in MODELS or m in MLX_MODELS:
+            ap.error(f"--cpu-models: {m} is not a PyTorch model of this server")
+    devices = {m: ("cpu" if m in cpu else a.device) for m in MODELS if m not in MLX_MODELS}
+    L = loaders(a.models_dir, devices)
+    gpu_lock = GpuLock()
+    server.workers = {m: Worker(m, L[m], gpu_lock if m in MLX_MODELS or devices[m] == "mps" else None,
+                                torch_mps=devices.get(m) == "mps") for m in want}
     server.ready = False
 
     def load_all():
@@ -749,6 +811,14 @@ def main():
         mx.set_cache_limit(a.cache_limit_mb << 20)
         for w in server.workers.values():
             w.load()
+        if any(w.torch_mps for w in server.workers.values()):
+            import torch
+            weights = torch.mps.driver_allocated_memory()
+            limit = weights + int(a.mps_work_gb * (1 << 30))
+            torch.mps.set_per_process_memory_fraction(min(1.0, limit / torch.mps.recommended_max_memory()))
+            gpu_lock.keep = weights + int(a.mps_keep_gb * (1 << 30))
+            log.info("MPS: weights %.2f GiB, limit %.2f GiB, cache kept up to %.2f GiB", weights / 2**30,
+                     limit / 2**30, gpu_lock.keep / 2**30)
         server.ready = True
     threading.Thread(target=load_all, daemon=True).start()
     log.info("listening on http://%s:%d (%s)", a.host, a.port, ", ".join(want))

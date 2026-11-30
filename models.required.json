@@ -44,7 +44,16 @@
     "moss-music-8b-instruct",
     "moss-music-8b-thinking",
     "indextts-2.5-mlx",
-    "bs-roformer-leap-xe/mlx"
+    "bs-roformer-leap-xe/mlx",
+    "firered-vad/VAD",
+    "firered-vad/AED",
+    "redimnet2-plus",
+    "redimnet2-b6-cnc",
+    "ced-base",
+    "nemotron-3-diarization",
+    "audiobox-aesthetics",
+    "utmosv2",
+    "wav2vec2-base"
   ],
   "files": [
     "strata-mtp/mtp-q2_0.gguf",
@@ -156,6 +165,27 @@
     "indextts-2.5-mlx/multilingual_zh_ja_yue_char_del.tiktoken",
     "indextts-2.5-mlx/LICENSE",
     "bs-roformer-leap-xe/mlx/config.json",
-    "bs-roformer-leap-xe/mlx/model.safetensors"
+    "bs-roformer-leap-xe/mlx/model.safetensors",
+    "firered-vad/VAD/model.pth.tar",
+    "firered-vad/VAD/cmvn.ark",
+    "firered-vad/AED/model.pth.tar",
+    "firered-vad/AED/cmvn.ark",
+    "redimnet2-plus/pytorch_model_fsdp.bin",
+    "redimnet2-b6-cnc/b6-vb2+vox2+cnc2_v0-lm.pt",
+    "ced-base/model.safetensors",
+    "ced-base/modeling_ced.py",
+    "ced-base/feature_extraction_ced.py",
+    "ced-base/configuration_ced.py",
+    "ced-base/config.json",
+    "ced-base/preprocessor_config.json",
+    "nemotron-3-diarization/model.safetensors",
+    "nemotron-3-diarization/config.json",
+    "nemotron-3-diarization/processor_config.json",
+    "audiobox-aesthetics/model.safetensors",
+    "audiobox-aesthetics/config.json",
+    "utmosv2/fold0_s42_best_model.pth",
+    "wav2vec2-base/pytorch_model.bin",
+    "wav2vec2-base/config.json",
+    "wav2vec2-base/preprocessor_config.json"
   ]
 }

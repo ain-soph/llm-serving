@@ -78,7 +78,8 @@ class SpeakerEmbedder:
         by_len = {}
         for i, p in enumerate(pieces):
             by_len.setdefault(len(p), []).append(i)
-        for length, idx in by_len.items():
+        # longest first: the MPS allocator reuses the larger freed buffers for the shorter shapes that follow
+        for length, idx in sorted(by_len.items(), key=lambda kv: -kv[0]):
             if length > MAX_PIECE_S * SR + 0.5:
                 raise ValueError(f"a piece of {length / SR:.1f} s is longer than {MAX_PIECE_S:.0f} s (model limit; memory "
                                  "grows with the length): cut it with window / hop or segments")

@@ -3,7 +3,7 @@
 #   POST /v1/audio/alignments          qwen3-forcedaligner-0.6b  (MLX, the qwen3-asr entry's stored 8-bit copy)
 #   POST /v1/audio/vad                 firered-vad               (FireRedVAD, fireredvad 0.0.2, MPS)
 #   POST /v1/audio/events              firered-aed               (FireRedAED speech / singing / music, MPS)
-#   POST /v1/audio/speaker-embeddings  redimnet2-plus (default) | redimnet2-b6  (ReDimNet2 code, ain-soph fork, MPS)
+#   POST /v1/audio/speaker-embeddings  redimnet2-plus (default) | redimnet2-b6-cnc  (ReDimNet2 code, ain-soph fork, MPS)
 #   POST /v1/audio/tags                ced-base                  (CED-Base, the model repo's own code, MPS)
 #   POST /v1/audio/diarizations        nemotron-3-diarization    (transformers nemotron3_diarization, MPS)
 #   POST /v1/audio/quality             audiobox-aesthetics | utmosv2  (audiobox_aesthetics 0.0.4 | utmosv2 cc2700d, MPS)
@@ -23,7 +23,7 @@ models:
     concurrencyLimit: 64    # waiting requests hold only their decoded audio; each model runs one batch at a time
     cmd: >
       ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model qwen3-forcedaligner-0.6b-q8 --model firered-vad
-      --model redimnet2-plus --model redimnet2-b6 --model ced-base --model nemotron-3-diarization --model audiobox-aesthetics
+      --model redimnet2-plus --model redimnet2-b6-cnc --model ced-base --model nemotron-3-diarization --model audiobox-aesthetics
       --model utmosv2 --model wav2vec2-base
       -- ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/audio/analysis/server.py --port ${PORT}
       --models-dir ${env.LLM_MODELS}

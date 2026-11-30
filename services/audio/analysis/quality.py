@@ -13,6 +13,9 @@ import numpy as np
 import torch
 
 SR = 16000
+# Audiobox: windows (10 s each) per batch at most; memory grows with the batch (measured in reports/audio-analysis.md),
+# a larger batch_size is reduced to this
+MAX_BATCH = 16
 
 
 class Aesthetics:
@@ -37,9 +40,10 @@ class Aesthetics:
             weights += wt
             owner += [i] * len(w)
         preds = {a: [] for a in self.axes}
-        for s in range(0, len(wavs), max(1, int(batch_size))):
-            out = self.model({"wav": torch.stack(wavs[s:s + batch_size]).to(self.device),
-                              "mask": torch.stack(masks[s:s + batch_size]).to(self.device)})
+        bs = max(1, min(int(batch_size), MAX_BATCH))
+        for s in range(0, len(wavs), bs):
+            out = self.model({"wav": torch.stack(wavs[s:s + bs]).to(self.device),
+                              "mask": torch.stack(masks[s:s + bs]).to(self.device)})
             for a in self.axes:
                 preds[a].append(self.tt[a].inverse(out[a]).float().cpu())
         preds = {a: torch.cat(v).numpy().reshape(-1) for a, v in preds.items()}
