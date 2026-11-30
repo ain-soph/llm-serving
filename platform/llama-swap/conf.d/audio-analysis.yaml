@@ -9,9 +9,9 @@
 #   POST /v1/audio/quality             audiobox-aesthetics | utmosv2  (audiobox_aesthetics 0.0.4 | utmosv2 cc2700d, MPS)
 # llama-swap has no routes for these paths: the gateway (platform/gateway/Caddyfile) rewrites them to
 # /upstream/audio-analysis/..., which loads this entry like any other request.
-# Correctness vs the official implementations (FP32): services/audio/analysis/README in docs/performance.md
-# ("音频分析"). Every model loads at start (~3 s together); requests for different models run in parallel
-# (one worker thread per model), several pieces / windows of one request are batched.
+# Correctness vs the official implementations (FP32) and measurements: docs/performance.md ("音频分析").
+# Every model loads at start (~10 s together). GPU requests run one at a time (one lock for the MLX aligner and the
+# PyTorch MPS models; decoding and parsing run in parallel), several pieces / windows of one request are batched.
 models:
   "audio-analysis":
     name: "Audio analysis (alignment, VAD, events, speaker embeddings, tags, diarization)"
@@ -30,5 +30,8 @@ models:
     checkEndpoint: /health
     ttl: 600
     capacities:
-      gpu: 9000             # PLACEHOLDER until measured
+      # measured 2026-11-29 (exclusive lock, wired delta vs before the server started): idle +1.5 GiB; peak
+      # +9,944 MiB (16 x 60 s speaker pieces; MPS limit = PyTorch weights + 7 GiB); all 7 endpoints at once +7.5 GiB;
+      # 3 h diarization / VAD / tags +2.3-2.8 GiB. Beside Flash-Next (12,532 left).
+      gpu: 11000
     evict_cost: 10

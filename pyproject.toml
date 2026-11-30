@@ -31,6 +31,12 @@ dependencies = [
   "jiwer>=4.0.0",
   "whisper-normalizer>=1.0.1",
   "zhconv>=1.4.3",
+  # Audio analysis (services/audio/analysis): FireRedVAD/AED, ReDimNet2 (ain-soph fork), Audiobox Aesthetics, UTMOSv2
+  "torchaudio>=2.11.1",
+  "fireredvad>=0.0.2",
+  "redimnet2",
+  "audiobox-aesthetics>=0.0.4",
+  "utmosv2",
 ]
 
 [tool.uv]
@@ -45,3 +51,5 @@ mlx-metal = { url = "https://github.com/ain-soph/mlx/releases/download/serving-0
 mlx-audio = { git = "https://github.com/ain-soph/mlx-audio", rev = "64945c3b56c989e136f59849f5147b815098c220" }
 mlx-qwen3-asr = { git = "https://github.com/ain-soph/mlx-qwen3-asr", rev = "38568173399a013b2856fc480a2dc06604d7a2e5" }
 mlx-whisper = { git = "https://github.com/ain-soph/mlx-examples", rev = "46502543022c044396b44c83dd8848fcf4a1c168", subdirectory = "whisper" }
+redimnet2 = { git = "https://github.com/ain-soph/redimnet2", rev = "bc492b97343bbaa8f1948072396cd96beb5c0644" }
+utmosv2 = { git = "https://github.com/sarulab-speech/UTMOSv2", rev = "cc2700db57bb83ee13dc31ebe1b868c254e15d09" }
