@@ -14,7 +14,7 @@ The model variant comes from the checkpoint (config.json tts_model_type):
   custom_voice  `voice` picks one of the 9 preset speakers (OpenAI names are mapped); `instructions` sets
                 emotion / style.
   voice_design  `instructions` describes the voice to create (required); `voice` is ignored.
-  base          voice cloning: `ref_audio` (3-20 s) with its exact transcript `ref_text`; `voice` is ignored.
+  base          voice cloning: `ref_audio` (1-600 s, 3-20 s works best) with its exact transcript `ref_text`; `voice` is ignored.
 CosyVoice3 (Fun-CosyVoice3-0.5B via mlx-audio-plus, run from tts/cosyvoice/.venv with --voices):
   `voice` picks a built-in prompt voice (voices.json; OpenAI names map to the first), or send `ref_audio`
   (<= 30 s) with its exact transcript `ref_text` (zero-shot) or without it (cross-lingual);
@@ -73,6 +73,7 @@ import numpy as np
 log = logging.getLogger("tts-server")
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 SR = 24000
+REF_MAX_S = 600.0  # Qwen3-TTS clone reference length, seconds (reason in Engine.options)
 MAX_INPUT = 20000
 DEFAULT_FORMAT = "wav"
 CTYPES = {"wav": "audio/wav", "flac": "audio/flac", "pcm": "audio/pcm", "mp3": "audio/mpeg", "aac": "audio/aac",
@@ -271,8 +272,12 @@ class Engine:
             except ValueError:
                 raise BadRequest("ref_audio is not valid base64")
             audio = decode_audio(raw)
-            if not 1.0 <= len(audio) / SR <= 60.0:
-                raise BadRequest("ref_audio must be 1-60 s long (3-20 s works best)")
+            # Up to REF_MAX_S (2026-11-30, reports/tts.md): the speech-tokenizer encoder runs in 10 s chunks, so
+            # memory no longer grows with the reference (wired peak +4594 MiB at 600 s, first audio 2.5 s); the limit
+            # is the talker: a 1200 s reference made it run away (33.8 s of audio for a 4 s sentence) and its
+            # context is 32768 positions (12.5 per second of reference + the transcript).
+            if not 1.0 <= len(audio) / SR <= REF_MAX_S:
+                raise BadRequest(f"ref_audio must be 1-{REF_MAX_S:.0f} s long (3-20 s works best)")
             opts["ref_audio"], opts["ref_text"] = audio, ref_text
         speed = float(req.get("speed") or 1.0)
         if not 0.25 <= speed <= 4.0:

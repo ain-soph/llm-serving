@@ -7,7 +7,7 @@
 | 模型 ID | 官方仓库 | 用法 |
 | --- | --- | --- |
 | `qwen3-tts` | `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | 9 个预设音色（OpenAI 音色名映射到它们）；`instructions` 控制情感 / 风格 |
-| `qwen3-tts-clone` | `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | 声音克隆：`ref_audio`（3–20 s）+ `ref_text`（它的准确转写） |
+| `qwen3-tts-clone` | `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | 声音克隆：`ref_audio`（1–600 s，3–20 s 效果最好）+ `ref_text`（它的准确转写） |
 | `qwen3-tts-design` | `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | `instructions` 描述要生成的声音 |
 
 扩展字段：`language`、`seed`、`temperature`（0 = 贪心）、`bitrate`（见下）；`speed` 用 ffmpeg atempo（音调不变）。
@@ -63,6 +63,20 @@ MLX 在 M5 上默认把 float32 矩阵乘、SDPA、卷积的 GEMM 路径按 TF32
 （Qwen3-TTS 语音解码器、说话人编码器、参考 mel；Drama 3 的 DAC 参考编码；IndexTTS 的 w2v-BERT 与 fbank）真正按 FP32 计算；
 实测不变慢。另外 mlx-audio fork 把 Qwen3-TTS talker 的 M-RoPE 角度从“K=1 矩阵乘”改成逐元素乘（TF32 开着也精确，关着与旧写法逐位相同）。
 依据：`reports/tf32-audit.md`。图片入口未改，嵌入入口 `embeddinggemma-2` 按用户选择保持 `=1`。
+
+## 克隆参考编码（2026-11-30）
+
+`qwen3-tts-clone` 把参考音频编码成 12.5 Hz 的码（Mimi 结构的语音编码器）。mlx-audio fork `5dd047a7` 做了两处修改：
+- 编码器 Transformer 改用精确（erf）GELU，与官方 `hidden_act="gelu"` 一致。之前用的是近似 GELU，码与官方 qwen-tts（CPU FP32）
+  有 0.5–1.6% 的帧不同（所有参考长度）；修后 ≤60 s 英文 100%、中文 98.4–100%（个别帧的残差码本近似相等时翻转），120–600 s 99.9%。
+- 长于 10 s 的参考按 10 s 分块编码（SEANet 带 8 帧左上下文，Transformer 带此前全部帧的 KV 缓存），结果与整段一次编码相同，
+  内存不再随长度增长：编码峰值 60 s 从 3.44 GB 降到 1.11 GB，600 s 为 1.94 GB。
+
+注意力保持**全因果**，不加配置里的 `sliding_window=250`（10 s）：官方 qwen-tts 固定 transformers 4.57.3，它的 eager / sdpa Mimi 注意力
+不使用 `sliding_window`，所以官方 >10 s 参考的码就是全因果算出来的（上游 QwenLM/Qwen3-TTS#360 升级 transformers 5 时也为此保留全注意力）。
+
+参考长度上限从 60 s 放到 600 s，只保留真实约束：600 s 参考首字节 2.5 s、锁定内存增量 +4594 MiB（低于 capacity 7000），读回 WER 0%；
+1200 s 参考时模型失控（4 s 的句子生成了 33.8 s 音频，读回全错），而且 talker 上下文只有 32768 位置（每秒参考 12.5 个码加转写文本）。
 
 ## Fish Audio Drama 3（`fish-drama-3`，2026-11-23）
 

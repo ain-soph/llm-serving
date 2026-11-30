@@ -54,7 +54,7 @@ haas-ja-local = { git = "https://github.com/ain-soph/haas-ja-local", rev = "99d7
 mflux = { git = "https://github.com/ain-soph/mflux", rev = "1cbf215d29c2ab455e3f8f49a599d318830d17d3" }
 mlx = { url = "https://github.com/ain-soph/mlx/releases/download/serving-0.32.4-484b1275/mlx-0.32.4%2Bserving.484b1275-cp315-cp315-macosx_26_0_arm64.whl" }
 mlx-metal = { url = "https://github.com/ain-soph/mlx/releases/download/serving-0.32.4-484b1275/mlx_metal-0.32.4%2Bserving.484b1275-py3-none-macosx_26_0_arm64.whl" }
-mlx-audio = { git = "https://github.com/ain-soph/mlx-audio", rev = "64945c3b56c989e136f59849f5147b815098c220" }
+mlx-audio = { git = "https://github.com/ain-soph/mlx-audio", rev = "5dd047a7be261d9337086f395dde9ddfe02f849a" }
 mlx-qwen3-asr = { git = "https://github.com/ain-soph/mlx-qwen3-asr", rev = "38568173399a013b2856fc480a2dc06604d7a2e5" }
 mlx-whisper = { git = "https://github.com/ain-soph/mlx-examples", rev = "46502543022c044396b44c83dd8848fcf4a1c168", subdirectory = "whisper" }
 redimnet2 = { git = "https://github.com/ain-soph/redimnet2", rev = "bc492b97343bbaa8f1948072396cd96beb5c0644" }

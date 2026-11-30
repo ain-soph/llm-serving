@@ -579,7 +579,7 @@ requires-dist = [
     { name = "jiwer", specifier = ">=4.0.0" },
     { name = "mflux", git = "https://github.com/ain-soph/mflux?rev=1cbf215d29c2ab455e3f8f49a599d318830d17d3" },
     { name = "mlx", url = "https://github.com/ain-soph/mlx/releases/download/serving-0.32.4-484b1275/mlx-0.32.4%2Bserving.484b1275-cp315-cp315-macosx_26_0_arm64.whl" },
-    { name = "mlx-audio", git = "https://github.com/ain-soph/mlx-audio?rev=64945c3b56c989e136f59849f5147b815098c220" },
+    { name = "mlx-audio", git = "https://github.com/ain-soph/mlx-audio?rev=5dd047a7be261d9337086f395dde9ddfe02f849a" },
     { name = "mlx-lm", specifier = ">=0.32.2" },
     { name = "mlx-metal", url = "https://github.com/ain-soph/mlx/releases/download/serving-0.32.4-484b1275/mlx_metal-0.32.4%2Bserving.484b1275-py3-none-macosx_26_0_arm64.whl" },
     { name = "mlx-qwen3-asr", extras = ["aligner"], git = "https://github.com/ain-soph/mlx-qwen3-asr?rev=38568173399a013b2856fc480a2dc06604d7a2e5" },
@@ -743,7 +743,7 @@ provides-extras = ["dev", "cuda", "cuda12", "cuda13", "cpu"]
 [[package]]
 name = "mlx-audio"
 version = "0.6.7"
-source = { git = "https://github.com/ain-soph/mlx-audio?rev=64945c3b56c989e136f59849f5147b815098c220#64945c3b56c989e136f59849f5147b815098c220" }
+source = { git = "https://github.com/ain-soph/mlx-audio?rev=5dd047a7be261d9337086f395dde9ddfe02f849a#5dd047a7be261d9337086f395dde9ddfe02f849a" }
 dependencies = [
     { name = "anyio" },
     { name = "certifi" },
