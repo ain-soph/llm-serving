@@ -1,14 +1,16 @@
 """Audio analysis HTTP server, started by llama-swap (entry audio-analysis): forced alignment, voice activity, audio
-events, speaker embeddings and audio tagging with small models that share one process.
+events, speaker embeddings, audio tagging, diarization and quality scores with small models that share one process.
 
-  POST /v1/audio/alignments          qwen3-forcedaligner-0.6b      text <-> audio: start / end of every unit
-  POST /v1/audio/vad                 firered-vad                   speech probability per 10 ms frame + segments
+  POST /v1/audio/alignments          qwen3-forcedaligner-0.6b | qwen3-forcedaligner-ultra (+ Local Head, refine)
+                                                                    text <-> audio: start / end of every unit
+  POST /v1/audio/vad                 firered-vad | silero-vad      speech probability per frame (10 / 32 ms) + segments
   POST /v1/audio/events              firered-aed                   speech / singing / music per 10 ms frame + segments
   POST /v1/audio/speaker-embeddings  redimnet2-plus | redimnet2-b6-cnc 192-d speaker embedding per piece / window
   POST /v1/audio/tags                ced-base                      527 AudioSet class probabilities per piece / window
   POST /v1/audio/diarizations        nemotron-3-diarization        who spoke when: up to 8 speakers per 10 ms frame
-  POST /v1/audio/quality             audiobox-aesthetics | utmosv2  CE / CU / PC / PQ (1-10) per piece and 10 s window |
-                                                                    naturalness MOS (1-5) per piece
+  POST /v1/audio/quality             audiobox-aesthetics | utmosv2 | squim | tts-suitability
+                                     CE / CU / PC / PQ (1-10) per piece and 10 s window | naturalness MOS (1-5) |
+                                     MOS + STOI / PESQ / SI-SDR (per <= 30 s chunk) | p(suitable as TTS training data)
   GET  /health, GET /v1/models
 
 Request: multipart/form-data (file=@a.wav [, file=@b.wav ...], other fields as text) or JSON
@@ -59,6 +61,12 @@ MODELS = {
     "audiobox-aesthetics": ("quality", "Audiobox Aesthetics: content enjoyment / usefulness, production complexity / quality"),
     "utmosv2": ("quality", "UTMOSv2 naturalness MOS (fusion_stage3, fold 0)"),
     "nemotron-3-diarization": ("diarizations", "NVIDIA Nemotron 3 Diarization (8 speakers, overlap aware)"),
+    "qwen3-forcedaligner-ultra": ("alignments", "Qwen3-ForcedAligner-Ultra (17slever17: fine-tuned official aligner, "
+                                                "8-bit MLX) + its Local Head (10 ms boundary refinement)"),
+    "silero-vad": ("vad", "Silero VAD v6 (silero-vad 6.3, TorchScript on the CPU)"),
+    "squim": ("quality", "TorchAudio-Squim: MOS against a non-matching clean reference + STOI / PESQ / SI-SDR"),
+    "tts-suitability": ("quality", "TTS-Suitability-Classifier (lab260; omniASR wav2vec2 300M): suitable as TTS "
+                                   "training data?"),
 }
 ENDPOINTS = {}
 for _id, (_ep, _) in MODELS.items():
@@ -401,7 +409,11 @@ class Worker:
                     torch.mps.empty_cache()
 
 
-MLX_MODELS = {"qwen3-forcedaligner-0.6b"}
+MLX_MODELS = {"qwen3-forcedaligner-0.6b", "qwen3-forcedaligner-ultra"}
+# silero-vad: tiny recurrent model, per-frame calls, faster on the CPU. squim: on MPS every new input length keeps
+# ~0.35 GiB of non-tensor allocations (graph caches; 33 utterances of different lengths filled the 7 GiB work limit
+# and every later request failed with 507), so it runs on the CPU.
+CPU_ONLY = {"silero-vad", "squim"}
 
 
 def loaders(models_dir, devices):
@@ -440,7 +452,24 @@ def loaders(models_dir, devices):
         from quality import UTMOS
         return UTMOS(M / "utmosv2", M / "wav2vec2-base", devices["utmosv2"])
 
-    return {"audiobox-aesthetics": aes, "utmosv2": utmos, "nemotron-3-diarization": diar, "qwen3-forcedaligner-0.6b": aligner, "firered-vad": fire("vad", "VAD"),
+    def ultra():
+        from aligner import UltraAligner
+        return UltraAligner(M / "qwen3-forcedaligner-ultra-q8")
+
+    def silero():
+        from silero import Silero
+        return Silero()
+
+    def squim():
+        from quality import Squim
+        return Squim(M / "squim", devices["squim"])
+
+    def tts():
+        from tts_suitability import TTSSuitability
+        return TTSSuitability(M / "tts-suitability-classifier", devices["tts-suitability"])
+
+    return {"qwen3-forcedaligner-ultra": ultra, "silero-vad": silero, "squim": squim, "tts-suitability": tts,
+            "audiobox-aesthetics": aes, "utmosv2": utmos, "nemotron-3-diarization": diar, "qwen3-forcedaligner-0.6b": aligner, "firered-vad": fire("vad", "VAD"),
             "firered-aed": fire("aed", "AED"),
             "redimnet2-plus": spk("redimnet2-plus/pytorch_model_fsdp.bin", "plus", "redimnet2-plus"),
             "redimnet2-b6-cnc": spk("redimnet2-b6-cnc/b6-vb2+vox2+cnc2_v0-lm.pt", "release", "redimnet2-b6-cnc"),
@@ -466,14 +495,23 @@ def task_alignments(m, audios, params, b64):
                                          (langs[0] if langs else None))
         try:
             lang = m.language(lang)
-            r = m.align_one(cut(audios[fi], a, b), str(text), lang)
+            if hasattr(m, "head"):   # Ultra: Local Head refinement on by default (refine=false: the coarse result)
+                r = m.align_one(cut(audios[fi], a, b), str(text), lang,
+                                refine=params.text("refine", "true", ("true", "false")) == "true")
+            else:
+                r = m.align_one(cut(audios[fi], a, b), str(text), lang)
         except ValueError as e:
             raise BadRequest(f"item {k}: {e}")
         units = [{"text": u["text"], "start": round(u["start"] + a, 3), "end": round(u["end"] + a, 3)}
                  for u in r["units"]]
         raw = [round(t + a, 3) for t in r["raw"]]
-        out.append({"file": fi, "start": round(a, 3), "end": round(b, 3), "language": lang, "text": text,
-                    "units": units, "raw_boundaries": raw, "confidence": Arr(r["confidence"], b64)})
+        item = {"file": fi, "start": round(a, 3), "end": round(b, 3), "language": lang, "text": text,
+                "units": units, "raw_boundaries": raw, "confidence": Arr(r["confidence"], b64)}
+        if "coarse" in r:
+            item["coarse_units"] = [{"text": u["text"], "start": round(u["start"] + a, 3), "end": round(u["end"] + a, 3)}
+                                    for u in r["coarse"]]
+            item["refinement_ms"] = Arr(r["offsets"], b64)
+        out.append(item)
     return {"object": "audio.alignment", "step": m.step_ms / 1000.0, "items": out}
 
 
@@ -490,6 +528,25 @@ def _detect(endpoint):
         if p.get("min_speech_frame", p.get("min_event_frame", 1)) <= 0:
             raise BadRequest("min_speech_frame / min_event_frame must be positive")
         want = params.text("probabilities", "float", ("float", "none"))
+        if hasattr(m, "detect_many"):   # Silero VAD: its own parameters, all files in one batch
+            p = {}
+            for k, v in m.defaults.items():
+                if k == "use_max_poss_sil_at_max_speech":
+                    p[k] = params.text(k, "true" if v else "false", ("true", "false")) == "true"
+                elif k == "neg_threshold":
+                    p[k] = params.num(k, None, float, lo=0.0, hi=1.0)
+                elif k.endswith("threshold"):
+                    p[k] = params.num(k, v, float, lo=0.0, hi=1.0)
+                else:
+                    p[k] = params.num(k, v, float, lo=0.0)
+            res = m.detect_many(audios, p)
+            for fi, r in enumerate(res):
+                r["file"] = fi
+                if want == "none":
+                    r.pop("probabilities")
+                else:
+                    r["probabilities"] = Arr(r["probabilities"], b64)
+            return {"object": f"audio.{endpoint}", **m.frame, "parameters": p, "files": res}
         res = []
         for fi, x in enumerate(audios):
             r = m.detect(x, p)
@@ -538,7 +595,8 @@ def task_tags(m, audios, params, b64):
 
 def task_quality(m, audios, params, b64):
     items = windows(params, spans(params, len(audios), [len(a) / SR for a in audios]))
-    if not hasattr(m, "axes"):   # UTMOSv2
+    kind = type(m).__name__
+    if kind == "UTMOS":
         mos = m.score([cut(audios[fi], a, b) for fi, a, b, _ in items], seed=params.num("seed", 0, int),
                       num_repetitions=params.num("num_repetitions", 1, int, lo=1),
                       domain=params.text("domain", "sarulab"),
@@ -547,6 +605,27 @@ def task_quality(m, audios, params, b64):
             {"file": fi, "start": round(a, 3), "end": round(b, 3), **extra, "scores": {"MOS": v}}
             for (fi, a, b, extra), v in zip(items, mos)]}
     bs = params.num("batch_size", 16, int, lo=1)
+    if kind == "Squim":            # reference_file = index of an uploaded file used as the NMR
+        rf = params.num("reference_file", None, int, lo=0)
+        ref = None
+        if rf is not None:
+            if rf >= len(audios):
+                raise BadRequest(f"reference_file {rf} out of range ({len(audios)} file(s))")
+            ref = audios[rf]
+            if params.json("segments") is None:
+                items = [it for it in items if it[0] != rf]
+        from quality import SQUIM_CHUNK_SECONDS
+        cs = params.num("chunk_seconds", SQUIM_CHUNK_SECONDS, float, lo=0.0)
+        res = m.score([cut(audios[fi], a, b) for fi, a, b, _ in items], ref, bs, cs)
+        return {"object": "audio.quality", "axes": list(m.AXES), "chunk_seconds": cs,
+                "reference": "file %d" % rf if rf is not None else "default (torchaudio tutorial NMR)",
+                "items": [{"file": fi, "start": round(a, 3), "end": round(b, 3), **extra, **r}
+                          for (fi, a, b, extra), r in zip(items, res)]}
+    if kind == "TTSSuitability":
+        res = m.score([cut(audios[fi], a, b) for fi, a, b, _ in items], bs)
+        return {"object": "audio.quality", "axes": ["p_tts", "p_not_tts"], "chunk_seconds": 10.0,
+                "items": [{"file": fi, "start": round(a, 3), "end": round(b, 3), **extra, **r}
+                          for (fi, a, b, extra), r in zip(items, res)]}
     res = m.score([cut(audios[fi], a, b) for fi, a, b, _ in items], bs)
     out = []
     for (fi, a, b, extra), r in zip(items, res):
@@ -799,7 +878,7 @@ def main():
     for m in cpu:
         if m not in MODELS or m in MLX_MODELS:
             ap.error(f"--cpu-models: {m} is not a PyTorch model of this server")
-    devices = {m: ("cpu" if m in cpu else a.device) for m in MODELS if m not in MLX_MODELS}
+    devices = {m: ("cpu" if m in cpu or m in CPU_ONLY else a.device) for m in MODELS if m not in MLX_MODELS}
     L = loaders(a.models_dir, devices)
     gpu_lock = GpuLock()
     server.workers = {m: Worker(m, L[m], gpu_lock if m in MLX_MODELS or devices[m] == "mps" else None,

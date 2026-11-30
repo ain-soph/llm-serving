@@ -16,6 +16,11 @@ SR = 16000
 # Audiobox: windows (10 s each) per batch at most; memory grows with the batch (measured in reports/audio-analysis.md),
 # a larger batch_size is reduced to this
 MAX_BATCH = 16
+# SQUIM: longest piece scored in one pass; longer pieces are split into equal chunks (memory, see Squim)
+SQUIM_CHUNK_SECONDS = 30.0
+# SQUIM (CPU, see server.CPU_ONLY): audio seconds per batch at most. Memory grows with the square of the chunk and with
+# the batch: CPU RSS 10 s 2.3 GB, 30 s 6.2 GB, 2 x 30 s 13.4 GB (MPS wired: 60 s +4.9 GiB, 4 x 30 s +9.8 GiB)
+SQUIM_BATCH_SECONDS = 30.0
 
 
 class Aesthetics:
@@ -54,6 +59,77 @@ class Aesthetics:
             w = weights[sel]
             res.append({"scores": {a: float((preds[a][sel] * w).sum() / w.sum()) for a in self.axes},
                         "windows": {a: preds[a][sel] for a in self.axes}})
+        return res
+
+
+class Squim:
+    """TorchAudio-Squim (torchaudio 2.11 pipelines SQUIM_SUBJECTIVE + SQUIM_OBJECTIVE, the published checkpoints
+    squim_subjective_bvcc_daps.pth / squim_objective_dns2020.pth): per piece MOS (1-5, subjective model, scored
+    against a non-matching clean reference: NMR) and the reference-free estimates STOI (0-1), PESQ (wide-band, 1-4.5)
+    and SI-SDR (dB) of the objective model. Same calls as the torchaudio tutorial: model(waveform[1, T]) and
+    model(waveform[1, T], reference[1, T_ref]); the subjective model tiles / cuts the reference to the piece length.
+    Default NMR = the tutorial's clean LibriSpeech utterance (1688-142285-0007.wav, 7.1 s, CC BY 4.0); a request can
+    give its own. Neither model masks padding, so only pieces of exactly the same length run together in a batch.
+    Both models attend over the whole piece (memory grows with the square of its length: a 12 min piece needed
+    > 30 GB), so a piece longer than chunk_seconds is cut into equal chunks of at most that length, each chunk is
+    scored on its own and the piece score is the chunk scores averaged with weight = chunk length (per-chunk scores
+    are returned too); chunk_seconds = 0 scores whole pieces."""
+
+    def __init__(self, path, device="mps"):
+        from torchaudio.models import squim_objective_base, squim_subjective_base
+        import soundfile as sf
+        self.device = torch.device(device)
+        path = Path(path)
+        self.subjective = squim_subjective_base()
+        self.subjective.load_state_dict(torch.load(path / "squim_subjective_bvcc_daps.pth", map_location="cpu",
+                                                   weights_only=True))
+        self.objective = squim_objective_base()
+        self.objective.load_state_dict(torch.load(path / "squim_objective_dns2020.pth", map_location="cpu",
+                                                  weights_only=True))
+        self.subjective.eval().to(self.device)
+        self.objective.eval().to(self.device)
+        nmr, sr = sf.read(path / "1688-142285-0007.wav", dtype="float32", always_2d=True)
+        if sr != SR:
+            raise ValueError(f"default NMR must be 16 kHz, got {sr}")
+        self.nmr = nmr.mean(axis=1)
+
+    AXES = ("MOS", "STOI", "PESQ", "SI_SDR")
+
+    @torch.inference_mode()
+    def score(self, pieces, reference=None, batch_size=16, chunk_seconds=SQUIM_CHUNK_SECONDS):
+        ref = torch.from_numpy(np.asarray(self.nmr if reference is None else reference, dtype=np.float32))[None]
+        bs = max(1, min(int(batch_size), MAX_BATCH))
+        cmax = int(round(chunk_seconds * SR)) if chunk_seconds > 0 else 0
+        chunks = []                     # (piece, start sample, length)
+        for i, p in enumerate(pieces):
+            n = len(p)
+            k = -(-n // cmax) if cmax and n > cmax else 1
+            edges = [round(j * n / k) for j in range(k + 1)]
+            chunks += [(i, edges[j], edges[j + 1] - edges[j]) for j in range(k)]
+        groups = {}
+        for c, (i, s0, n) in enumerate(chunks):
+            groups.setdefault(n, []).append(c)
+        out = [None] * len(chunks)
+        for n, idx in groups.items():
+            rows = max(1, min(bs, int(SQUIM_BATCH_SECONDS * SR // n)))
+            for s in range(0, len(idx), rows):
+                sel = idx[s:s + rows]
+                x = torch.from_numpy(np.stack([np.asarray(pieces[chunks[c][0]][chunks[c][1]:chunks[c][1] + n],
+                                                          dtype=np.float32) for c in sel])).to(self.device)
+                stoi, pesq, si_sdr = (v.float().cpu().numpy() for v in self.objective(x))
+                mos = self.subjective(x, ref.to(self.device).expand(len(sel), -1)).float().cpu().numpy()
+                for k, c in enumerate(sel):
+                    out[c] = (float(mos[k]), float(stoi[k]), float(pesq[k]), float(si_sdr[k]))
+        res = []
+        for i in range(len(pieces)):
+            own = [(chunks[c], out[c]) for c in range(len(chunks)) if chunks[c][0] == i]
+            w = np.array([ch[2] for ch, _ in own], dtype=np.float64)
+            v = np.array([o for _, o in own], dtype=np.float64)
+            r = {"scores": {a: float(x) for a, x in zip(self.AXES, (w @ v) / w.sum())}}
+            if len(own) > 1:
+                r["chunks"] = [{"start": round(ch[1] / SR, 3), "end": round((ch[1] + ch[2]) / SR, 3),
+                                **{a: x for a, x in zip(self.AXES, o)}} for ch, o in own]
+            res.append(r)
         return res
 
 
