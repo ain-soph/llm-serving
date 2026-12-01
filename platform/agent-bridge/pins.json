@@ -2,7 +2,7 @@
   "llm-collab": {
     "url": "https://github.com/ain-soph/llm-collab.git",
     "branch": "main",
-    "commit": "6049e4753d7b8579690d7cdc4ab3084b846003c5",
+    "commit": "ca9df3fbc11352fb8683aadba0609d6808dcb569",
     "path": "release"
   },
   "local-agent-bridge": {

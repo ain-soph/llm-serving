@@ -38,10 +38,16 @@ llama-swap 配置改动。调研、下载、编译、写文件和只用 CPU 的�
   在 exit 1 时重复
   `gpu-lock acquire NAME all|MB`（exit 4 停下）；在脚本**顶层**设 `trap '…/gpu-lock release NAME' EXIT INT TERM`（不要放在
   zsh 函数里：那里的 EXIT trap 提前触发，立刻放了锁）；跑 memguard 包住的任务（长任务在后台每 ≤20 分钟 heartbeat）；结果写进
-  文件。然后结束回合，等退出通知唤醒。可选兜底心跳 ≥30 分钟（如后台 `sleep 1800`，查一次再重设），不用更短的 sleep 或轮询；
+  文件。然后结束回合，等退出通知唤醒。直接对任务用 `run_in_background` 只限同一个 agent 一定会等完的短任务：这样起的进程
+  归发起它的 agent，交接后旧 agent 会被一次次唤醒，编排者也不敢停它。可能比发起 agent 活得久的长任务（训练、长评测、
+  任何可能跨交接的任务）**脱离启动**（`nohup` + setsid），拿锁循环和 release trap 同样在脚本顶层，结束时写标记文件
+  （退出码）；agent 只用一条很小的后台 watcher 等，标记出现就退出（见下面的[模板](#模板脱离启动的长任务)）。
+  可选兜底心跳 ≥30 分钟（如后台 `sleep 1800`，查一次再重设），不用更短的 sleep 或轮询；
   过了预计结束时间每约 30 分钟查一次。有未完成的工作时，结束回合前必须有会唤醒你的东西；编排者也不主动查。长任务在每个
   阶段边界把 checkpoint（状态、数字、commit、下一步）写进运行目录；subagent 上下文约 300k token 以上且要进入长等待或新阶段
-  时，写好 checkpoint 再汇报，由编排者另起新 agent 接着做。
+  时，写好 checkpoint 再汇报，由编排者另起新 agent 接着做。交接 checkpoint 必须列出所有还在运行的进程/任务（pid、命令、
+  标记文件路径、是否持有 gpu-lock 及其名字）；新 agent 接手这些等待（自己起 watcher），旧 agent 不再拥有任何东西，
+  编排者确认后停掉它。
 - 把 GPU 工作集中在一个会话里（最长约 90 分钟；每 ≤20 分钟 `gpu-lock heartbeat NAME`；60 分钟没有心跳的份额会被丢弃），
   安排测试顺序以减少模型重复加载。
 - 第一个持有者进入时脚本暂停 llama-swap（其模型不属于任何人的预约），最后一个持有者离开且无人排队时恢复（不预加载）。
@@ -56,6 +62,48 @@ llama-swap 配置改动。调研、下载、编译、写文件和只用 CPU 的�
   警告表示你的 agent 进程还持有别的份额且这次请求现在放不下：不要一边持有那个份额一边在前台等待。排队前自己确认你持有
   或等待的东西不依赖这个请求。
 - `gpu-lock status` 显示持有者及其 MB、空闲 MB 和队列。共享运行时在 benchmark 日志里记下同时持有者。
+
+### 模板：脱离启动的长任务
+
+训练、长评测等可能跨交接的任务（2026-12-01 起）。`job.zsh` 放在运行目录里：
+
+```zsh
+#!/bin/zsh
+NAME=train-x                                  # 唯一的 gpu-lock 名字
+RUN=${0:A:h}                                  # 运行目录：日志、结果、标记文件
+GL=~/llm-serving/bin/gpu-lock
+print $$ > $RUN/job.pid                       # setsid 后本进程是组长：pgid = pid
+HB=
+# 顶层 trap，不要放进函数（zsh 函数里的 EXIT trap 在函数返回时就触发，立刻放了锁）：
+# 停心跳、撤销没拿到份额的排队票据、释放份额，最后写退出码标记
+trap 'rc=$?; [[ -n $HB ]] && kill $HB 2>/dev/null; $GL cancel $NAME >/dev/null 2>&1;
+      $GL release $NAME >>$RUN/lock.log 2>&1; print $rc > $RUN/done.rc' EXIT
+trap 'exit 130' INT; trap 'exit 143' TERM HUP
+while true; do                                # 用前一刻排队；只对 exit 1 重试，exit 4 等直接退出
+  $GL acquire $NAME all --eta-min 240 >>$RUN/lock.log 2>&1; r=$?
+  (( r == 0 )) && break; (( r == 1 )) || exit $r
+done
+( while sleep 900; do $GL heartbeat $NAME >/dev/null 2>&1; done ) & HB=$!
+~/llm-serving/bin/memguard --max-gb 70 -- ~/llm-serving/.venv/bin/python train.py >$RUN/job.log 2>&1
+```
+
+启动（脱离发起它的 agent；macOS 没有 `setsid` 命令，用 perl 的 `POSIX::setsid`）：
+
+```zsh
+rm -f $RUN/done.rc
+nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/zsh $RUN/job.zsh >$RUN/nohup.log 2>&1 &
+```
+
+等待：一条很小的 `run_in_background` watcher，标记出现（或进程已不在）就退出，靠它的退出通知唤醒；它内部的 `sleep` 不唤醒 agent。
+交接时 checkpoint 写下 pid、命令、`$RUN/done.rc`、gpu-lock 名字；新 agent 只需重起这条 watcher。
+
+```zsh
+RUN=…; while [[ ! -e $RUN/done.rc ]]; do sleep 60; kill -0 $(<$RUN/job.pid) 2>/dev/null || break; done
+cat $RUN/done.rc 2>/dev/null || echo "job exited without done.rc"
+```
+
+停止：`kill -TERM -- -$(<$RUN/job.pid)`（整个进程组；只发给 zsh 的 TERM 要等前台任务结束才处理）。trap 照样释放锁、写
+`done.rc`（143）。2026-12-01 用假 gpu-lock 验证过：正常结束写任务退出码；心跳子 shell 退出不触发 release；组 kill 立即释放。
 
 ## 查看占用：gpu-top
 

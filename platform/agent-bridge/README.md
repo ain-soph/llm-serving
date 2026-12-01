@@ -94,6 +94,8 @@ daemon 副本与 Homebrew 版本号相同、内容一致，所以优先用它没
 - 注册：Claude Code（user scope）、Codex（`$CODEX_HOME` 或 `~/.codex`）、Antigravity（`~/.gemini/config/mcp_config.json`），
   都通过各自的 CLI 写入，已指向 `<bridge>/mcp` 时不动。委派 Codex 的 `state/codex/config.toml` 由 Bridge 每次按白名单重写，
   不能也不应该在那里注册（否则委派回合会递归调用 llm-collab）。在委派会话里运行安装器时，继承来的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 若指向 bridge 目录内部会被忽略，改用 `<home>` 下的默认位置。`--no-register` 跳过注册，`--no-bridge` 跳过整个 bridge。
+- 回滚 2026-12-01 等待/交接规则（llm-collab `ca9df3f`：跨交接的长任务脱离启动 + 标记文件，交接列出运行中的任务）：
+  `pins.json` 的 llm-collab 恢复为 `6049e4753d7b8579690d7cdc4ab3084b846003c5`，再跑安装器并重启客户端的 MCP 服务。
 - 回滚 2026-11-30 四项改进（额度沿用、Codex token、steer、验证命令匹配）：`pins.json` 恢复为 llm-collab
   `b7db12892c59160fcd1a02eaa223e7f042a2aa6c`、local-agent-bridge `2a90c3fc517f96c9a059789c4bfc0e17898e7366`（备份
   `.backup/platform/agent-bridge/pins.json.20261130-163858-collab-improve`），再跑安装器并重启客户端的 MCP 服务。

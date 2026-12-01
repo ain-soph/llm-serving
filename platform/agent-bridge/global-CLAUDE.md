@@ -21,7 +21,12 @@
 - **等待长任务**（用户 2026-11-21）：不用短间隔轮询等长任务或 gpu-lock 队列，每次唤醒都要重读整个上下文。每个 GPU 阶段写成
   **一条**后台命令（如 Claude Code `run_in_background` Bash），依次：排队拿锁（`gpu-lock acquire NAME all|MB`，exit 1 就再调）、
   跑 memguard 包住的任务、在脚本**顶层**的 `trap` 里 release（不要放在 zsh 函数里：那里的 EXIT trap 提前触发，立刻放了锁）、
-  结果写进文件。然后结束回合，等退出通知唤醒。可选的兜底心跳 ≥30 分钟（如后台 `sleep 1800`，查一次再重设）；不用更短的
+  结果写进文件。然后结束回合，等退出通知唤醒。
+  直接对任务用 `run_in_background` 只限同一个 agent 一定会等完的短任务：这样起的进程归发起它的 agent，交接后旧 agent
+  会被一次次唤醒，编排者也不敢停它。可能比发起 agent 活得久的长任务（训练、长评测、任何可能跨交接的任务）要**脱离启动**
+  （`nohup` + setsid；macOS 没有 `setsid` 命令，用 `perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV'`），拿锁循环和 release trap
+  同样放在脚本顶层，结束时写标记文件（退出码）；agent 只用一条很小的后台 watcher 等，标记出现就退出（模板见
+  `~/llm-serving/docs/gpu-lock.md`）。其余不变：用前一刻拿锁、用完立即放；可选的兜底心跳 ≥30 分钟（如后台 `sleep 1800`，查一次再重设）；不用更短的
   sleep 或轮询（`get_collaboration` 也一样）。过了预计结束时间还没完，每约 30 分钟查一次。有未完成的工作时，结束回合前
   必须有会唤醒你的东西。编排者也不主动查，靠完成通知。
 - **`~/llm-serving` 是 git 工作树，工作树 = 线上**：在里面永远不要执行 `git clean`（任何参数）、`git stash -u/-a`、`git checkout .`／`git restore .`、
@@ -29,7 +34,9 @@
   （`git commit -o -- <paths>`，不用 `git add -A`／`-f`）；未上线的开发用 `git worktree add <临时目录> -b <topic>`；推送：`main` 快进推到用户自己的 fork ain-soph/llm-serving 是例行操作，不用问用户（用户 2026-11-23）；推前隐私检查 0 失败，不 force-push，不推其他 remote。
 - **上下文卫生**（不靠自动压缩）：长任务在每个阶段边界把进度写进运行目录下的 checkpoint 文件（状态、数字、commit、下一步）。
   subagent 上下文到约 300k token 以上、又要进入长等待或新阶段时，先写 checkpoint 再汇报；编排者另起新 agent 读 checkpoint
-  接着做，不让一个巨大的 agent 一直挂着。额度 3% 交接也从这些 checkpoint 出发。
+  接着做，不让一个巨大的 agent 一直挂着。额度 3% 交接也从这些 checkpoint 出发。交接 checkpoint 必须列出所有还在运行的
+  进程/任务（pid、命令、标记文件路径、是否持有 gpu-lock 及其名字）；新 agent 接手这些等待（自己起 watcher），旧 agent
+  不再拥有任何东西，编排者确认后停掉它。
 - **本地 worker**（本机 Strata 上的 Qwen 3.8 Flash-Next，Codex 之下一层；编排者用 Bash 调用，不是 bridge provider）：
   `~/llm-serving/platform/agent-bridge/local-worker/run --cwd <目录> [--harness claude|codex] [--variant normal|uncensored]`
   `[--wait] [--timeout 60m] [--task-file F | -- "任务"]`（默认 claude harness、normal）。stdout 是一个 JSON 摘要，日志在 `logs/<run>/`。
