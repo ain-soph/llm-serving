@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import errno
 import re
+import subprocess
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -33,16 +36,61 @@ def code_to_id(code: str) -> int:
 
 
 class Client:
-    def __init__(self, base_url, user=None, password=None, timeout=120, log=print):
+    def __init__(self, base_url, user=None, password=None, timeout=120, log=print, transport="auto"):
+        """transport: "urllib", "curl", or "auto" (urllib, switching to curl for good on EHOSTUNREACH: macOS Local
+        Network privacy blocks LAN connections of a non-Apple Python that has no permission, while /usr/bin/curl is
+        allowed; the kikoeru host is on the LAN)."""
         self.base = base_url.rstrip("/")
         self.user, self.password = user, password
         self.timeout = timeout
         self.token = None
         self.log = log
+        self.use_curl = transport == "curl"
+        self.auto = transport == "auto"
 
     # ------------------------------------------------------------------ transport
-    def _req(self, method, path, body=None, query=None, auth=True, sink=None, retry_auth=True):
-        """JSON answer; with sink=callable(response), the callable reads the body (inside the open connection)."""
+    def _urllib(self, method, url, data, hdr, dest):
+        req = urllib.request.Request(url, data=data, headers=hdr, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                if dest is None:
+                    return 200, r.read()
+                n = 0
+                with open(dest, "wb") as f:
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b:
+                            break
+                        f.write(b)
+                        n += len(b)
+                return 200, n
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def _curl(self, method, url, data, hdr, dest):
+        """Same request with /usr/bin/curl. Headers (the JWT) and body (the password at login) go through 0600 files
+        in a private temporary directory, never through argv."""
+        with tempfile.TemporaryDirectory(prefix="kik-") as d:
+            hf, bf, of = os.path.join(d, "h"), os.path.join(d, "b"), dest or os.path.join(d, "o")
+            with open(hf, "w") as f:
+                f.write("".join(f"{k}: {v}\n" for k, v in hdr.items()))
+            args = ["/usr/bin/curl", "-sS", "-X", method, "-H", "@" + hf, "-o", of, "-w", "%{http_code}",
+                    "--connect-timeout", "30", "--speed-time", str(self.timeout), "--speed-limit", "1"]
+            if data is not None:
+                with open(bf, "wb") as f:
+                    f.write(data)
+                args += ["--data-binary", "@" + bf]
+            r = subprocess.run(args + [url], capture_output=True, text=True)
+            if r.returncode:
+                raise ConnectionError(f"curl rc {r.returncode}: {' '.join(r.stderr.split())[:200]}")
+            code = int(r.stdout.strip()[-3:])
+            if dest is None or code >= 400:
+                content = open(of, "rb").read() if os.path.exists(of) else b""
+                return code, content
+            return code, os.path.getsize(dest)
+
+    def _req(self, method, path, body=None, query=None, auth=True, dest=None, retry_auth=True):
+        """JSON answer; with dest=path, the body is saved there and its size returned."""
         url = self.base + path + ("?" + urllib.parse.urlencode(query) if query else "")
         hdr = {}
         data = None
@@ -53,20 +101,28 @@ class Client:
             if not self.token:
                 self.login()
             hdr["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(url, data=data, headers=hdr, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return sink(r) if sink else _json(r.read())
-        except urllib.error.HTTPError as e:
-            msg = e.read().decode(errors="replace")[:500]
-            if e.code == 401 and auth and retry_auth:
-                self.token = None
-                return self._req(method, path, body, query, auth, sink, retry_auth=False)
+        if self.use_curl:
+            code, out = self._curl(method, url, data, hdr, dest)
+        else:
             try:
-                msg = json.loads(msg).get("error", msg)
-            except Exception:
-                pass
-            raise KikoeruError(e.code, msg)
+                code, out = self._urllib(method, url, data, hdr, dest)
+            except urllib.error.URLError as e:
+                if not (self.auto and getattr(e.reason, "errno", None) == errno.EHOSTUNREACH):
+                    raise
+                self.log("kikoeru: no route from this Python (macOS Local Network privacy?); using /usr/bin/curl")
+                self.use_curl = True
+                code, out = self._curl(method, url, data, hdr, dest)
+        if code < 400:
+            return out if dest is not None else _json(out)
+        msg = out.decode(errors="replace")[:500] if isinstance(out, bytes) else ""
+        if code == 401 and auth and retry_auth:
+            self.token = None
+            return self._req(method, path, body, query, auth, dest, retry_auth=False)
+        try:
+            msg = json.loads(msg).get("error", msg)
+        except Exception:
+            pass
+        raise KikoeruError(code, msg)
 
     def login(self):
         if not self.user:
@@ -75,8 +131,7 @@ class Client:
         self.token = r["token"]
 
     def health(self):
-        with urllib.request.urlopen(self.base + "/api/health", timeout=self.timeout) as r:
-            return r.read().decode()
+        return json.dumps(self._req("GET", "/api/health", auth=False))
 
     # ------------------------------------------------------------------ worker side
     def acquire(self, worker_name):
@@ -97,18 +152,7 @@ class Client:
 
     def download(self, task_id, secret, dst):
         tmp = dst + ".part"
-
-        def save(r):
-            n = 0
-            with open(tmp, "wb") as f:
-                while True:
-                    b = r.read(1 << 20)
-                    if not b:
-                        break
-                    f.write(b)
-                    n += len(b)
-            return n
-        n = self._req("GET", "/api/lyric/translate/download", query={"id": task_id, "secret": secret}, sink=save)
+        n = self._req("GET", "/api/lyric/translate/download", query={"id": task_id, "secret": secret}, dest=tmp)
         if not n:
             raise KikoeruError(502, "empty audio download")
         os.replace(tmp, dst)

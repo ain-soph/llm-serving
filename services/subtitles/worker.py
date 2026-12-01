@@ -9,14 +9,15 @@ answered from that file without any model call; existing raw SRTs are reused.
 Never leaves a task in "transcribing": a failure after retries finishes it as failed (kikoeru shows it as error; the
 user can retry it); SIGTERM puts the running task back to pending (redo) and exits; a crash leaves state.json, and the
 next start resumes that task; at start, tasks this worker name holds in "transcribing" that state.json does not name
-are put back to pending. While the gateway is unavailable (gpu-lock holders pause llama-swap; restarts) no task is
-taken, and a task that runs into it goes back to pending instead of being finished with degraded text.
+are put back to pending. While gpu-lock holders pause llama-swap, tasks that already have a finished .zh.lrc are still
+answered, others go straight back to pending; a task that runs into an unavailable gateway mid-way also goes back to
+pending (no new task for 5 min) instead of being finished with degraded text.
 Idle: polls acquire every `poll_s` seconds.
 
 Config (JSON, path in $AISUB_CONFIG, default <repo>/.local/ai-subtitles.json):
   kikoeru_url, credentials_cmd (argv printing KIKOERU_USER= / KIKOERU_PASS= lines), prompt_cmd (argv printing the
   translation prompt), out_root, dlsite_root, api_base, api_key_file, llm_model, worker_name, state_dir, poll_s,
-  mode ("primary" | "merge"), endpoints ({model: base URL} overrides, for tests), task_attempts,
+  kikoeru_transport ("auto" | "urllib" | "curl"), mode ("primary" | "merge"), endpoints ({model: base URL} overrides, for tests), task_attempts,
   wait_gpu_lock (default true: no new task while <repo>/.locks/holders has a share, i.e. llama-swap is paused)
 Usage: worker.py [--once] [--abandon]"""
 from __future__ import annotations
@@ -30,6 +31,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aisub import pipeline as P  # noqa: E402
@@ -56,13 +58,17 @@ class Stop(Exception):
     pass
 
 
+class Paused(Unavailable):
+    """llama-swap is paused for gpu-lock holders: the task needs models, so it goes back to pending for now."""
+
+
 class Worker:
     def __init__(self, cfg):
         self.cfg = cfg
         os.makedirs(cfg["state_dir"], exist_ok=True)
         self.state_path = os.path.join(cfg["state_dir"], "state.json")
         self.prompt_cache = os.path.join(cfg["state_dir"], "prompt.cache.txt")
-        self.k = Client(cfg["kikoeru_url"], log=log)
+        self.k = Client(cfg["kikoeru_url"], log=log, transport=cfg.get("kikoeru_transport", "auto"))
         self.load_credentials()
         key = open(cfg["api_key_file"]).read().strip() if os.path.exists(cfg["api_key_file"]) else None
         self.api_key = key
@@ -154,8 +160,10 @@ class Worker:
         code = id_to_code(task["work_id"])
         ap = task["audio_path"].lstrip("/")
         d = self.index.find(code, ap)
-        rel = f"{d}/{ap}" if d else f"_kikoeru/{code}/{ap}"
-        return os.path.splitext(rel)[0], d is not None
+        # kikoeru's audio_path can climb out of the folder it registered ('../<folder>/x.flac'): normalise, so the
+        # outputs land where the batch writes them
+        rel = os.path.normpath(f"{d}/{ap}") if d else f"_kikoeru/{code}/{ap}"
+        return unicodedata.normalize("NFC", os.path.splitext(rel)[0]), d is not None
 
     # ------------------------------------------------------------------ one task
     def handle(self, t):
@@ -169,6 +177,8 @@ class Worker:
         if P.is_done(out, stem):
             self.status("已有结果，直接提交")
             return open(final["zh"], encoding="utf-8").read()
+        if self.gateway_paused():
+            raise Paused("llama-swap paused for gpu-lock holders")
         tmpd = tempfile.mkdtemp(prefix="aisub-", dir=cfg["state_dir"])
         try:
             self.status("下载音频")
@@ -227,7 +237,7 @@ class Worker:
                 # the gateway went away (paused for a gpu-lock holder, restarting): no result rather than a degraded
                 # one; the task waits in pending and is taken again once the gateway is back
                 log(f"task {t['id']}: gateway unavailable ({e}); back to pending")
-                self.backoff_until = time.time() + 300
+                self.backoff_until = time.time() + (self.cfg["poll_s"] if isinstance(e, Paused) else 300)
                 try:
                     self.k.redo(t["id"])
                 except Exception as e2:
@@ -260,7 +270,6 @@ class Worker:
             t = json.load(open(self.state_path))
             log(f"resuming task {t['id']} from state.json")
             self.run_task(t)
-        said = False
         while not self.stopping:
             for tid in list(self.redo_later):
                 try:
@@ -269,20 +278,14 @@ class Worker:
                     log(f"task {tid}: back to pending")
                 except Exception as e:
                     log(f"redo of task {tid} failed again: {e}")
-            if self.gateway_paused() or time.time() < self.backoff_until:
-                if not said:
-                    log("gateway paused (gpu-lock holders) or just unavailable: not taking tasks")
-                    said = True
+            if time.time() < self.backoff_until:
                 if once:
                     return
-                for _ in range(int(self.cfg["poll_s"])):
+                while time.time() < self.backoff_until:
                     if self.stopping:
                         return
                     time.sleep(1)
                 continue
-            if said:
-                log("gateway back: taking tasks")
-                said = False
             try:
                 t = self.k.acquire(self.cfg["worker_name"])
             except Exception as e:

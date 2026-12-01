@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import sys
 import time
 import unicodedata
@@ -25,12 +26,20 @@ def nfc(s):
 
 
 def split_stem(stem):
+    """-> (RJ code, work folder name, path below it)."""
     parts = stem.split("/")
     for i, p in enumerate(parts):
         m = RJ.search(p)
         if m:
-            return m.group(1).upper() + m.group(2), "/".join(parts[i + 1:])
-    return None, None
+            return m.group(1).upper() + m.group(2), p, "/".join(parts[i + 1:])
+    return None, None, None
+
+
+def same_track(folder, kik_path, rel):
+    """kikoeru's track path (relative to the folder it registered for the work, sometimes '../<folder>/...') names
+    the same file as <folder>/<rel> (rel without extension)."""
+    k = posixpath.normpath(posixpath.join(folder, os.path.splitext(kik_path)[0]))
+    return nfc(k) == nfc(posixpath.join(folder, rel))
 
 
 def main():
@@ -61,7 +70,7 @@ def main():
         if not P.is_done(out_root, stem):
             note(stem, "no_final")
             continue
-        code, rel = split_stem(stem)
+        code, folder, rel = split_stem(stem)
         if not code:
             note(stem, "no_rj_code")
             continue
@@ -77,7 +86,7 @@ def main():
         if tracks[wid] is None:
             note(stem, "work_not_in_kikoeru")
             continue
-        hit = [t for t in tracks[wid] if nfc(os.path.splitext(t["path"])[0]) == nfc(rel)]
+        hit = [t for t in tracks[wid] if same_track(folder, t["path"], rel)]
         if not hit:
             note(stem, "track_not_found", rel)
             continue

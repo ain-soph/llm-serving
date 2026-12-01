@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- kikoeru AI-subtitle worker (2026-12-01): polls kikoeru's AI-lyric queue, answers each task with a Chinese LRC made
-     from three Japanese ASR models + LLM merge/translation through the gateway (:8080). Optional component: not in
+     from haas-ja-v1.0 Japanese ASR + LLM translation through the gateway (:8080). Optional component: not in
      tools/install_serving.py's AGENTS list, because it needs the private .local/ai-subtitles.json. Install, stop and
      rollback: docs/ai-subtitles.md. SIGTERM puts the running task back to pending. -->
 <plist version="1.0">

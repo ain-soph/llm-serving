@@ -125,5 +125,15 @@ class Primary(unittest.TestCase):
             translate_lines(Down(), "sys", ["日"], log=lambda m: None)
 
 
+class Import(unittest.TestCase):
+    def test_same_track(self):
+        from import_kikoeru import same_track, split_stem
+        code, folder, rel = split_stem("社团/c/new/[x][RJ01240272]作品/#1.倉庫で…")
+        self.assertEqual((code, folder, rel), ("RJ01240272", "[x][RJ01240272]作品", "#1.倉庫で…"))
+        self.assertTrue(same_track(folder, "../[x][RJ01240272]作品/#1.倉庫で….flac", rel))
+        self.assertTrue(same_track(folder, "#1.倉庫で….wav", rel))
+        self.assertFalse(same_track(folder, "mp3/#1.倉庫で….mp3", rel))
+
+
 if __name__ == "__main__":
     unittest.main()
