@@ -223,6 +223,10 @@
 !/platform/llama-swap/conf.d/
 !/platform/launchd/
 !/platform/agent-bridge/local-worker/
+!/services/subtitles/
+!/docs/
+/docs/*
+!/docs/ai-subtitles.md
 
 # private or generated even inside public directories
 __pycache__/

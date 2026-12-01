@@ -1,0 +1,76 @@
+"""Unit tests for the subtitle pipeline's text handling (no model calls)."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from aisub import textproc as T  # noqa: E402
+from aisub.llm import parse_numbered, strip_fence  # noqa: E402
+from aisub.translate import translate_lines  # noqa: E402
+
+
+class LRC(unittest.TestCase):
+    def test_minute_carry(self):
+        self.assertEqual(T.lrc_ts(59.999), "[01:00.00]")
+        self.assertEqual(T.lrc_ts(119.994), "[01:59.99]")
+        self.assertEqual(T.lrc_ts(3600 + 62.5), "[61:02.50]")
+        self.assertEqual(T.lrc_ts(0), "[00:00.00]")
+
+    def test_roundtrip_and_checks(self):
+        lines = [(0.0, 1.0, "あ"), (59.996, 61.2, "い"), (61.2, 70.0, "う"), (4000.123, 4001.0, "え")]
+        text = T.write_lrc(lines, {"re": "x"})
+        self.assertEqual(T.check_lrc(text, lines), [])
+        bad = text.replace("[01:00.00]い", "[00:60.00]い")
+        self.assertTrue(T.check_lrc(bad, lines))
+        back = text.replace("[66:40.12]え", "[00:01.00]え")
+        self.assertTrue(any("back" in e for e in T.check_lrc(back)))
+
+    def test_srt_parse(self):
+        s = "1\n00:00:01,000 --> 00:00:02,500\nこんにちは\n\n2\n00:00:03,000 --> 00:00:03,000\n\n\n3\n00:01:00,000 --> 00:01:01,000\n二行\n目\n"
+        c = T.parse_srt(s)
+        self.assertEqual(c, [(1.0, 2.5, "こんにちは"), (60.0, 61.0, "二行 目")])
+
+
+class Filters(unittest.TestCase):
+    def test_whisper_loop(self):
+        cues = [(0, 2, "ちょっとちょっとちょっとちょっとちょっと"), (3, 4, "可愛い"), (5, 6, "ご視聴ありがとうございました"),
+                (7, 8, "うん"), (8, 9, "うん"), (9, 10, "うん"), (11, 15, "すごいすごいすごいすごいすごいすごいね、大きくなってる")]
+        f = T.filter_whisper(cues)
+        kept = [c[2] for c in f.kept]
+        self.assertEqual(kept, ["可愛い", "うん", "うん", "すごいすごいすごいね、大きくなってる"])
+        self.assertEqual(len(f.dropped), 3)
+
+    def test_units_gap(self):
+        a = [(0, 2, "おはよう"), (10, 12, "ね")]
+        b = [(0, 2, "おはよう"), (5, 7, "今日はいい天気だね"), (20, 22, "ご視聴")]
+        c = [(5.2, 6.8, "今日はいい天気だね")]
+        u = T.build_units(a, b, c, gap_mode="both")
+        self.assertEqual([x.origin for x in u], ["A", "BC", "A"])
+        self.assertEqual(len(T.build_units(a, b, c, gap_mode="none")), 2)
+        self.assertEqual(len(T.build_units(a, b, [], gap_mode="both")), 2)
+
+
+class Numbered(unittest.TestCase):
+    def test_fence(self):
+        out = "好的\n```text\n[1] 你好\n[2] 嗯\n继续\n```\n"
+        self.assertEqual(parse_numbered(out), {1: "你好", 2: "嗯 继续"})
+        self.assertEqual(strip_fence("[1] a"), "[1] a")
+
+    def test_translate_retry_and_split(self):
+        class Fake:
+            calls = 0
+
+            def complete(self, messages, **kw):
+                Fake.calls += 1
+                p = messages[-1]["content"].split("需要翻译")[1].split("下文")[0]
+                nums = [int(x.split("]")[0]) for x in p.split("[")[1:]]
+                if Fake.calls == 1:
+                    return "```\n" + "\n".join(f"[{n}] 中{n}" for n in nums[:-1]) + "\n```"
+                return "```\n" + "\n".join(f"[{n}] 中{n}" for n in nums) + "\n```"
+        zh, failed = translate_lines(Fake(), "sys", [f"日{i}" for i in range(10)], log=lambda m: None, size=6)
+        self.assertEqual(failed, [])
+        self.assertEqual(zh, [f"中{i + 1}" for i in range(10)])
+
+
+if __name__ == "__main__":
+    unittest.main()

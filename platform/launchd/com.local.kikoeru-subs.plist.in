@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- kikoeru AI-subtitle worker (2026-12-01): polls kikoeru's AI-lyric queue, answers each task with a Chinese LRC made
+     from three Japanese ASR models + LLM merge/translation through the gateway (:8080). Optional component: not in
+     tools/install_serving.py's AGENTS list, because it needs the private .local/ai-subtitles.json. Install, stop and
+     rollback: docs/ai-subtitles.md. SIGTERM puts the running task back to pending. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>com.local.kikoeru-subs</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@SERVING_ROOT@/.venv/bin/python</string>
+		<string>@SERVING_ROOT@/services/subtitles/worker.py</string>
+	</array>
+	<key>WorkingDirectory</key><string>@SERVING_ROOT@/services/subtitles</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>PYTHONUNBUFFERED</key><string>1</string>
+	</dict>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>60</integer>
+	<key>ExitTimeOut</key><integer>30</integer>
+	<key>ProcessType</key><string>Background</string>
+	<key>StandardOutPath</key><string>@SERVING_ROOT@/logs/ai-subtitles/worker.log</string>
+	<key>StandardErrorPath</key><string>@SERVING_ROOT@/logs/ai-subtitles/worker.log</string>
+</dict>
+</plist>

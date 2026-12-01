@@ -119,3 +119,5 @@ shared/common/**
 platform/llama-swap/conf.d/**
 platform/launchd/**
 platform/agent-bridge/local-worker/**
+services/subtitles/**
+docs/ai-subtitles.md
