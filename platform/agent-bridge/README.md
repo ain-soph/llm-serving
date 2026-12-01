@@ -56,6 +56,18 @@ daemon 副本与 Homebrew 版本号相同、内容一致，所以优先用它没
 - `cancel_collaboration`：先给 worker 发 SIGUSR2 让它中止进行中的调用（Codex 收到 MCP 取消后 `turn/interrupt`），最多等 35 s
   （`BRIDGE_COOPERATIVE_CANCEL_GRACE_MS`）让进程树自己退出，再按原来的方式收尾。客户端的 llm-collab MCP 进程重启后才有这一步；
   app-server 路径对新回合立即生效（worker、codex-bridge 每次从磁盘加载）。
+- `steer_collaboration`（2026-11-30 起，llm-collab `cab5d00` + fork `e392e63`）：任务正在跑 Codex 回合时插入纠正，Codex 在下一步读到、
+  同一回合继续（app-server `turn/steer`，rollout 里是同一 turn id 下的一条 user 消息）。链路：broker 写
+  `state/steer/<id>/req-*.json` → worker 以 rename 认领并调 codex-bridge 的 `codex-steer` → `turn/steer`；30 s 内无人认领则撤回、
+  不会迟到送达。没有进行中的回合、或进行中的是 Claude/agy 时明确报错；任务停下后用 `continue_collaboration`。
+- Codex token 计入 `usage` 和 `budget.maxTokens`（以前记 0）：取本回合内 `thread/tokenUsage/updated` 线程累计值的增长（resume 时重放的
+  旧累计不算），`tokens` = input（含 cached）+ output（含 reasoning），与 Claude 的 input + cache_creation + cache_read + output 同口径；
+  明细在回合 `metadata.usage`。agy 仍不报 token（0）。生产任务至今都没设 `maxTokens`；参考：真实 Codex 回合中位约 15 万、p90 约 120 万。
+- `verificationCommands` 匹配：Codex 报的命令都是 `/bin/zsh -lc '…'`，现在按 POSIX 引号规则去掉恰好一层 `<shell> -c|-lc` 包装后精确比较
+  （不做子串匹配），结果里 `command` 是配置的命令、`reportedCommand` 是原始包装。注意 llm-collab 本身不转发 `verificationCommands`
+  （`localFields`），所以只有直接调用 broker 的路径会产生 `verificationResults`。
+- 额度（llm-collab `team.mjs`）：读数失败时沿用上次成功读数（带各窗口重置时间，存于 `state/quota-<provider>.json`），窗口未重置前照旧参与
+  3% 门槛；全部窗口已过重置时间或从未读成功才算未知，未知时照旧放行但 `team_status` 给 `unknownReason`、wrapper 日志打 `Quota unknown`。
 - `bridge watchdog`（`codex-turn-watchdog`）只观察 rollout、发通知，不停任何回合；看委派回合时把 `CODEX_HOME` 指向 `state/codex`。
 
 ## 安装、检查、回滚
@@ -74,6 +86,9 @@ daemon 副本与 Homebrew 版本号相同、内容一致，所以优先用它没
 - 注册：Claude Code（user scope）、Codex（`$CODEX_HOME` 或 `~/.codex`）、Antigravity（`~/.gemini/config/mcp_config.json`），
   都通过各自的 CLI 写入，已指向 `<bridge>/mcp` 时不动。委派 Codex 的 `state/codex/config.toml` 由 Bridge 每次按白名单重写，
   不能也不应该在那里注册（否则委派回合会递归调用 llm-collab）。在委派会话里运行安装器时，继承来的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 若指向 bridge 目录内部会被忽略，改用 `<home>` 下的默认位置。`--no-register` 跳过注册，`--no-bridge` 跳过整个 bridge。
+- 回滚 2026-11-30 四项改进（额度沿用、Codex token、steer、验证命令匹配）：`pins.json` 恢复为 llm-collab
+  `b7db12892c59160fcd1a02eaa223e7f042a2aa6c`、local-agent-bridge `2a90c3fc517f96c9a059789c4bfc0e17898e7366`（备份
+  `.backup/platform/agent-bridge/pins.json.20261130-163858-collab-improve`），再跑安装器并重启客户端的 MCP 服务。
 - 回滚 Codex app-server 改动：把 `pins.json` 恢复为 llm-collab `1efbb387ffbd8691901c5396ea8eb83f68be5b82`、
   local-agent-bridge `956654add4deb76ebc0de462836239f94e3e5c1a`（即回到 `codex exec`），再跑安装器并重启客户端的 MCP 服务。
 - 回滚：被替换的文件先备份到 `~/llm-serving/.backup/llm-serving/platform/agent-bridge/<文件名>.<时间>-install-agents`。

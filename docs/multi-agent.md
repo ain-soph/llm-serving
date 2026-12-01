@@ -58,11 +58,12 @@
 | 旧 wrapper 的行为 | 现在由谁提供 |
 | --- | --- |
 | 策略文本：协调者顺序、3% 交接、VOTE、GPU 行、Permissions 行、Roles 行 | llm-collab `src/server.mjs`，文字相同（`fullControl` 开时带 Permissions 行）；2026-11-21 起另加等待行和上下文行 |
+| （新增，2026-11-30）运行中 Codex 回合的纠正：`steer_collaboration`（`turn/steer`，不取消重来）；Codex token 计入 `usage`/`budget.maxTokens`；验证命令匹配先去掉 `/bin/zsh -lc '…'` 包装 | fork `src/collaboration-bridge.mjs`、`scripts/collaboration-worker.mjs`、`src/codex-bridge.mjs`；llm-collab `src/server.mjs` 转发（细节见 bridge README） |
 | 委派回合完全控制（Claude/agy/Codex 去沙箱、去审批；Codex 自 2026-11-30 走 `codex app-server --stdio`，在 JSON-RPC 上改写 sandbox/approval）；`continue_collaboration` 升级为 implement/yolo | llm-collab `src/provider.mjs`、`src/server.mjs`；`llm-collab.json` 的 `fullControl`、`codexYolo`；app-server 适配器在 fork `src/codex-bridge.mjs`（细节见 bridge README） |
 | `workspace` 可为任意目录（`BRIDGE_WORKSPACE_ROOT=/`）、`taskBranch` 私有 checkout | llm-collab；`llm-collab.json` 的 `workspaceRoot: "/"` |
 | `AGY_MODEL` 作为 Antigravity 默认路由 | llm-collab `src/server.mjs`；值在 `llm-collab.env` |
 | `ANTHROPIC_MODEL`、`CLAUDE_CODE_EFFORT_LEVEL`、`BRIDGE_CODEX_MODEL`、`BRIDGE_CODEX_REASONING_EFFORT` | fork（模型策略、`prepare-codex-home`）；llm-collab 原样传递环境；值在 `llm-collab.env` |
-| 配额、交接、投票（`team.mjs`）；投票/交接/状态四个本地工具 | llm-collab `src/team.mjs`（配额收集器从 fork 动态加载） |
+| 配额、交接、投票（`team.mjs`）；投票/交接/状态四个本地工具 | llm-collab `src/team.mjs`（配额收集器从 fork 动态加载）；2026-11-30 起读数失败时沿用上次成功读数直到该窗口重置（`team_status` 的 `source: last-reading`），未知时标 `unknownReason` |
 | `BRIDGE_LLM_COLLAB_CODEX`：Gatekeeper 卡住时改用 daemon 的 Codex 副本 | `codex-select`（`llm-collab.json` 的 `providers.codex`），每次启动时自动检测 |
 | provider 写死 `/opt/homebrew/bin/{claude,agy,codex}`；`PATH` 写死 | 启动器设固定 `PATH`（Homebrew、`~/.local/bin`、系统目录），provider 按名字查找 |
 | 私有 Node（`runtime/node`） | 启动器优先用它，否则用安装时的 node 或 Homebrew `node`（`Brewfile`） |
