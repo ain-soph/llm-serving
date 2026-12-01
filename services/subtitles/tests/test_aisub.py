@@ -50,6 +50,19 @@ class Filters(unittest.TestCase):
         self.assertEqual(len(T.build_units(a, b, [], gap_mode="both")), 2)
 
 
+class Merge(unittest.TestCase):
+    def test_echoed_time_removed(self):
+        from aisub.merge import merge_units
+
+        class Fake:
+            def complete(self, messages, **kw):
+                return "```\n[1] 12.0-13.5 淫語、エッチな言葉\n[2]\n```"
+        u = T.build_units([(12.0, 13.5, "棟語、エッチな言葉")], [], [], gap_mode="none")
+        u.append(T.Unit(20.0, 21.0, "", origin="BC"))
+        self.assertEqual(merge_units(Fake(), u, [], [], log=lambda m: None), [])
+        self.assertEqual([x.text for x in u], ["淫語、エッチな言葉", ""])
+
+
 class Numbered(unittest.TestCase):
     def test_fence(self):
         out = "好的\n```text\n[1] 你好\n[2] 嗯\n继续\n```\n"

@@ -2,6 +2,8 @@
 textproc.build_units); the model only returns text per line number."""
 from __future__ import annotations
 
+import re
+
 from .llm import LLMError, parse_numbered
 from .textproc import collapse_loops, content
 
@@ -20,6 +22,11 @@ C = 参考 2（Qwen）：准确度与 B 相近，较少编造，时间戳不太�
 4. 不翻译、不加解释、不加括号注释；A 里的亲吻声、喘息等拟声词照原样保留。
 5. B 里重复循环、与上下文无关的句子是幻觉，忽略。
 6. 全部输出放进一个代码块。"""
+
+
+# the model sometimes copies the "start-end " prefix of the A lines into its answer (1,168 of 1,453 eval lines);
+# it is removed by code (the evaluated behaviour; the prompt was not changed)
+ECHO_TIME = re.compile(r"^\s*\d+(?:\.\d+)?\s*[-–~]\s*\d+(?:\.\d+)?\s*")
 
 
 def _fmt_ref(cues):
@@ -75,7 +82,7 @@ def merge_units(chat, units, b_all, c_all, log=print, max_lines=40, ctx_lines=3,
             log(f"merge chunk {ci} attempt {att + 1}: {len(set(range(1, len(idx) + 1)) & set(d))}/{len(idx)} numbers")
         for k, i in enumerate(idx, 1):
             u = units[i]
-            t = (got or {}).get(k, "").strip()
+            t = ECHO_TIME.sub("", (got or {}).get(k, "")).strip()
             if u.a:
                 # a primary line is never deleted: an empty or wildly longer answer falls back to the primary text
                 if not t or len(content(t)) > 3 * len(content(u.a)) + 12:
