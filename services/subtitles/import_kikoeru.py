@@ -36,10 +36,14 @@ def split_stem(stem):
 
 
 def same_track(folder, kik_path, rel):
-    """kikoeru's track path (relative to the folder it registered for the work, sometimes '../<folder>/...') names
-    the same file as <folder>/<rel> (rel without extension)."""
-    k = posixpath.normpath(posixpath.join(folder, os.path.splitext(kik_path)[0]))
-    return nfc(k) == nfc(posixpath.join(folder, rel))
+    """kikoeru's track path (relative to the folder it registered for the work, which can sit a few levels below the
+    RJ folder: '../<folder>/x.flac', '../../../<circle>/new/<folder>/x.flac') names the same file as <folder>/<rel>
+    (rel without extension)."""
+    k = posixpath.normpath(posixpath.join(folder, os.path.splitext(kik_path)[0])).split("/")
+    while k and k[0] == "..":
+        k.pop(0)
+    k, want = nfc("/".join(k)), nfc(posixpath.join(folder, rel))
+    return k == want or k.endswith("/" + want)
 
 
 def main():

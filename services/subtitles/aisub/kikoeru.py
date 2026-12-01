@@ -2,9 +2,10 @@
 translate.js at /lyric); every /api route except /api/auth/me and /api/health needs a JWT (Bearer)."""
 from __future__ import annotations
 
+import errno
 import json
 import os
-import errno
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -213,9 +214,15 @@ def _json(b):
 RJ = re.compile(r"(RJ|BJ|VJ)(\d{6,8})", re.I)
 
 
+def nfc(s):
+    return unicodedata.normalize("NFC", s)
+
+
 class WorkDirIndex:
     """RJ code -> work folders under the dlsite root (relative paths). kikoeru's API does not expose a work's
-    folder, so the worker finds it on the shared disk to name its outputs; rebuilt at most every `min_age` s."""
+    folder, so the worker finds it on the shared disk to name its outputs; rebuilt at most every `min_age` s.
+    Paths are kept in their on-disk form: the SMB mount of the Mac mini's HFS+ disk only opens the stored (NFD)
+    spelling, so names are compared in NFC but used as stored."""
 
     def __init__(self, root, cache_path, skip=("_asr",), max_depth=6, min_age=600, log=print):
         self.root, self.cache_path, self.skip, self.max_depth, self.min_age = root, cache_path, skip, max_depth, min_age
@@ -244,7 +251,7 @@ class WorkDirIndex:
                 hit = RJ.search(e.name)
                 if hit:
                     code = hit.group(1).upper() + hit.group(2)
-                    m.setdefault(code, []).append(unicodedata.normalize("NFC", r))
+                    m.setdefault(code, []).append(r)
                 if depth < self.max_depth:
                     walk(e.path, r, depth + 1)
         walk(self.root, "", 0)
@@ -255,13 +262,35 @@ class WorkDirIndex:
             os.replace(tmp, self.cache_path)
         self.log(f"work folder index: {len(m)} codes in {time.time() - t0:.0f} s")
 
-    def find(self, code, audio_path):
-        """Relative work folder whose <folder>/<audio_path> exists (the deepest such folder), or None."""
+    def resolve(self, rel):
+        """On-disk spelling of a root-relative path (lexically normalised; '..' allowed inside), or None."""
+        rel = posixpath.normpath(rel)
+        if rel.startswith("..") or rel.startswith("/"):
+            return None
+        for cand in (rel, unicodedata.normalize("NFD", rel)):
+            if os.path.exists(os.path.join(self.root, cand)):
+                return cand
+        cur = ""
+        for comp in rel.split("/"):     # mixed spellings: match each component by its NFC form
+            try:
+                names = os.listdir(os.path.join(self.root, cur) if cur else self.root)
+            except OSError:
+                return None
+            hit = next((n for n in names if nfc(n) == nfc(comp)), None)
+            if hit is None:
+                return None
+            cur = f"{cur}/{hit}" if cur else hit
+        return cur
+
+    def locate(self, code, audio_path):
+        """Root-relative on-disk path of a work's audio file (kikoeru's audio_path is relative to the folder kikoeru
+        registered for the work and may climb out of it: '../../../<circle>/new/<folder>/x.flac'), or None.
+        The deepest matching work folder wins."""
         for attempt in (0, 1):
-            cands = [d for d in self.map.get(code.upper(), [])
-                     if os.path.exists(os.path.join(self.root, d, audio_path))]
-            if cands:
-                return max(cands, key=len)
+            for d in sorted(self.map.get(code.upper(), []), key=len, reverse=True):
+                r = self.resolve(f"{d}/{audio_path}")
+                if r:
+                    return r
             if attempt == 0 and time.time() - self.built > self.min_age:
                 self.rebuild()
             else:

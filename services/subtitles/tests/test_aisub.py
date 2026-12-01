@@ -114,6 +114,9 @@ class Primary(unittest.TestCase):
             for k in ("ja_srt", "zh_srt", "json", "zh"):
                 self.assertTrue(os.path.exists(r["paths"][k]))
             self.assertTrue(P.is_done(d, "RJ01/a"))
+            import unicodedata
+            self.assertEqual(P.final_paths(d, "つばめ/バ"), P.final_paths(d, unicodedata.normalize("NFD", "つばめ/バ")))
+            self.assertTrue(P.final_paths(d, "バ")["zh"].endswith(unicodedata.normalize("NFD", "バ") + ".zh.lrc"))
 
     def test_unavailable_propagates(self):
         from aisub.llm import Unavailable
@@ -132,6 +135,8 @@ class Import(unittest.TestCase):
         self.assertEqual((code, folder, rel), ("RJ01240272", "[x][RJ01240272]作品", "#1.倉庫で…"))
         self.assertTrue(same_track(folder, "../[x][RJ01240272]作品/#1.倉庫で….flac", rel))
         self.assertTrue(same_track(folder, "#1.倉庫で….wav", rel))
+        self.assertTrue(same_track(folder, "../../../c/new/[x][RJ01240272]作品/#1.倉庫で….flac", rel))
+        self.assertFalse(same_track(folder, "../../../c/new/[y][RJ01240272]別/#1.倉庫で….flac", rel))
         self.assertFalse(same_track(folder, "mp3/#1.倉庫で….mp3", rel))
 
 

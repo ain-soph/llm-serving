@@ -29,6 +29,8 @@
   - `.ja.json`：haas 原文（每行起止时间和文本）及处理信息；
   - `.zh.lrc`：交给 kikoeru 的格式，由同一批行生成；**最后写，作为完成标记**。
   原始 ASR → `<out_root>/<模型>/<同一路径>.srt`。所有文件先写临时名再 rename。
+  路径一律写成 NFD：音频库在 Mac mini 的 HFS+ 盘上（文件名按 NFD 存），Studio 上的 SMB 挂载只认这种写法（NFC 写法打不开），
+  批量（路径来自 mini）和 worker（路径来自 kikoeru）也因此指向同一个文件。
 - `aisub/asr.py`：`/v1/audio/transcriptions` 客户端（16 kHz 单声道 FLAC，language=ja，srt）。
 - `aisub/llm.py`：OpenAI 兼容客户端 + 编号行协议。`Unavailable`：llama-swap 暂停（503 “all inference is paused”）或连不上时抛出，
   调用方不降级（不会因为网关暂停交出未翻译的字幕），任务稍后重做。
@@ -66,6 +68,9 @@ LRC 没有结束时间，而 `parseLrc` 会删掉空文本行：上一句会一�
 - 停止（SIGTERM / `launchctl bootout`）：正在做的任务立即 `redo` 回到“待处理”。崩溃时 `state.json` 保留，下次启动接着做这个任务；
   启动时还会把本 worker 名下、`state.json` 没记的“转写中”任务放回待处理。`redo` / `finish` 时 kikoeru 连不上，就在循环里重试。
   所以 kikoeru 的任务不会一直卡在“转写中”。
+- kikoeru 在内网（经 SWAG 反代到 mini）。macOS 的“本地网络”隐私限制会让没有授权的 Homebrew Python 连不上局域网地址
+  （EHOSTUNREACH），`/usr/bin/curl` 不受限：客户端遇到这个错误就改用 curl 发请求（JWT 和登录请求体经 0600 临时文件传给 curl，不进命令行）。
+  kikoeru 给出的 audio_path 是相对它登记的作品目录的，有时是 `../../../<社团>/new/<作品>/x.flac`，worker 按磁盘上的实际路径换算。
 - 日志 `logs/ai-subtitles/worker.log`；LLM 回复缓存 `logs/ai-subtitles/llm_cache.jsonl`（崩溃续做时已完成的块不再计算）。
 
 ## 安装 / 停止 / 回滚（Mac Studio，LaunchAgent `com.local.kikoeru-subs`）

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import unicodedata
 from dataclasses import asdict
 
 from . import textproc as T
@@ -40,13 +41,20 @@ def atomic_write(path, data: str):
     os.replace(tmp, path)
 
 
+def _disk(rel_stem):
+    """Output paths are always spelled in NFD: the library lives on the Mac mini's HFS+ disk (names stored in NFD),
+    its SMB mount opens only that spelling, and batch (stems from the mini) and worker (stems from kikoeru) must
+    name the same file."""
+    return unicodedata.normalize("NFD", rel_stem)
+
+
 def final_paths(out_root, rel_stem):
-    base = os.path.join(out_root, "final", rel_stem)
+    base = os.path.join(out_root, "final", _disk(rel_stem))
     return {"ja_srt": base + ".ja.srt", "zh_srt": base + ".zh.srt", "json": base + ".ja.json", "zh": base + ".zh.lrc"}
 
 
 def raw_path(out_root, model, rel_stem):
-    return os.path.join(out_root, model, rel_stem + ".srt")
+    return os.path.join(out_root, model, _disk(rel_stem) + ".srt")
 
 
 def japanese_units(srts, audio_end=None, chat=None, mode="primary", gap_mode="both", log=print):

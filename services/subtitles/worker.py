@@ -31,7 +31,6 @@ import sys
 import tempfile
 import time
 import traceback
-import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aisub import pipeline as P  # noqa: E402
@@ -159,11 +158,11 @@ class Worker:
         """Audio path relative to the dlsite root, without extension (falls back to _kikoeru/<code>/...)."""
         code = id_to_code(task["work_id"])
         ap = task["audio_path"].lstrip("/")
-        d = self.index.find(code, ap)
-        # kikoeru's audio_path can climb out of the folder it registered ('../<folder>/x.flac'): normalise, so the
-        # outputs land where the batch writes them
-        rel = os.path.normpath(f"{d}/{ap}") if d else f"_kikoeru/{code}/{ap}"
-        return unicodedata.normalize("NFC", os.path.splitext(rel)[0]), d is not None
+        rel = self.index.locate(code, ap)    # on-disk spelling, so the outputs land where the batch writes them
+        if rel:
+            return os.path.splitext(rel)[0], True
+        safe = "/".join(c for c in ap.split("/") if c not in ("", ".", ".."))
+        return os.path.splitext(f"_kikoeru/{code}/{safe}")[0], False
 
     # ------------------------------------------------------------------ one task
     def handle(self, t):
