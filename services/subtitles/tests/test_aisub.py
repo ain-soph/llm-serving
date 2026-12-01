@@ -140,5 +140,36 @@ class Import(unittest.TestCase):
         self.assertFalse(same_track(folder, "mp3/#1.倉庫で….mp3", rel))
 
 
+class Auth(unittest.TestCase):
+    """A wrong or missing gateway API key (HTTP 401) is a deployment problem: Unavailable (task back to pending), never
+    a failed task or a degraded translation."""
+    def test_401_is_unavailable(self):
+        import http.server
+        import tempfile
+        import threading
+        from aisub.asr import transcribe
+        from aisub.llm import Chat, Unavailable
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(401); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            with self.assertRaises(Unavailable):
+                Chat(url, "m", retries=1, log=lambda m: None).complete([{"role": "user", "content": "x"}])
+            with tempfile.NamedTemporaryFile(suffix=".flac") as f:
+                f.write(b"0" * 100); f.flush()
+                with self.assertRaises(Unavailable):
+                    transcribe(url, "m", f.name, log=lambda m: None)
+        finally:
+            srv.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

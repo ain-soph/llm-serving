@@ -81,9 +81,9 @@ class Chat:
                 return text
             except urllib.error.HTTPError as e:
                 msg = f"HTTP {e.code}: {' '.join(e.read().decode(errors='replace').split())[:300]}"
-                if e.code == 503 and "paused" in msg:
-                    raise Unavailable(msg)
-                if e.code in (400, 401, 403, 404, 413, 422):
+                if (e.code == 503 and "paused" in msg) or e.code in (401, 403):
+                    raise Unavailable(msg)     # paused, or a wrong/missing API key: a deployment problem, not the task's
+                if e.code in (400, 404, 413, 422):
                     raise LLMError(msg)
                 down = e.code in (502, 503, 504)
             except Exception as e:     # connection refused while a model swaps / llama-swap restarts, timeouts

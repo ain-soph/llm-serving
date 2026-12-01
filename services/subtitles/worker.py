@@ -71,6 +71,8 @@ class Worker:
         self.load_credentials()
         key = open(cfg["api_key_file"]).read().strip() if os.path.exists(cfg["api_key_file"]) else None
         self.api_key = key
+        if not key and not cfg.get("endpoints"):
+            log(f"warning: no gateway API key ({cfg['api_key_file']} missing); model requests will get 401 and wait")
         self.chat = Chat(self.endpoint(cfg["llm_model"]), cfg["llm_model"], api_key=key, log=log,
                          cache_path=os.path.join(cfg["state_dir"], "llm_cache.jsonl"))
         self.index = WorkDirIndex(cfg["dlsite_root"], os.path.join(cfg["state_dir"], "workdirs.json"), log=log)

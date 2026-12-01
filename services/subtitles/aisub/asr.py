@@ -136,6 +136,12 @@ def transcribe(base_url, model, flac_path, api_key=None, attempts=3, log=print):
             return write_srt(parse_srt(srt)), note
         except Unavailable:
             raise
+        except HTTPFail as e:
+            if e.code in (401, 403):   # wrong or missing API key: retrying cannot help and the task is not at fault
+                raise Unavailable(f"asr {model}: HTTP {e.code} {e.body[:200]}")
+            err, down = e, e.code in (502, 503, 504)
+            log(f"asr {model} attempt {att}/{attempts}: {' '.join(repr(e).split())[:300]}")
+            time.sleep(min(300, 20 * att * att))
         except Exception as e:     # model swap, gateway restart, timeouts
             err = e
             down = isinstance(e, OSError) or (isinstance(e, HTTPFail) and e.code in (502, 503, 504))
