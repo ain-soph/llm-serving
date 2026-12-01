@@ -178,6 +178,13 @@
 !/services/text/strata/configs/strata-uncensored-c262k-p2-compact.json.in
 !/services/tts/
 /services/tts/*
+!/services/tts/finetune/
+/services/tts/finetune/*
+!/services/tts/finetune/scripts/
+/services/tts/finetune/scripts/*
+!/services/tts/finetune/scripts/build_manifest.py
+!/services/tts/finetune/scripts/qwen3tts/
+!/services/tts/finetune/scripts/voxcpm2/
 !/services/tts/save_q8.py
 !/services/tts/server.py
 !/services/video/
