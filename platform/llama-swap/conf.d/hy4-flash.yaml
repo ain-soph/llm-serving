@@ -17,11 +17,13 @@
 # minimax-h3-image-pe): idle Hy4 leaves after 10 min so flashnext-prefetch can warm Flash-Next's pages again.
 # Requests: reasoning_effort high (default) / no_think through chat_template_kwargs; logprobs and logit_bias -> 400.
 # See reports/hy4-flash.md, services/text/hy4-flash/redeploy-20261123/.
+# Weights archived 2026-11-30 to mac:/Volumes/SSD/model-archive/hy4-flash (manifest ~/models/hy4-flash.archive); archive-restore copies them back on demand when >100 GiB stays free, else answers 503.
 models:
   "hy4-flash":
     name: "Tencent Hy4-Flash"
-    description: "Hy4-Flash SQ-64 on Strata Metal, 131072 ctx, DFly2, text + images; on demand, swaps with Flash-Next"
+    description: "Hy4-Flash SQ-64 on Strata Metal, 131072 ctx, DFly2, text + images; on demand, swaps with Flash-Next (weights archived, restored on demand)"
     cmd: >
+      ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model hy4-flash --
       ${env.LLM_SERVING}/.venv/bin/python ${env.HY4_RELEASE}/terminal/serve/server.py
       --engine strata --config ${env.LLM_SERVING}/services/text/hy4-flash/configs/hy4-flash-sq64-c128k.json
       --host 127.0.0.1 --port ${PORT}
