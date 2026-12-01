@@ -51,6 +51,18 @@ def write_srt(cues) -> str:
     return "".join(f"{i}\n{fmt_srt_ts(s)} --> {fmt_srt_ts(e)}\n{t}\n\n" for i, (s, e, t) in enumerate(cues, 1))
 
 
+def check_srt(text: str, expect) -> list[str]:
+    """write_srt output parses back to expect=[(start, end, text)] (times to the millisecond)."""
+    got = parse_srt(text)
+    if len(got) != len(expect):
+        return [f"srt: {len(got)} cues, expected {len(expect)}"]
+    errs = []
+    for k, ((s, e, t), (s2, e2, t2)) in enumerate(zip(got, expect), 1):
+        if abs(s - s2) > 0.0011 or abs(e - max(s2, e2)) > 0.0011 or t != " ".join(t2.split()):
+            errs.append(f"srt cue {k} differs")
+    return errs
+
+
 # ----------------------------------------------------------------------------------------------------------- LRC
 def lrc_ts(x: float) -> str:
     """[mm:ss.xx] with hundredths (kikoeru's parser reads the fraction as hundredths); minutes are not wrapped into
@@ -64,21 +76,34 @@ def lrc_ts(x: float) -> str:
 LRC_LINE = re.compile(r"^\[(\d+):(\d{2})\.(\d{2})\](.*)$")
 
 
-def write_lrc(lines, tags=None, end_gap=1.0) -> str:
-    """lines: [(start, end, text)] sorted. A blank time line closes a line when the next starts > end_gap s later."""
-    out = [f"[{k}:{v}]" for k, v in (tags or {}).items()]
+GAP_MARK = "…"
+
+
+def lrc_entries(lines, end_gap=2.0):
+    """[(start, end, text)] sorted -> LRC entries [(time, text)]. LRC has no end times and kikoeru's parseLrc drops
+    empty lines, so a line would stay on screen until the next one (through long breathing or silence); where the
+    gap from a line's end to the next start is >= end_gap s (and after the last line) a GAP_MARK line is added at the
+    end time, like the "..." kikoeru shows in SRT gaps."""
+    out = []
     for i, (s, e, t) in enumerate(lines):
-        out.append(lrc_ts(s) + t)
+        out.append((s, t))
         nxt = lines[i + 1][0] if i + 1 < len(lines) else None
-        if e > s and (nxt is None or nxt - e > end_gap):
-            out.append(lrc_ts(e))
+        if e > s and (nxt is None or nxt - e >= end_gap):
+            out.append((e, GAP_MARK))
+    return out
+
+
+def write_lrc(lines, tags=None, end_gap=2.0) -> str:
+    """lines: [(start, end, text)] sorted -> LRC text ([mm:ss.xx] tags, gap marks from lrc_entries)."""
+    out = [f"[{k}:{v}]" for k, v in (tags or {}).items()]
+    out += [lrc_ts(x) + t for x, t in lrc_entries(lines, end_gap)]
     return "\n".join(out) + "\n"
 
 
 def check_lrc(text: str, expect=None) -> list[str]:
     """Validate an LRC written by write_lrc: every time tag well formed (seconds < 60, two-digit hundredths), times
-    non-decreasing, no empty text line except the end markers; with expect=[(start, end, text)], the text lines must
-    equal it one to one and each time must round-trip to its start (minute carry)."""
+    non-decreasing, no empty text line; with expect=[(start, end, text)], the lines must equal lrc_entries(expect)
+    one to one (gap marks included) and each time must round-trip (minute carry)."""
     errs, prev, got = [], -1.0, []
     for ln, line in enumerate(text.splitlines(), 1):
         if re.match(r"^\[[a-z]+:", line):
@@ -94,13 +119,15 @@ def check_lrc(text: str, expect=None) -> list[str]:
         if x + 1e-9 < prev:
             errs.append(f"line {ln}: time goes back ({x:.2f} < {prev:.2f})")
         prev = x
-        if t.strip():
-            got.append((x, t))
+        if not t.strip():
+            errs.append(f"line {ln}: empty text")
+        got.append((x, t))
     if expect is not None:
-        if len(got) != len(expect):
-            errs.append(f"{len(got)} text lines, expected {len(expect)}")
+        want = lrc_entries(expect)
+        if len(got) != len(want):
+            errs.append(f"{len(got)} text lines, expected {len(want)}")
         else:
-            for k, ((x, t), (s, _e, et)) in enumerate(zip(got, expect)):
+            for k, ((x, t), (s, et)) in enumerate(zip(got, want)):
                 if abs(x - round(s * 100) / 100) > 0.006:
                     errs.append(f"text line {k + 1}: time {x:.2f} != {s:.3f}")
                 if t != et:
@@ -204,6 +231,22 @@ def filter_qwen(cues, audio_end=None) -> Filtered:
             out.dropped.append((c, "repetition loop"))
         else:
             out.kept.append((s, e, collapse_loops(t)))
+    return out
+
+
+def clean_cues(cues, min_len=0.5, max_len=1.0):
+    """Primary-only output (haas lines as they are): drop cues without any letter, kana, kanji or digit (punctuation,
+    stray symbols); give a zero-length cue a short duration (up to max_len, never past the next cue's start, at least
+    min_len when the next cue starts later); keep starts strictly increasing so the LRC stays monotonic."""
+    cs = [(s, e, " ".join(t.split())) for s, e, t in cues if re.search(r"\w", t)]
+    out = []
+    for i, (s, e, t) in enumerate(cs):
+        if out and s < out[-1][0] + 0.01:
+            s = out[-1][0] + 0.01
+        if e <= s:
+            nxt = cs[i + 1][0] if i + 1 < len(cs) else s + max_len
+            e = s + max(min_len, min(max_len, nxt - s))
+        out.append((s, e, t))
     return out
 
 

@@ -1,19 +1,23 @@
 """kikoeru AI-subtitle worker: takes AI-lyric tasks from kikoeru and answers each with a Chinese LRC.
 
-Per task: download the audio (task API), make a 16 kHz mono FLAC, transcribe it with the three Japanese ASR models of
-the gateway (haas-ja-v1.0, whisper-large-v3, qwen3-asr-1.7b), merge the three into one Japanese line list and translate
-it with the LLM (aisub.pipeline), write the raw SRTs and the final .ja.lrc / .zh.lrc / .ja.json under out_root, and
-finish the task with the Chinese LRC. A track whose final .zh.lrc already exists (a batch run, an earlier task) is
+Per task: download the audio (task API), make a 16 kHz mono FLAC, transcribe it with haas-ja-v1.0 through the gateway
+(mode "primary", the default; mode "merge" also runs whisper-large-v3 and qwen3-asr-1.7b and merges the three with the
+LLM), translate the Japanese lines with the LLM (aisub.pipeline), write the raw SRT(s) and the final .ja.srt / .zh.srt /
+.ja.json / .zh.lrc under out_root, and finish the task with the Chinese LRC. A track whose final .zh.lrc already exists (a batch run, an earlier task) is
 answered from that file without any model call; existing raw SRTs are reused.
 
 Never leaves a task in "transcribing": a failure after retries finishes it as failed (kikoeru shows it as error; the
 user can retry it); SIGTERM puts the running task back to pending (redo) and exits; a crash leaves state.json, and the
-next start resumes that task. Idle: polls acquire every `poll_s` seconds.
+next start resumes that task; at start, tasks this worker name holds in "transcribing" that state.json does not name
+are put back to pending. While the gateway is unavailable (gpu-lock holders pause llama-swap; restarts) no task is
+taken, and a task that runs into it goes back to pending instead of being finished with degraded text.
+Idle: polls acquire every `poll_s` seconds.
 
 Config (JSON, path in $AISUB_CONFIG, default <repo>/.local/ai-subtitles.json):
   kikoeru_url, credentials_cmd (argv printing KIKOERU_USER= / KIKOERU_PASS= lines), prompt_cmd (argv printing the
   translation prompt), out_root, dlsite_root, api_base, api_key_file, llm_model, worker_name, state_dir, poll_s,
-  mode ("merge" | "primary"), endpoints ({model: base URL} overrides, for tests)
+  mode ("primary" | "merge"), endpoints ({model: base URL} overrides, for tests), task_attempts,
+  wait_gpu_lock (default true: no new task while <repo>/.locks/holders has a share, i.e. llama-swap is paused)
 Usage: worker.py [--once] [--abandon]"""
 from __future__ import annotations
 
@@ -31,12 +35,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aisub import pipeline as P  # noqa: E402
 from aisub.asr import duration, to_flac16k, transcribe  # noqa: E402
 from aisub.kikoeru import Client, KikoeruError, WorkDirIndex, id_to_code  # noqa: E402
-from aisub.llm import Chat  # noqa: E402
+from aisub.llm import Chat, Unavailable  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULTS = {"api_base": "http://127.0.0.1:8080", "api_key_file": os.path.join(REPO, "platform/llama-swap/.api_key"),
             "llm_model": "qwen3.8-flash-next-uncensored", "worker_name": "studio-aisub", "poll_s": 45,
-            "state_dir": os.path.join(REPO, "logs/ai-subtitles"), "mode": "merge", "task_attempts": 3}
+            "state_dir": os.path.join(REPO, "logs/ai-subtitles"), "mode": "primary", "task_attempts": 3,
+            "wait_gpu_lock": True, "gpu_lock_dir": os.path.join(REPO, ".locks")}
 
 
 def log(msg):
@@ -66,6 +71,8 @@ class Worker:
         self.index = WorkDirIndex(cfg["dlsite_root"], os.path.join(cfg["state_dir"], "workdirs.json"), log=log)
         self.current = None
         self.stopping = False
+        self.redo_later = []        # task ids whose redo / finish failed (kikoeru unreachable): retried in the loop
+        self.backoff_until = 0.0    # after a gateway outage: no new task before this time
 
     # ------------------------------------------------------------------ helpers
     def load_credentials(self):
@@ -99,6 +106,30 @@ class Worker:
             log(f"prompt source unavailable ({e}); using the cached copy")
         return open(self.prompt_cache, encoding="utf-8").read()
 
+    def gateway_paused(self):
+        """True while gpu-lock has holders: gpu-lock pauses llama-swap for the first holder and resumes it after the
+        last one, and a paused llama-swap answers every inference request with 503."""
+        if not self.cfg["wait_gpu_lock"]:
+            return False
+        try:
+            return any(not f.startswith(".") for f in os.listdir(os.path.join(self.cfg["gpu_lock_dir"], "holders")))
+        except OSError:
+            return False
+
+    def sweep(self):
+        """Tasks this worker name holds in TRANSCRIBING that state.json does not name (a lost state dir, a crash
+        before the state was written) go back to pending, so nothing stays in "transcribing"."""
+        keep = None
+        if os.path.exists(self.state_path):
+            keep = int(json.load(open(self.state_path))["id"])
+        try:
+            for t in self.k.tasks(status=(2,)):
+                if t.get("worker_name") == self.cfg["worker_name"] and int(t["id"]) != keep:
+                    self.k.redo(t["id"])
+                    log(f"task {t['id']}: left in transcribing by an earlier run, back to pending")
+        except Exception as e:
+            log(f"sweep failed: {e}")
+
     def save_state(self, st):
         if st is None:
             if os.path.exists(self.state_path):
@@ -130,8 +161,8 @@ class Worker:
     def handle(self, t):
         cfg = self.cfg
         info = self.k.task(t["id"], t["secret"])
-        if not info:
-            raise RuntimeError("task vanished")
+        if not info:   # reset or deleted by the user meanwhile (the secret no longer matches)
+            raise KikoeruError(404, "task vanished")
         stem, on_disk = self.rel_stem(info)
         out = cfg["out_root"]
         final = P.final_paths(out, stem)
@@ -147,18 +178,19 @@ class Worker:
             to_flac16k(src, flac)
             dur = duration(flac)
             srts = {}
-            for i, m in enumerate(P.ASR_MODELS, 1):
+            models = P.models_for(cfg["mode"])
+            for i, m in enumerate(models, 1):
                 rp = P.raw_path(out, m, stem)
                 if os.path.exists(rp):
                     srts[m] = open(rp, encoding="utf-8").read()
                     continue
-                self.status(f"语音识别 {i}/3 {m}")
+                self.status(f"语音识别 {i}/{len(models)} {m}" if len(models) > 1 else "语音识别")
                 srt, note = transcribe(self.endpoint(m), m, flac, self.api_key, log=log)
                 if note:
                     log(f"{m}: {note}")
                 P.atomic_write(rp, srt)
                 srts[m] = srt
-            self.status("合并、翻译中")
+            self.status("合并、翻译中" if cfg["mode"] == "merge" else "翻译中")
             res = P.process(srts, rel_stem=stem, out_root=out, chat=self.chat, user_prompt=self.prompt(),
                             audio_end=dur, mode=cfg["mode"], log=lambda m: log(f"task {t['id']}: {m}"),
                             extra_meta={"source": "kikoeru", "task_id": t["id"], "work": id_to_code(info["work_id"]),
@@ -191,6 +223,17 @@ class Worker:
                 except Exception as e:
                     log(f"redo failed ({e}); state kept for the next start")
                 raise
+            except Unavailable as e:
+                # the gateway went away (paused for a gpu-lock holder, restarting): no result rather than a degraded
+                # one; the task waits in pending and is taken again once the gateway is back
+                log(f"task {t['id']}: gateway unavailable ({e}); back to pending")
+                self.backoff_until = time.time() + 300
+                try:
+                    self.k.redo(t["id"])
+                except Exception as e2:
+                    log(f"redo failed ({e2}); retried later")
+                    self.redo_later.append(t["id"])
+                break
             except KikoeruError as e:
                 if e.code == 404:   # task deleted or reset by the user meanwhile
                     log(f"task {t['id']}: gone ({e})")
@@ -199,22 +242,47 @@ class Worker:
             except Exception as e:
                 err = e
                 log(f"task {t['id']} attempt {att}: {traceback.format_exc(limit=3)}")
-            time.sleep(30 * att)
+            if att < self.cfg["task_attempts"]:
+                time.sleep(30 * att)
         else:
             log(f"task {t['id']}: failed: {err}")
             try:
                 self.k.finish(t["id"], t["secret"], False, "")
             except Exception as e:
-                log(f"finish(failed) error: {e}")
+                log(f"finish(failed) error: {e}; the task goes back to pending later")
+                self.redo_later.append(t["id"])
         self.current = None
         self.save_state(None)
 
     def loop(self, once=False):
+        self.sweep()
         if os.path.exists(self.state_path):
             t = json.load(open(self.state_path))
             log(f"resuming task {t['id']} from state.json")
             self.run_task(t)
+        said = False
         while not self.stopping:
+            for tid in list(self.redo_later):
+                try:
+                    self.k.redo(tid)
+                    self.redo_later.remove(tid)
+                    log(f"task {tid}: back to pending")
+                except Exception as e:
+                    log(f"redo of task {tid} failed again: {e}")
+            if self.gateway_paused() or time.time() < self.backoff_until:
+                if not said:
+                    log("gateway paused (gpu-lock holders) or just unavailable: not taking tasks")
+                    said = True
+                if once:
+                    return
+                for _ in range(int(self.cfg["poll_s"])):
+                    if self.stopping:
+                        return
+                    time.sleep(1)
+                continue
+            if said:
+                log("gateway back: taking tasks")
+                said = False
             try:
                 t = self.k.acquire(self.cfg["worker_name"])
             except Exception as e:

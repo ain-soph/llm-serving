@@ -14,6 +14,7 @@ import urllib.request
 import uuid
 import wave
 
+from .llm import Unavailable
 from .textproc import parse_srt, write_srt
 
 SR = 16000
@@ -26,8 +27,10 @@ class HTTPFail(Exception):
 
 
 def to_flac16k(src, dst):
-    subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", str(SR),
-                    "-sample_fmt", "s16", "-c:a", "flac", "-f", "flac", "-y", dst], check=True, capture_output=True)
+    r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", src, "-ac", "1", "-ar", str(SR),
+                        "-sample_fmt", "s16", "-c:a", "flac", "-f", "flac", "-y", dst], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"ffmpeg could not decode the audio (rc {r.returncode}): {' '.join(r.stderr.split())[:300]}")
 
 
 def duration(path):
@@ -54,7 +57,10 @@ def post(base_url, model, audio_bytes, fname, api_key=None, timeout=3600):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read().decode("utf-8")
     except urllib.error.HTTPError as e:
-        raise HTTPFail(e.code, " ".join(e.read().decode(errors="replace").split()))
+        body = " ".join(e.read().decode(errors="replace").split())
+        if e.code == 503 and "paused" in body:
+            raise Unavailable(f"HTTP 503: {body[:200]}")
+        raise HTTPFail(e.code, body)
 
 
 def _pcm(path):
@@ -95,6 +101,8 @@ def chunked(base_url, model, path, api_key=None):
             s = post(base_url, model, _wav(x[a:b]), "piece.wav", api_key)
             cues.extend((st + a / SR, en + a / SR, t) for st, en, t in parse_srt(s))
         except HTTPFail as e:
+            if e.code in (502, 503, 504):
+                raise Unavailable(str(e))
             if (b - a) / SR > 8.0 and "budget" in e.body:
                 mid = _quiet(x, a + (b - a) // 4, b - (b - a) // 4)
                 run(a, mid)
@@ -113,7 +121,7 @@ def chunked(base_url, model, path, api_key=None):
 
 def transcribe(base_url, model, flac_path, api_key=None, attempts=3, log=print):
     """Returns (srt text with empty cues removed, note)."""
-    err = None
+    err, down = None, False
     for att in range(1, attempts + 1):
         try:
             try:
@@ -126,8 +134,13 @@ def transcribe(base_url, model, flac_path, api_key=None, attempts=3, log=print):
                 srt, lost = chunked(base_url, model, flac_path, api_key)
                 note = f"chunked; lost {sum(b - a for a, b in lost):.1f} s" if lost else "chunked"
             return write_srt(parse_srt(srt)), note
-        except Exception as e:     # model swap, paused gateway, timeouts
+        except Unavailable:
+            raise
+        except Exception as e:     # model swap, gateway restart, timeouts
             err = e
+            down = isinstance(e, OSError) or (isinstance(e, HTTPFail) and e.code in (502, 503, 504))
             log(f"asr {model} attempt {att}/{attempts}: {' '.join(repr(e).split())[:300]}")
             time.sleep(min(300, 20 * att * att))
+    if down:
+        raise Unavailable(f"asr {model}: {err}")
     raise RuntimeError(f"asr {model} failed: {err}")

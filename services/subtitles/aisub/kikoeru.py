@@ -41,7 +41,8 @@ class Client:
         self.log = log
 
     # ------------------------------------------------------------------ transport
-    def _req(self, method, path, body=None, query=None, auth=True, raw=False, retry_auth=True):
+    def _req(self, method, path, body=None, query=None, auth=True, sink=None, retry_auth=True):
+        """JSON answer; with sink=callable(response), the callable reads the body (inside the open connection)."""
         url = self.base + path + ("?" + urllib.parse.urlencode(query) if query else "")
         hdr = {}
         data = None
@@ -55,12 +56,12 @@ class Client:
         req = urllib.request.Request(url, data=data, headers=hdr, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return r if raw else _json(r.read())
+                return sink(r) if sink else _json(r.read())
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:500]
             if e.code == 401 and auth and retry_auth:
                 self.token = None
-                return self._req(method, path, body, query, auth, raw, retry_auth=False)
+                return self._req(method, path, body, query, auth, sink, retry_auth=False)
             try:
                 msg = json.loads(msg).get("error", msg)
             except Exception:
@@ -95,14 +96,21 @@ class Client:
                          {"id": str(task_id), "secret": secret, "worker_status": text[:250]}).get("success")
 
     def download(self, task_id, secret, dst):
-        r = self._req("GET", "/api/lyric/translate/download", query={"id": task_id, "secret": secret}, raw=True)
         tmp = dst + ".part"
-        with open(tmp, "wb") as f:
-            while True:
-                b = r.read(1 << 20)
-                if not b:
-                    break
-                f.write(b)
+
+        def save(r):
+            n = 0
+            with open(tmp, "wb") as f:
+                while True:
+                    b = r.read(1 << 20)
+                    if not b:
+                        break
+                    f.write(b)
+                    n += len(b)
+            return n
+        n = self._req("GET", "/api/lyric/translate/download", query={"id": task_id, "secret": secret}, sink=save)
+        if not n:
+            raise KikoeruError(502, "empty audio download")
         os.replace(tmp, dst)
         return dst
 

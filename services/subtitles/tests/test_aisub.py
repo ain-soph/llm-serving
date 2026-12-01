@@ -20,6 +20,9 @@ class LRC(unittest.TestCase):
         lines = [(0.0, 1.0, "あ"), (59.996, 61.2, "い"), (61.2, 70.0, "う"), (4000.123, 4001.0, "え")]
         text = T.write_lrc(lines, {"re": "x"})
         self.assertEqual(T.check_lrc(text, lines), [])
+        self.assertIn("[00:01.00]…", text)        # 1.0 -> 59.996: gap mark
+        self.assertNotIn("[01:01.20]…", text)     # no gap between い and う
+        self.assertTrue(T.check_lrc(text.replace("[00:01.00]…", "[00:01.00]"), lines))   # empty line refused
         bad = text.replace("[01:00.00]い", "[00:60.00]い")
         self.assertTrue(T.check_lrc(bad, lines))
         back = text.replace("[66:40.12]え", "[00:01.00]え")
@@ -83,6 +86,43 @@ class Numbered(unittest.TestCase):
         zh, failed = translate_lines(Fake(), "sys", [f"日{i}" for i in range(10)], log=lambda m: None, size=6)
         self.assertEqual(failed, [])
         self.assertEqual(zh, [f"中{i + 1}" for i in range(10)])
+
+
+class Primary(unittest.TestCase):
+    def test_clean_cues(self):
+        cues = [(1.0, 2.0, "。"), (3.0, 3.0, "ちゅ"), (3.0, 4.5, "ねえ"), (10.0, 9.0, "最後")]
+        self.assertEqual(T.clean_cues(cues), [(3.0, 3.5, "ちゅ"), (3.01, 4.5, "ねえ"), (10.0, 11.0, "最後")])
+
+    def test_primary_process(self):
+        import tempfile
+        from aisub import pipeline as P
+
+        class Fake:
+            def complete(self, messages, **kw):
+                p = messages[-1]["content"].split("需要翻译")[1].split("下文")[0]
+                return "```\n" + "\n".join(f"[{n}] 中{n}" for n in [int(x.split("]")[0]) for x in p.split("[")[1:]]) + "\n```"
+        srt = "1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n\n2\n00:00:05,000 --> 00:00:05,000\nちゅ\n\n3\n00:00:07,000 --> 00:00:08,000\n、\n"
+        with tempfile.TemporaryDirectory() as d:
+            r = P.process({P.PRIMARY: srt}, rel_stem="RJ01/a", out_root=d, chat=Fake(), user_prompt="翻译")
+            self.assertTrue(r["ok"])
+            self.assertEqual([u["ja"] for u in r["meta"]["units"]], ["こんにちは", "ちゅ"])
+            self.assertNotIn("zh", r["meta"]["units"][0])
+            self.assertIn("[00:05.00]中2", r["zh_lrc"])
+            # gap >= 2 s after line 1 (2.0 -> 5.0) and after the last line get a "…" line; no empty lines
+            self.assertEqual(r["zh_lrc"].splitlines()[1:], ["[00:01.00]中1", "[00:02.00]…", "[00:05.00]中2", "[00:06.00]…"])
+            self.assertEqual(T.parse_srt(r["zh_srt"]), [(1.0, 2.0, "中1"), (5.0, 6.0, "中2")])
+            for k in ("ja_srt", "zh_srt", "json", "zh"):
+                self.assertTrue(os.path.exists(r["paths"][k]))
+            self.assertTrue(P.is_done(d, "RJ01/a"))
+
+    def test_unavailable_propagates(self):
+        from aisub.llm import Unavailable
+
+        class Down:
+            def complete(self, messages, **kw):
+                raise Unavailable("HTTP 503: all inference is paused")
+        with self.assertRaises(Unavailable):
+            translate_lines(Down(), "sys", ["日"], log=lambda m: None)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,15 @@
-"""One track: three ASR SRTs -> merged Japanese lines -> Chinese lines -> .ja.lrc / .zh.lrc / .ja.json.
+"""One track: Japanese ASR SRT(s) -> Japanese lines -> Chinese lines -> .ja.srt / .zh.srt / .ja.json + .zh.lrc.
 
-Outputs go to <out_root>/final/<audio path relative to the dlsite root, without extension>.{ja.lrc,zh.lrc,ja.json};
+SRT is the archive format (end times, universal). The .zh.lrc, made from the same lines, is what kikoeru gets: its
+AI-lyric channel stores lyrics/<id>.lrc and only parses LRC; gaps >= 2 s get a "…" line (textproc.lrc_entries).
+
+mode 'primary' (default since 2026-12-01, user decision): only haas-ja-v1.0; its cues become the lines as they are
+(format conversion plus removal of empty / zero-length cues, textproc.clean_cues); the translation prompt itself
+corrects implausible recognitions. mode 'merge' (optional): three ASR transcripts merged by the LLM first; on the
+eval set it cut content CER only from 21.45 % to 20.89 % (docs/ai-subtitles.md), not worth two more ASR runs and
+an LLM pass per track.
+
+Outputs go to <out_root>/final/<audio path relative to the dlsite root, without extension>.{ja.srt,zh.srt,ja.json,zh.lrc};
 raw ASR SRTs to <out_root>/<model>/<same stem>.srt. Every file is written to a temporary name and renamed."""
 from __future__ import annotations
 
@@ -18,6 +27,11 @@ ASR_MODELS = (PRIMARY, REF_B, REF_C)
 VERSION = "aisub-1"
 
 
+def models_for(mode):
+    """ASR models a mode needs."""
+    return ASR_MODELS if mode == "merge" else (PRIMARY,)
+
+
 def atomic_write(path, data: str):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.tmp-{os.getpid()}"
@@ -28,32 +42,30 @@ def atomic_write(path, data: str):
 
 def final_paths(out_root, rel_stem):
     base = os.path.join(out_root, "final", rel_stem)
-    return {"ja": base + ".ja.lrc", "zh": base + ".zh.lrc", "json": base + ".ja.json"}
+    return {"ja_srt": base + ".ja.srt", "zh_srt": base + ".zh.srt", "json": base + ".ja.json", "zh": base + ".zh.lrc"}
 
 
 def raw_path(out_root, model, rel_stem):
     return os.path.join(out_root, model, rel_stem + ".srt")
 
 
-def japanese_units(srts, audio_end=None, chat=None, mode="merge", gap_mode="both", log=print):
-    """srts: {model: srt text}. mode 'merge' = LLM merge of the three, 'primary' = haas lines as they are."""
+def japanese_units(srts, audio_end=None, chat=None, mode="primary", gap_mode="both", log=print):
+    """srts: {model: srt text}. mode 'primary' = haas lines as they are, 'merge' = LLM merge of the three."""
     a = T.parse_srt(srts[PRIMARY])
+    if mode == "primary":
+        units = [T.Unit(s, e, t, text=t) for s, e, t in T.clean_cues(a)]
+        return units, {"dropped_b": [], "dropped_c": [], "problems": []}
     fb = T.filter_whisper(T.parse_srt(srts.get(REF_B, "")), audio_end)
     fc = T.filter_qwen(T.parse_srt(srts.get(REF_C, "")), audio_end)
     info = {"dropped_b": [[c[0], c[1], c[2], r] for c, r in fb.dropped],
             "dropped_c": [[c[0], c[1], c[2], r] for c, r in fc.dropped], "problems": []}
-    if mode == "primary":
-        units = T.build_units(a, fb.kept, fc.kept, gap_mode="none")
-        for u in units:
-            u.text = u.a
-    else:
-        units = T.build_units(a, fb.kept, fc.kept, gap_mode=gap_mode)
-        info["problems"] = merge_units(chat, units, fb.kept, fc.kept, log=log)
+    units = T.build_units(a, fb.kept, fc.kept, gap_mode=gap_mode)
+    info["problems"] = merge_units(chat, units, fb.kept, fc.kept, log=log)
     units = [u for u in units if u.text.strip()]
     return units, info
 
 
-def process(srts, *, rel_stem, out_root, chat, user_prompt, audio_end=None, mode="merge", gap_mode="both",
+def process(srts, *, rel_stem, out_root, chat, user_prompt, audio_end=None, mode="primary", gap_mode="both",
             log=print, write=True, extra_meta=None):
     """Returns a dict with the outputs and checks. Raises nothing for model failures: untranslated lines are kept
     with a marker and reported in result['failed']."""
@@ -70,37 +82,45 @@ def process(srts, *, rel_stem, out_root, chat, user_prompt, audio_end=None, mode
     lines_ja = [(u.start, u.end, u.text) for u in units]
     lines_zh = [(u.start, u.end, u.zh) for u in units]
     tags = {"re": VERSION}
-    ja_lrc = T.write_lrc(lines_ja, tags)
+    ja_srt = T.write_srt(lines_ja)
+    zh_srt = T.write_srt(lines_zh)
     zh_lrc = T.write_lrc(lines_zh, tags)
-    checks = {"ja": T.check_lrc(ja_lrc, lines_ja), "zh": T.check_lrc(zh_lrc, lines_zh),
+    checks = {"ja": T.check_srt(ja_srt, lines_ja), "zh": T.check_lrc(zh_lrc, lines_zh) + T.check_srt(zh_srt, lines_zh),
               "count_equal": len(lines_ja) == len(lines_zh),
               "empty_zh": sum(1 for z in zh if not z.strip())}
-    meta = {"version": VERSION, "mode": mode, "gap_mode": gap_mode, "audio_end": audio_end,
-            "lines": len(units), "added_lines": sum(1 for u in units if u.origin != "A"),
-            "failed_translation": failed, "merge_problems": info["problems"],
-            "seconds": {"merge": round(t1 - t0, 1), "translate": round(t2 - t1, 1)},
-            "dropped_whisper": info["dropped_b"], "dropped_qwen": info["dropped_c"],
-            "units": [{"start": round(u.start, 3), "end": round(u.end, 3), "origin": u.origin, "a": u.a,
-                       "b": [c[2] for c in u.refs_b], "c": [c[2] for c in u.refs_c], "ja": u.text, "zh": u.zh}
-                      for u in units]}
+    meta = {"version": VERSION, "mode": mode, "asr": list(models_for(mode)), "audio_end": audio_end,
+            "lines": len(units), "failed_translation": failed,
+            "seconds": {"merge": round(t1 - t0, 1), "translate": round(t2 - t1, 1)}}
+    if mode == "primary":
+        # the haas text only (the Japanese lines as they are; the translation lives in the .zh.lrc)
+        meta["units"] = [{"start": round(u.start, 3), "end": round(u.end, 3), "ja": u.text} for u in units]
+    else:
+        meta.update({"gap_mode": gap_mode, "added_lines": sum(1 for u in units if u.origin != "A"),
+                     "merge_problems": info["problems"],
+                     "dropped_whisper": info["dropped_b"], "dropped_qwen": info["dropped_c"],
+                     "units": [{"start": round(u.start, 3), "end": round(u.end, 3), "origin": u.origin, "a": u.a,
+                                "b": [c[2] for c in u.refs_b], "c": [c[2] for c in u.refs_c], "ja": u.text, "zh": u.zh}
+                               for u in units]})
     if extra_meta:
         meta.update(extra_meta)
     ok = not checks["ja"] and not checks["zh"] and checks["count_equal"] and not checks["empty_zh"]
-    res = {"ok": ok, "failed": failed, "checks": checks, "ja_lrc": ja_lrc, "zh_lrc": zh_lrc, "meta": meta,
+    res = {"ok": ok, "failed": failed, "checks": checks, "ja_srt": ja_srt, "zh_srt": zh_srt, "zh_lrc": zh_lrc, "meta": meta,
            "units": units}
     if write:
         p = final_paths(out_root, rel_stem)
         atomic_write(p["json"], json.dumps(meta, ensure_ascii=False, indent=1))
-        atomic_write(p["ja"], ja_lrc)
+        atomic_write(p["ja_srt"], ja_srt)
+        atomic_write(p["zh_srt"], zh_srt)
         atomic_write(p["zh"], zh_lrc)   # written last: its presence marks the track as done
         res["paths"] = p
     return res
 
 
 def is_done(out_root, rel_stem):
-    """A track is done when its .zh.lrc exists and passes the LRC checks."""
-    p = final_paths(out_root, rel_stem)["zh"]
-    if not os.path.exists(p):
+    """A track is done when its .zh.srt and .zh.lrc exist and the LRC passes the checks."""
+    fp = final_paths(out_root, rel_stem)
+    p = fp["zh"]
+    if not (os.path.exists(p) and os.path.exists(fp["zh_srt"])):
         return False
     try:
         with open(p, encoding="utf-8") as f:

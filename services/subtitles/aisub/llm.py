@@ -16,6 +16,12 @@ class LLMError(Exception):
     pass
 
 
+class Unavailable(Exception):
+    """The model service is down or paused (gpu-lock pauses llama-swap while agents hold the GPU, a server is gone).
+    Not an LLMError on purpose: callers that degrade on model errors must not degrade on this; the job is retried
+    later instead."""
+
+
 class Chat:
     def __init__(self, base_url, model, api_key=None, timeout=900, retries=6, cache_path=None, log=print,
                  thinking=False):
@@ -53,6 +59,7 @@ class Chat:
         if self.api_key:
             hdr["Authorization"] = f"Bearer {self.api_key}"
         delay = 10
+        down = False
         for attempt in range(1, self.retries + 1):
             t0 = time.time()
             try:
@@ -74,15 +81,19 @@ class Chat:
                 return text
             except urllib.error.HTTPError as e:
                 msg = f"HTTP {e.code}: {' '.join(e.read().decode(errors='replace').split())[:300]}"
+                if e.code == 503 and "paused" in msg:
+                    raise Unavailable(msg)
                 if e.code in (400, 401, 403, 404, 413, 422):
                     raise LLMError(msg)
-            except Exception as e:     # connection refused while a model swaps / llama-swap is paused, timeouts
+                down = e.code in (502, 503, 504)
+            except Exception as e:     # connection refused while a model swaps / llama-swap restarts, timeouts
                 msg = " ".join(repr(e).split())[:300]
+                down = True
             self.log(f"llm attempt {attempt}/{self.retries} failed: {msg}; retry in {delay} s")
             if attempt < self.retries:
                 time.sleep(delay)
                 delay = min(delay * 2, 300)
-        raise LLMError(msg)
+        raise (Unavailable if down else LLMError)(msg)
 
 
 FENCE = re.compile(r"```[^\n]*\n(.*?)(?:```|\Z)", re.S)
