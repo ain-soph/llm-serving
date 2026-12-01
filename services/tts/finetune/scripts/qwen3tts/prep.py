@@ -3,15 +3,16 @@
 
 The dataset is only read: each m4a (AAC LC, 48 kHz stereo) is decoded with ffmpeg's native AAC decoder (same pinned
 decoder as the eval harness), downmixed to mono (mean of L/R), resampled 48 -> 24 kHz with python-soxr VHQ (Homebrew ffmpeg has no soxr) and stored
-as float32 WAV under --cache. Codes come from the model's own speech tokenizer (Qwen3-TTS-Tokenizer-12Hz, 16 codebooks,
+as float32 WAV under --cache. --gain (g0 | gm6 | lufs23, see gain.py) is applied at 48 kHz before resampling. Codes come from the model's own speech tokenizer (Qwen3-TTS-Tokenizer-12Hz, 16 codebooks,
 12.5 frames/s).
 
-  prep.py --manifest train.jsonl --model-dir BASE_DIR --cache DIR --out train_codes.jsonl [--device cpu|mps] [--batch 8]
+  prep.py --manifest train.jsonl --model-dir BASE_DIR --cache DIR --out train_codes.jsonl [--device cpu|mps] [--batch 8] [--gain g0]
 Output rows: the manifest row + wav (cache path), n_frames, audio_codes [[16 ints] x n_frames]. Prints aggregates only.
 """
 import argparse
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -19,17 +20,21 @@ import numpy as np
 import soundfile as sf
 import soxr
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gain import GAINS, apply_gain  # noqa: E402
+
 SR = 24000
 
 
-def decode(path: str, src_sr: int = 48000, ffmpeg: str = "ffmpeg") -> np.ndarray:
+def decode(path: str, src_sr: int = 48000, ffmpeg: str = "ffmpeg", gain: str = "g0"):
     cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
     if path.endswith(".m4a"):
         cmd += ["-c:a", "aac"]
     cmd += ["-i", path, "-map", "0:a:0", "-ac", "1", "-f", "f32le", "pipe:1"]  # native 48 kHz, mono = mean(L, R)
     p = subprocess.run(cmd, capture_output=True, check=True)
     x = np.frombuffer(p.stdout, dtype="<f4").astype(np.float64)
-    return soxr.resample(x, src_sr, SR, quality="VHQ").astype(np.float32)
+    x, g = apply_gain(x, gain, src_sr)
+    return soxr.resample(x, src_sr, SR, quality="VHQ").astype(np.float32), g
 
 
 def main(argv=None):
@@ -40,6 +45,8 @@ def main(argv=None):
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--gain", choices=GAINS, default="g0",
+                    help="training-side input gain (gain.py); use a separate --cache per gain")
     a = ap.parse_args(argv)
 
     import torch
@@ -51,11 +58,11 @@ def main(argv=None):
     for r in rows:
         w = a.cache / f"{r['clip_id']}.wav"
         if not w.exists():
-            x = decode(r["audio"])
+            x, _ = decode(r["audio"], gain=a.gain)
             tmp = w.with_suffix(".tmp.wav")
             sf.write(tmp, x, SR, subtype="FLOAT")
             tmp.replace(w)
-        r["wav"] = str(w)
+        r["wav"], r["gain"] = str(w), a.gain
     t_dec = time.time() - t0
 
     tok = Qwen3TTSTokenizer.from_pretrained(str(a.model_dir / "speech_tokenizer"), device_map=a.device,
