@@ -64,8 +64,16 @@ daemon 副本与 Homebrew 版本号相同、内容一致，所以优先用它没
   旧累计不算），`tokens` = input（含 cached）+ output（含 reasoning），与 Claude 的 input + cache_creation + cache_read + output 同口径；
   明细在回合 `metadata.usage`。agy 仍不报 token（0）。生产任务至今都没设 `maxTokens`；参考：真实 Codex 回合中位约 15 万、p90 约 120 万。
 - `verificationCommands` 匹配：Codex 报的命令都是 `/bin/zsh -lc '…'`，现在按 POSIX 引号规则去掉恰好一层 `<shell> -c|-lc` 包装后精确比较
-  （不做子串匹配），结果里 `command` 是配置的命令、`reportedCommand` 是原始包装。注意 llm-collab 本身不转发 `verificationCommands`
-  （`localFields`），所以只有直接调用 broker 的路径会产生 `verificationResults`。
+  （不做子串匹配），结果里 `command` 是配置的命令、`reportedCommand` 是原始包装。
+- llm-collab 转发 `verificationCommands`/`verificationRole`（2026-11-30 起，llm-collab `6049e47`），**只限 work 模式**
+  （`start_collaboration` work，或对 work 任务 `continue_collaboration`；新列表替换旧列表，不传则沿用）。效果只是记录：回合里单独、
+  原样跑了列出的命令，`get_collaboration`（`detail: "full"`）的 `turns[].metadata.verificationResults` 就有一条；不阻塞、不收窄权限、
+  没跑也照常完成；work 模式 broker 不存 receipt（事件 `verification_receipt_skipped`/`mutable_work_mode`）。Codex、agy 的提示词不变，
+  Claude 的 work 合同把它们列为允许命令；agy 不采集结果；llm-collab 在任务里加一段说明，请原样单独执行。
+  review 模式直接报错不转发：broker 会对 Codex 扣下这些命令并写“不要运行”，对 agy 写“不要运行其他命令”，与完全控制冲突。
+  以 provider CLI（`codex`/`claude`/`antigravity`）或 bridge 入口开头的命令也在 llm-collab 直接拒绝（broker 会把该回合判为
+  capacity self-deadlock）。`verificationRole` 的命令来自仓库 `.agent-bridge/delivery-policy.json`，本机目前没有，等于空。
+  不传这两个字段时行为与以前完全一样。
 - 额度（llm-collab `team.mjs`）：读数失败时沿用上次成功读数（带各窗口重置时间，存于 `state/quota-<provider>.json`），窗口未重置前照旧参与
   3% 门槛；全部窗口已过重置时间或从未读成功才算未知，未知时照旧放行但 `team_status` 给 `unknownReason`、wrapper 日志打 `Quota unknown`。
 - `bridge watchdog`（`codex-turn-watchdog`）只观察 rollout、发通知，不停任何回合；看委派回合时把 `CODEX_HOME` 指向 `state/codex`。

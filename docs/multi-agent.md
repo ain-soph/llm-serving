@@ -58,7 +58,7 @@
 | 旧 wrapper 的行为 | 现在由谁提供 |
 | --- | --- |
 | 策略文本：协调者顺序、3% 交接、VOTE、GPU 行、Permissions 行、Roles 行 | llm-collab `src/server.mjs`，文字相同（`fullControl` 开时带 Permissions 行）；2026-11-21 起另加等待行和上下文行 |
-| （新增，2026-11-30）运行中 Codex 回合的纠正：`steer_collaboration`（`turn/steer`，不取消重来）；Codex token 计入 `usage`/`budget.maxTokens`；验证命令匹配先去掉 `/bin/zsh -lc '…'` 包装 | fork `src/collaboration-bridge.mjs`、`scripts/collaboration-worker.mjs`、`src/codex-bridge.mjs`；llm-collab `src/server.mjs` 转发（细节见 bridge README） |
+| （新增，2026-11-30）运行中 Codex 回合的纠正：`steer_collaboration`（`turn/steer`，不取消重来）；Codex token 计入 `usage`/`budget.maxTokens`；验证命令匹配先去掉 `/bin/zsh -lc '…'` 包装；llm-collab 在 work 模式转发 `verificationCommands`/`verificationRole`（只记录到 `turns[].metadata.verificationResults`，review 模式拒绝） | fork `src/collaboration-bridge.mjs`、`scripts/collaboration-worker.mjs`、`src/codex-bridge.mjs`；llm-collab `src/server.mjs`、`src/verification.mjs`（细节见 bridge README） |
 | 委派回合完全控制（Claude/agy/Codex 去沙箱、去审批；Codex 自 2026-11-30 走 `codex app-server --stdio`，在 JSON-RPC 上改写 sandbox/approval）；`continue_collaboration` 升级为 implement/yolo | llm-collab `src/provider.mjs`、`src/server.mjs`；`llm-collab.json` 的 `fullControl`、`codexYolo`；app-server 适配器在 fork `src/codex-bridge.mjs`（细节见 bridge README） |
 | `workspace` 可为任意目录（`BRIDGE_WORKSPACE_ROOT=/`）、`taskBranch` 私有 checkout | llm-collab；`llm-collab.json` 的 `workspaceRoot: "/"` |
 | `AGY_MODEL` 作为 Antigravity 默认路由 | llm-collab `src/server.mjs`；值在 `llm-collab.env` |
