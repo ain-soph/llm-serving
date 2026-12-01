@@ -50,7 +50,11 @@ def log(msg):
 
 
 def run_text(argv):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=60, check=True).stdout
+    """stdout of a helper command (credentials / prompt); a failure carries the command's stderr (never its stdout)."""
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise RuntimeError(f"{argv[0]} exit {r.returncode}: {' '.join(r.stderr.split())[:300]}")
+    return r.stdout
 
 
 class Stop(Exception):
