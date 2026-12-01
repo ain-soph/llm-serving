@@ -8,7 +8,8 @@ Endpoints:
                           default wav), speed (0.25-4.0), stream_format (audio|sse); extensions: bitrate (kbit/s for
                           mp3 / aac / opus; default the encoder's highest), language (auto|chinese|english|...),
                           ref_audio (base64 or data: URL, any format ffmpeg reads) + ref_text (Base / clone model),
-                          seed (int, reproducible sampling), temperature (0 = greedy)
+                          seed (int, reproducible sampling), temperature (0 = greedy), top_p (0-1, nucleus
+                          sampling); `stream` is accepted and ignored (audio is always streamed)
 
 The model variant comes from the checkpoint (config.json tts_model_type):
   custom_voice  `voice` picks one of the 9 preset speakers (OpenAI names are mapped); `instructions` sets
@@ -31,6 +32,18 @@ Fish Audio Drama 3 (config.json model_type fish_drama3, mlx-audio fish_drama3, 2
   This is the official Drama 3 usage (fish-speech `--reference_speaker`: tags decide the role, order does not
   matter). `voice` may also be an array of built-in names: entry i becomes speaker i. Limits: DRAMA_REF_* below.
 
+Single-voice mode (--voice-config FILE, 2026-12-01): serves one fine-tuned speaker of a custom_voice checkpoint under
+  a public voice name. The file is JSON (kept outside the repository with the checkpoint):
+    {"voice": "<public voice name>",   the only accepted `voice` (also: absent, "" or "default")
+     "speaker": "<speaker id>",        the checkpoint's spk_id key (config.json talker_config.spk_id)
+     "language": "auto",               used for every request (the request's `language` is ignored)
+     "instructions": false,            true only if the checkpoint was trained to follow `instructions`
+     "max_chars": 220,                 optional: overrides --max-chars (pieces generated one after another)
+     "text_map": [{"pattern": "<regex>", "replace": "<text>", "ignore_case": true}, ...]}
+                                       optional: applied to `input` in order before splitting (spelling
+                                       normalisation of names the model learned in one written form)
+  Any other `voice`, ref_audio / ref_text / ref_speaker (cloning) and `instructions` (unless enabled) are a 400.
+
 Output formats (user principle 2026-11-29: the default keeps the model's output unchanged; lossy formats are options).
 Every model outputs mono float32 samples at its own fixed rate (Qwen3-TTS 24 kHz, Drama 3 44.1 kHz, IndexTTS
 22.05 kHz); the rate is never resampled and is not a parameter. X-Sample-Rate / X-Channels / X-Sample-Format headers
@@ -50,6 +63,7 @@ at a time on a single worker thread that owns the MLX model (MLX streams are per
 with ffmpeg atempo (pitch kept).
 
 Usage: .venv/bin/python services/tts/server.py --port PORT --model DIR --model-id ID [--cache-mb 512] [--max-chars 220]
+       [--voice-config FILE]
        (the CosyVoice3 branch, --voices / --s3tokenizer, is kept for a possible return; the entry is retired: docs/tts.md)"""
 import argparse
 import base64
@@ -168,10 +182,48 @@ def split_text(text: str, limit: int) -> list[str]:
     return pieces
 
 
+def load_voice_config(path: str) -> dict:
+    """Single-voice mode settings (module docstring); errors name the key, never the values."""
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError("voice config must be a JSON object")
+    for key in ("voice", "speaker"):
+        if not isinstance(cfg.get(key), str) or not cfg[key].strip():
+            raise ValueError(f"voice config needs a non-empty string {key!r}")
+    unknown = set(cfg) - {"voice", "speaker", "language", "instructions", "max_chars", "text_map"}
+    if unknown:
+        raise ValueError(f"voice config has unknown keys {sorted(unknown)}")
+    rules = []
+    for i, rule in enumerate(cfg.get("text_map") or []):
+        if not isinstance(rule, dict) or not isinstance(rule.get("pattern"), str) or \
+                not isinstance(rule.get("replace"), str):
+            raise ValueError(f"voice config text_map[{i}] needs string pattern and replace")
+        rules.append((re.compile(rule["pattern"], re.IGNORECASE if rule.get("ignore_case") else 0), rule["replace"]))
+    max_chars = cfg.get("max_chars")
+    if max_chars is not None and (type(max_chars) is not int or max_chars < 1):
+        raise ValueError("voice config max_chars must be a positive integer")
+    return {"voice": cfg["voice"].strip(), "speaker": cfg["speaker"].strip().lower(),
+            "language": str(cfg.get("language") or "auto").lower(), "instructions": bool(cfg.get("instructions")),
+            "max_chars": max_chars, "text_map": rules}
+
+
+def map_text(text: str, rules) -> str:
+    for pattern, replacement in rules:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+CLONE_KEYS = ("ref_audio", "ref_text", "ref_speaker")
+
+
 class Engine:
-    def __init__(self, model_dir: str, cache_mb: int, max_chars: int, voices: str = None, s3tokenizer: str = None):
+    def __init__(self, model_dir: str, cache_mb: int, max_chars: int, voices: str = None, s3tokenizer: str = None,
+                 voice_config: dict = None):
         self.model_dir, self.cache_mb, self.max_chars = model_dir, cache_mb, max_chars
         self.voices_file, self.s3tokenizer = voices, s3tokenizer
+        self.single = voice_config
+        if voice_config and voice_config.get("max_chars"):
+            self.max_chars = voice_config["max_chars"]
         self.ready = False
         self.sr = SR   # replaced by the model's own rate once it is loaded
         self.pool = cf.ThreadPoolExecutor(1)
@@ -207,6 +259,9 @@ class Engine:
             self.kind = getattr(self.model.config, "tts_model_type", "base")
             self.speakers = sorted(s.lower() for s in (self.model.supported_speakers or []))
             self.sr = int(getattr(self.model, "sample_rate", None) or SR)   # 24 kHz (12 Hz tokenizer)
+        if self.single and (self.kind != "custom_voice" or self.single["speaker"] not in self.speakers):
+            raise SystemExit("--voice-config needs a custom_voice checkpoint whose speakers include the configured "
+                             f"speaker (checkpoint: {self.kind}, {len(self.speakers)} speakers)")
         mx.clear_cache()
         log.info("loaded %s (%s, %d Hz) in %.1f s, speakers %s", self.model_dir, self.kind, self.sr, time.time() - t,
                  self.speakers)
@@ -218,6 +273,8 @@ class Engine:
             raise BadRequest("input is required")
         if len(text) > MAX_INPUT:
             raise BadRequest(f"input is longer than {MAX_INPUT} characters")
+        if self.single:
+            return self._single_options(req, text)
         opts = {"pieces": split_text(text, self.max_chars), "instruct": (req.get("instructions") or "").strip() or None}
         if self.kind == "fish_drama3":
             return self._drama_options(req, text, opts)
@@ -279,15 +336,42 @@ class Engine:
             if not 1.0 <= len(audio) / SR <= REF_MAX_S:
                 raise BadRequest(f"ref_audio must be 1-{REF_MAX_S:.0f} s long (3-20 s works best)")
             opts["ref_audio"], opts["ref_text"] = audio, ref_text
+        return self._sampling(req, opts)
+
+    @staticmethod
+    def _sampling(req: dict, opts: dict) -> dict:
         speed = float(req.get("speed") or 1.0)
         if not 0.25 <= speed <= 4.0:
             raise BadRequest("speed must be between 0.25 and 4.0")
         opts["speed"] = speed
         if req.get("temperature") is not None:
             opts["temperature"] = float(req["temperature"])
+        if req.get("top_p") is not None:
+            top_p = float(req["top_p"])
+            if not 0.0 < top_p <= 1.0:
+                raise BadRequest("top_p must be in (0, 1]")
+            opts["top_p"] = top_p
         if req.get("seed") is not None:
             opts["seed"] = int(req["seed"])
         return opts
+
+    def _single_options(self, req: dict, text: str) -> dict:
+        """Single-voice mode (--voice-config): one public voice name, no cloning, optional instructions."""
+        cfg = self.single
+        sent = [k for k in CLONE_KEYS if req.get(k) not in (None, "", [])]
+        if sent:
+            raise BadRequest(f"this model has one built-in voice and does not clone: remove {', '.join(sent)}")
+        voice = req.get("voice")
+        if isinstance(voice, dict):
+            voice = voice.get("id") or voice.get("name")
+        if voice not in (None, "") and str(voice).strip() not in (cfg["voice"], "default"):
+            raise BadRequest(f"this model has one voice: {cfg['voice']!r} (or leave `voice` out)")
+        instruct = (req.get("instructions") or "").strip() or None
+        if instruct and not cfg["instructions"]:
+            raise BadRequest("this model's voice does not take `instructions`")
+        opts = {"pieces": split_text(map_text(text, cfg["text_map"]), self.max_chars), "instruct": instruct,
+                "language": cfg["language"], "voice": cfg["speaker"]}
+        return self._sampling(req, opts)
 
     def _drama_options(self, req: dict, text: str, opts: dict) -> dict:
         if opts["instruct"]:
@@ -315,15 +399,7 @@ class Engine:
             elif voice not in ("", "none", "auto") and voice not in OPENAI_VOICES:
                 raise BadRequest(f"unknown voice {voice!r}; built-in: {', '.join(self.speakers) or 'none'}; "
                                  "or send ref_audio + ref_text; OpenAI names and none let the model choose")
-        speed = float(req.get("speed") or 1.0)
-        if not 0.25 <= speed <= 4.0:
-            raise BadRequest("speed must be between 0.25 and 4.0")
-        opts["speed"] = speed
-        if req.get("temperature") is not None:
-            opts["temperature"] = float(req["temperature"])
-        if req.get("seed") is not None:
-            opts["seed"] = int(req["seed"])
-        return opts
+        return self._sampling(req, opts)
 
     def _drama_refs(self, req: dict):
         """ref_audio / ref_text (/ ref_speaker) -> (audio, transcript), or lists of them when ref_audio is an array."""
@@ -389,8 +465,9 @@ class Engine:
             if "seed" in opts:
                 mx.random.seed(opts["seed"])
             kw = {"stream": True, "streaming_interval": 0.32}
-            if "temperature" in opts:
-                kw["temperature"] = opts["temperature"]
+            for key in ("temperature", "top_p"):
+                if key in opts:
+                    kw[key] = opts[key]
             if self.kind == "fish_drama3":
                 kw.pop("max_tokens", None)
                 for r in self.model.generate(text=opts["pieces"][0], ref_audio=opts["ref_audio"],
@@ -508,6 +585,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/v1/models":
             self._send(200, "application/json", {"object": "list", "data": [
                 {"id": self.server.model_id, "object": "model", "owned_by": "local"}]})
+        elif path == "/v1/audio/voices" and engine.single:
+            self._send(200, "application/json", {"kind": "single", "voices": [engine.single["voice"]],
+                                                 "openai_voices": {}})
         elif path == "/v1/audio/voices":
             mapped = ({k: engine.speakers[0] for k in OPENAI_VOICES} if engine.kind == "cosyvoice3"
                       else {k: "(model's choice)" for k in OPENAI_VOICES} if engine.kind == "fish_drama3"
@@ -642,11 +722,13 @@ def main():
     ap.add_argument("--max-chars", type=int, default=220)
     ap.add_argument("--voices", help="CosyVoice3 / Drama 3: JSON of built-in prompt voices {name: {wav, text}}")
     ap.add_argument("--s3tokenizer", help="CosyVoice3: local speech_tokenizer_v3 MLX directory")
+    ap.add_argument("--voice-config", help="single-voice mode: JSON settings file (module docstring)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s", stream=sys.stderr)
     server = Server((a.host, a.port), Handler)
     server.model_id = a.model_id
-    server.engine = Engine(a.model, a.cache_mb, a.max_chars, a.voices, a.s3tokenizer)
+    server.engine = Engine(a.model, a.cache_mb, a.max_chars, a.voices, a.s3tokenizer,
+                           load_voice_config(a.voice_config) if a.voice_config else None)
     log.info("serving %s on %s:%d", a.model_id, a.host, a.port)
     server.serve_forever()
 

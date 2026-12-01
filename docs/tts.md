@@ -10,8 +10,18 @@
 | `qwen3-tts-clone` | `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | 声音克隆：`ref_audio`（1–600 s，3–20 s 效果最好）+ `ref_text`（它的准确转写） |
 | `qwen3-tts-design` | `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | `instructions` 描述要生成的声音 |
 
-扩展字段：`language`、`seed`、`temperature`（0 = 贪心）、`bitrate`（见下）；`speed` 用 ffmpeg atempo（音调不变）。
+扩展字段：`language`、`seed`、`temperature`（0 = 贪心）、`top_p`（0–1）、`bitrate`（见下）；`speed` 用 ffmpeg atempo（音调不变）；`stream` 可以传，音频总是边生成边发送。
 长文本按段落、句子切成每段 ≤ 220 字逐段生成；每段最多生成 50 + 6 × 字数 帧，防止失控生成。
+
+### 单音色模式（`--voice-config`，2026-12-01）
+
+微调出来的 custom_voice 检查点可以用单音色模式提供：`server.py --voice-config FILE`，FILE 是放在仓库外（和检查点放一起）的 JSON：
+`voice`（对外的音色名）、`speaker`（检查点 `spk_id` 里的说话人 ID）、`language`（默认 `auto`，请求里的 `language` 不起作用）、
+`instructions`（检查点训练过指令才设 true）、可选的 `max_chars`（覆盖 `--max-chars`）和 `text_map`（`[{pattern, replace, ignore_case}]`，
+按顺序对 `input` 做正则替换，用来把名字的各种写法统一成模型学过的写法）。
+请求里 `voice` 可以不填、填 `default` 或配置的音色名，其他值返回 400；`ref_audio`／`ref_text`／`ref_speaker`（克隆参数）返回 400；
+`instructions` 在配置未开启时返回 400；`response_format`、`speed`、`seed`、`temperature`、`top_p` 照常生效。
+对应的 llama-swap 条目和配置文件属于私有部署，不进仓库。测试：`tests/test_tts_server.py`。
 
 ## 输出格式（所有 TTS 入口，2026-11-29 起）
 
