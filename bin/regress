@@ -28,6 +28,7 @@ request at all, so a regression run never makes bin/archive-restore copy weights
 archived when one of the ~/models directories its llama-swap cmd passes to archive-restore (--model A --model B) has
 a manifest ~/models/<dir>.archive and the local copy is missing or incomplete (archive-restore's own load_manifest /
 problems checks). The summary counts PASS / WARN / FAIL / SKIP / SKIP(archived) separately; --list shows them too.
+Private cases: .local/regress-cases.json or $LLM_REGRESS_PRIVATE (JSON list of {id, kind, model, body, quick, order}).
 Golden outputs: evals/golden/<case>/ or $LLM_GOLDEN_DIR (input copies,
 golden.*, meta.json; recorded on each machine with --record, never committed). Results: logs/regress/<time>.{txt,json}; exit 1 if anything FAILed.
 
@@ -69,6 +70,9 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = Path(os.environ.get("LLM_GOLDEN_DIR") or ROOT / "evals" / "golden")
+# Private cases (2026-12-01): entries that must stay out of the public repository (private model ids, voices) are
+# read from this JSON list of {"id", "kind", "model", "body", optional "quick" (default true), "order" (default 1)}.
+PRIVATE_CASES = Path(os.environ.get("LLM_REGRESS_PRIVATE") or ROOT / ".local" / "regress-cases.json")
 LOGS = ROOT / "logs" / "regress"
 GATEWAY = os.environ.get("LLM_GATEWAY", "http://127.0.0.1:8080")
 KEY_FILE = ROOT / "platform" / "llama-swap" / ".api_key"
@@ -398,6 +402,10 @@ def cases():
            "size": "512x288", "frames": 56, "seed": 42, "preset": "standard", "response_format": "mp4",
            "reference_images": ["data:image/png;base64," + base64.b64encode((ASR / "h3-ref-fox.png").read_bytes()).decode()]}
     out.append(case("videoref-minimax-h3-video", "video", "minimax-h3-video", ref, order=4))
+    if PRIVATE_CASES.is_file():
+        for c in json.loads(PRIVATE_CASES.read_text(encoding="utf-8")):
+            out.append(case(c["id"], c["kind"], c["model"], c["body"], quick=c.get("quick", True),
+                            order=c.get("order", 1)))
     return out
 
 
