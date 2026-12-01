@@ -74,3 +74,27 @@
 本地 worker 依赖的 `gpu-lock`、Strata 服务配置和 llama-swap key 都在部署目录 `~/llm-serving`（即本仓库）；本机取值和 key
 由 `tools/install_serving.py`（bootstrap 最后一步）生成，见 [serving-restore.md](serving-restore.md)。
 GPU 锁规则见 [gpu-lock.md](gpu-lock.md)。缺 key 时 worker 以退出码 3 停下，缺 `gpu-lock` 时按 GPU 忙以 75 退出。
+
+## Mac mini 实例（2026-11-30 起）
+
+Mac mini（arm64，16 GB）上有一套独立的 llm-collab，三个 CLI 都在 Mac mini 本机运行。
+
+- 安装方式：`git clone https://github.com/ain-soph/llm-serving ~/llm-serving`，然后
+  `cd ~/llm-serving && uv run --no-project --python 3.12 python tools/install_agents.py --no-worker`。系统 Python 只有 3.9，
+  安装器需要 3.11+（`tomllib`），所以用 Homebrew 的 `uv` 提供 Python，不建 `.venv`。bridge 运行需要的文件
+  （`mcp`、`codex-select`、`llm-collab.json`、`llm-collab.env`、`pins.json`）都在仓库里跟踪，不从 Studio 拷任何文件
+  （`state/`、key、token 都不拷）。Node、claude、codex、agy 用 Homebrew 版本，各自在 Mac mini 上登录。
+- 与 Studio 的区别：
+  - 账本分开：`platform/agent-bridge/state/` 是本机的，两台机器互相看不到对方的任务、交接和决议；
+  - 没有 GPU 队列（gpu-lock、memguard）和本地 worker，所以用 `--no-worker`（不加也只报 `in place`，不建链接）；
+  - `~/llm-serving` 只是 clone，不是线上，`workspace_status` 的 `health` 为 `null`（没有 `logs/health/STATUS`）；
+  - `team_status` 里 antigravity 一直是 `unknown`（llm-collab 没有 agy 的额度采集器，Studio 上也一样），不代表没登录；
+    要确认 agy 登录，可以跑不花额度的 `agy models`。
+- `~/.claude/CLAUDE.md`：受管块之后手工追加了一段“本机说明：Mac mini”，安装器不会改动它。内容是：上面规则里的
+  gpu-lock、GPU 阶段等待、local-worker 在这里不适用，L1 杂活交给 Codex；`~/llm-serving` 只是 clone；账本独立；
+  Mac mini 的服务（docker、SWAG 等）和 SWAG 配置改动仍要先问用户。
+- 更新：在 Mac mini 上 `cd ~/llm-serving && git pull --ff-only`，再跑上面的安装命令（加 `--check` 只检查），
+  然后在各客户端重启 llm-collab MCP。
+- 首次安装前，客户端配置备份在 Mac mini 的 `~/.backup-llm-collab-20261130/`（`.claude.json`、`.claude/settings.json`、
+  `.codex/config.toml`、`.gemini/config/`），安装器的备份也放在那里（`--backup-dir`）。回滚：`claude mcp remove llm-collab -s user`、
+  `codex mcp remove llm-collab`、`agy mcp remove llm-collab`，再删掉 CLAUDE.md 里的受管块和本机说明。
