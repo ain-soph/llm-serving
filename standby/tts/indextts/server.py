@@ -16,7 +16,8 @@ import time
 import numpy as np
 from scipy.signal import resample_poly
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# retired 2026-11-30 to standby/tts/indextts; the shared transport stays in services/tts/server.py
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "services/tts"))
 from server import BadRequest, FFMPEG, Handler, MAX_INPUT, Server, split_text
 
 LOG = logging.getLogger("indextts")

@@ -60,7 +60,6 @@
 | `audio-analysis` | 音频分析（数据集流水线）：强制对齐、VAD、音频事件、说话人嵌入、AudioSet 标签、分说话人、质量分，`/v1/audio/{alignments,vad,events,speaker-embeddings,tags,diarizations,quality}`，13 个模型（`model` 字段选；2026-11-29 第二批加 Ultra 对齐器、Silero VAD、SQUIM、TTS-Suitability） | MLX（两个对齐器）＋ PyTorch MPS（Silero、SQUIM 在 CPU） | 对齐器 W8A16；其余 FP32 权重与激活 | 11,000 | 空闲 +2,307 MiB；峰值 +10,358 MiB（16 段 × 60 s 说话人嵌入）；3 h 分说话人／VAD／标签 +2.1–4.6 GiB | 按需 | 是 |
 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | 音频与音乐理解，40,960 上下文，并发连续批处理（最多 64 路） | mlx-audio fork | BF16，KV BF16 | 各 29,000 | +22,957 MiB（2,850 秒音频，40,791 token）；批处理 MLX 峰值 26,293 MiB | 按需 | **否** |
 | `qwen3-tts`／`-clone`／`-design` | 语音合成 | mlx-audio fork | W8A16（group 32），BF16 激活；解码器 FP32（TF32 关） | 6,500／7,000／6,500 | +3,554／+4,876／+3,853 MiB（8 位，16 句） | 按需 | 是 |
-| `indextts-2.5` | 五语参考音频克隆与情绪控制 | Swift MLX | FP16，w2v-BERT FP32（TF32 关） | 10,500 | +4,629 MiB（15 秒参考，0.5 倍速） | 按需 | 是（容量） |
 | `fish-drama-3` | 语音合成（多说话人、语气） | mlx-audio | 路由专家 8 位，其余 BF16；DAC 参考编码 FP32（TF32 关，20 s 分块） | 整个池 | +41,340 MiB | **独占** | **否** |
 | `minimax-h3-image` | 图片生成／编辑，单边 ≤ 4096 | h3-image-mlx fork | DiT 与文本编码器 INT8 ConvRot（W8A8），VAE FP16 | 10,000 | 约 2–6 GB（1024²–4096²），超长序列切片后 ≤ 8.3 GB | 按需 | 是 |
 | `minimax-h3-image-pe` | 同上 + 官方提示词扩写 | 同上 | 同上 | 10,000 | 同上 | 按需 | 出图时是；扩写时**否** |
@@ -76,6 +75,7 @@
   按归档报告的实测拷回速度（约 157–201 MiB/s），拷回需要 1–2 分钟（`hy4-flash` 121.6 GiB 约 10–14 分钟）；`archive-restore` 要求拷完后本机仍剩 > 100 GiB，空间不够时返回 503 并给出手动恢复命令。
   `qwen3.8-flash-next-uncensored` 的权重始终留在本机（用户 11-28：永不归档），mini 上的旧归档只作备份。其余入口的 `archive-restore` 只是在本机副本完整时直接启动。
   决策模型的归档另有一份，但本机副本仍在；Qwen-Image Turbo／ControlNet、Qwen3-TTS／ASR、Whisper 归档的是原版（BF16／FP16），线上用本机的 8 位副本。
+- 已下线（入口移除、权重归档到 Mac mini SSD 后删本机）：`indextts-2.5`（2026-11-30，音质差 + 长段嗡鸣，15 GB 归档；代码与条目在 `standby/tts/indextts/`，恢复见 [tts.md](tts.md#indextts-252026-11-30-下线)）。
 - `:worker` 后缀（`qwen3.8-flash-next:worker`）是同一个已加载模型的别名，不另占内存，不在 `/v1/models` 里。
 
 ## 3. 能否并存

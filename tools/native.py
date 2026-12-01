@@ -99,7 +99,7 @@ def build(name, jobs):
         products = [src / "h3", src / "h3_pack_int8"]
         commands = [["make", "h3", "h3_pack_int8"]]
     elif name == "indextts":
-        package = ROOT / "services/tts/indextts"
+        package = ROOT / "standby/tts/indextts"  # retired 2026-11-30, docs/tts.md
         resolved = json.loads((package / "Package.resolved").read_text())
         spec = LOCK["sources"][name]
         pin, = (entry for entry in resolved["pins"] if entry["identity"] == "mlx-indextts2-swift")
@@ -150,8 +150,8 @@ def main():
         if not shutil.which(tool):
             parser.error(f"Missing {tool}; run bootstrap.sh and install Apple Command Line Tools")
     run(["xcrun", "--find", "clang"])
-    # "all" = the engines in service; nemo (Nemotron ASR, retired 2026-11-18) only when named
-    for name in (["strata", "h3", "indextts"] if a.component == "all" else [a.component]):
+    # "all" = the engines in service; nemo (Nemotron ASR, retired 2026-11-18) and indextts (retired 2026-11-30) only when named
+    for name in (["strata", "h3"] if a.component == "all" else [a.component]):
         build(name, a.jobs)
 
 

@@ -23,7 +23,6 @@
 | 决策 | `elephant-1` | MLX 移植 + 官方 OneJev | 按层类：W8A8，in_proj_z 用 8-bit 只量化权重；预量化存盘、零拷贝 | 短请求 0.078–0.084 s；16.3K token 3.16 s | wired 峰值 +8730 MiB | 11.07 GB⁵ |
 | 决策 | `mammoth-1` | 同上，27B | 按层类：W8A8，out_proj 用 8-bit 只量化权重；预量化存盘、零拷贝 | 短请求 0.20–0.21 s；16.3K token 8.9 s | wired 峰值 +27458 MiB（不能与聊天模型共存） | 29.69 GB⁵ |
 | 音频理解 | `moss-audio-8b-instruct`／`-thinking`、`moss-music-8b-instruct`／`-thinking` | mlx-audio | BF16，KV BF16 | prefill 1,597–1,757 tok/s（63–138 token）／3,811–4,417（约 16K），decode 42–50 tok/s（40.8K 时 36.5）；30 秒窗口打标 64 并发 4.82 窗/秒（单路 1.00） | wired +22,957 MiB（2,850 秒、40,791 token）；批处理 MLX 峰值 26,293 MiB | 18.105 GB／变体 |
-| 语音合成 | `indextts-2.5` | Swift MLX | FP16；w2v-BERT FP32 | 短句热态约 1.99 s；34.66 s 输出耗时 17.98 s（RTF 0.52） | 压测 MLX 峰值 8,861 MiB，wired 增量 +4,629 MiB | 4.48 GB |
 | 语音合成 | `qwen3-tts`／`-clone`／`-design` | mlx-audio fork | 8 位权重（W8A16，group 32，预量化、零拷贝），BF16 激活 | 首段音频 0.08–0.14 s；实时率 0.17／0.18／0.17（进程内，BF16 0.21–0.22） | wired +3554／+4876／+3853 MiB（16 句） | 7.19 GB⁴ |
 | 决策 | `drex-v1.5` | nace-ai llama.cpp 分支（未改） | Q8_0 GGUF（官方发布），KV F16 | 短请求 120–270 ms；12.8K token 4.3 s | wired 峰值 +11.0 GiB（`-ub 512`；2048 时 +12.5） | 9.5 GB |
 | 语音转写 | `qwen3-asr-1.7b`（默认） | mlx-audio fork + 自写引擎（`--fast --batch 8`） | 8 位存盘（W8A16，组 32，零拷贝），FP16 激活，KV FP16 | en100 11.0 s（进程内）／12.3 s（HTTP）；long_en（15.8 min）4.26 s；WER 1.48% | wired +4011–4462 MiB；MLX 峰值 4.59 GB | 2.65 + 1.04 GB（含对齐器） |
@@ -1348,7 +1347,9 @@ fork 把零拷贝加载／页对齐保存和缓存上限收进 MLX 本体，下�
 - 在 Audio Instruct 上试验 Q8_0 语言主干（8 位权重加分组缩放与偏置，FP16 激活及 KV，音频塔 FP16）。短样本逐 token 一致，热态 decode 49.8 → 92.3 tok/s，长输入 MLX 峰值 20,568 → 13,769 MiB。长输入解码结果有措辞差异，且候选峰值高于 Flash-Next 同驻可用的 12,532 MiB。上线使用原版 BF16 检查点，每个变体一份权重，单独预约 22,000 MiB。
 - 2026-11-29 起上下文 40,960（满上下文 2,850 秒音频 40,791 token：decode 36.5 tok/s，wired +22,957 MiB），并发请求连续批处理（mlx-audio fork `e5f7d4dd`，最多 64 路，KV 预算一个上下文），预约 29,000 MiB。30 秒窗口（440 token，`max_tokens` 64）经 :8080：并发 1／16／64 为 1.00／3.89／4.82 窗/秒；进程内一次入队 55 路 6.77 窗/秒，聚合 prefill 4,743 tok/s、decode 638 tok/s，MLX 峰值 24,102 MiB；最坏情况 15 × 180 秒同时 prefill MLX 峰值 26,253 MiB。批内每路对 FP32 的首 token 相对 L2 0.0038–0.0044，与单路 0.0041 相同量级；单路与旧版逐 token 相同。详见 [reports/moss-8b.md](../reports/moss-8b.md)。
 
-## 语音合成 IndexTTS 2.5
+## 语音合成 IndexTTS 2.5（2026-11-30 下线）
+
+2026-11-30 下线（音质差，输出超过约 9 s 的段变成嗡鸣；见 [tts.md](tts.md#indextts-252026-11-30-下线)），以下为下线前的测量。
 
 2026-11-27，M5 Ultra，独占 GPU，并发 1。英语和中文短句使用同一参考音频，长句为五句英语。发布使用预转换 FP16 权重（w2v-BERT FP32）、Swift MLX 和编解码器的原生语速控制。
 

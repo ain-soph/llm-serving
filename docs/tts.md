@@ -16,14 +16,14 @@
 ## 输出格式（所有 TTS 入口，2026-11-29 起）
 
 原则（用户 2026-11-29）：默认就是模型的原始输出，不做量化、截幅或重采样；有损格式只作可选项。每个模型输出单声道 float32 样本，
-采样率由模型固定（`qwen3-tts*` 24 kHz、`fish-drama-3` 44.1 kHz、`indextts-2.5` 22.05 kHz），不是参数，响应头
+采样率由模型固定（`qwen3-tts*` 24 kHz、`fish-drama-3` 44.1 kHz），不是参数，响应头
 `X-Sample-Rate`、`X-Channels`、`X-Sample-Format` 写明实际发送的内容。
 
 | `response_format` | 内容 | 是否无损 |
 | --- | --- | --- |
 | `wav`（**默认**） | 32 位浮点 WAV（IEEE float，带 fact 块；流式发送，长度字段为 0xFFFFFFFF，同 OpenAI） | 无损：解码后与模型输出逐位相同 |
 | `flac` | 24 位整数 FLAC（FLAC 没有浮点：先截到 [-1, 1] 再取 24 位） | 量化误差 ≤ 1.2e-7 |
-| `pcm` | 原生采样率的 s16le 裸流，`Content-Type: audio/pcm;rate=<N>;channels=1` | 16 位量化。OpenAI 规定 pcm 是 24 kHz：这里**不重采样**，Drama 3 是 44.1 kHz、IndexTTS 22.05 kHz（以前重采样到 24 kHz），按响应头读 |
+| `pcm` | 原生采样率的 s16le 裸流，`Content-Type: audio/pcm;rate=<N>;channels=1` | 16 位量化。OpenAI 规定 pcm 是 24 kHz：这里**不重采样**，Drama 3 是 44.1 kHz（以前重采样到 24 kHz），按响应头读 |
 | `mp3`／`aac`／`opus` | 有损；`bitrate`（kbit/s）可选，默认取编码器在该采样率下的最高值 | 有损 |
 
 各编码器的真实上限（超过就 400，不再悄悄被编码器压低）：mp3 在 32–48 kHz 为 320、16–24 kHz（MPEG-2）为 160；
@@ -59,8 +59,8 @@ done
 ## 精度：TF32 关闭（2026-11-29）
 
 MLX 在 M5 上默认把 float32 矩阵乘、SDPA、卷积的 GEMM 路径按 TF32（10 位尾数）算（`MLX_ENABLE_TF32`，上游默认 1）。
-`qwen3-tts`／`-clone`／`-design`、`fish-drama-3`、`indextts-2.5` 的 llama-swap 条目都设 `MLX_ENABLE_TF32=0`，让各自的 FP32 部分
-（Qwen3-TTS 语音解码器、说话人编码器、参考 mel；Drama 3 的 DAC 参考编码；IndexTTS 的 w2v-BERT 与 fbank）真正按 FP32 计算；
+`qwen3-tts`／`-clone`／`-design`、`fish-drama-3` 的 llama-swap 条目都设 `MLX_ENABLE_TF32=0`，让各自的 FP32 部分
+（Qwen3-TTS 语音解码器、说话人编码器、参考 mel；Drama 3 的 DAC 参考编码）真正按 FP32 计算（已下线的 `indextts-2.5` 也设了，见下文）；
 实测不变慢。另外 mlx-audio fork 把 Qwen3-TTS talker 的 M-RoPE 角度从“K=1 矩阵乘”改成逐元素乘（TF32 开着也精确，关着与旧写法逐位相同）。
 依据：`reports/tf32-audit.md`。图片入口未改，嵌入入口 `embeddinggemma-2` 按用户选择保持 `=1`。
 
@@ -98,7 +98,33 @@ hf download mlx-community/fish-audio-drama-3-8bit --revision fedc7cc9 --local-di
 # 内置提示音（可选）：services/tts/voices/voices.json 写 {"zh": {"wav": "zh.wav", "text": "<转写>"}, ...}，wav 放同目录
 ```
 
-## IndexTTS 2.5
+## IndexTTS 2.5（2026-11-30 下线）
+
+`indextts-2.5` 已下线（用户 2026-11-30：“indextts-2.5 下线归档吧”）。原因：一是数据集 TTS 评测里音质很差（主观听感差，
+ASR 回写与说话人相似度都明显低于 Qwen3-TTS）；二是长段嗡鸣：一段输出超过约 9 s 时（服务按 `--max-chars 100` 切段，
+较长的一段整段交给 Swift worker），这一段整个变成约 −16 dB 的嗡鸣，ASR 回写为空。这个问题不修。
+复现文本与输出在数据集评测记录里（Mac mini 上私有数据集仓库的 `runs/tts-eval/`：`CHECKPOINT.md`“23:30 indextts dropped”，
+`texts.jsonl` 的 `a02`、`o18`–`o20`，`summary-interim-20261130-2305.md` 中 CER 100% 的各条）。
+
+- llama-swap 条目已移除；条目连同代码移到 `standby/tts/indextts/`（`server.py`、Swift worker 源码、`llama-swap.yaml` = 原
+  `conf.d/indextts.yaml`，已改成 standby 路径并加了 `archive-restore` 包装）。共用的 HTTP 传输仍在 `services/tts/server.py`。
+- 权重归档到 Mac mini SSD，SHA-256 两端逐文件一致后删本机：`model-archive/indextts-2.5-mlx`（线上用的 FP16 MLX，4.48 GB）、
+  `indextts-2.5-reference`（官方原版权重 + w2v-BERT，7.08 GB）、`indextts-2.5-gguf`（audio.cpp 对照用 GGUF，3.50 GB）；
+  清单 `~/models/<名字>.archive`（mini 上同名 `.archive` 与 `.sha256` 各一份）。
+- Swift 构建产物仍在 `.local/build/indextts-2.5/`（858 MB，不进库）；`tools/native.py indextts` 只在点名时构建（不在 `all` 里）。
+
+恢复：
+
+```sh
+cp standby/tts/indextts/llama-swap.yaml platform/llama-swap/conf.d/indextts.yaml
+bin/model-archive restore indextts-2.5-mlx          # 或不手动拷：第一次请求由 archive-restore 拷回（拷完后须剩 > 100 GiB）
+.venv/bin/python tools/native.py indextts           # 只在 .local/build/indextts-2.5 不在时
+bin/gpu-lock acquire NAME all && bin/lsw-apply NAME; bin/gpu-lock release NAME
+```
+
+models.required.json、`README.md`、`docs/models.md` 也要加回对应行（见 git 历史，提交 9108680）。
+
+### 下线前的说明
 
 `indextts-2.5` 使用 Swift MLX 运行 [IndexTeam IndexTTS 2.5 的 FP16 转换权重](https://huggingface.co/mlx-community/IndexTTS-2.5-fp16)，以 `POST /v1/audio/speech` 提供参考音频克隆。语言可设为 `zh`、`en`、`ja`、`es`、`ar` 或 `auto`。模型原生输出 22,050 Hz 单声道 float32，格式同上文“输出格式”（默认 32 位浮点 WAV；PCM、FLAC、MP3、AAC、Opus 与 SSE 可选）。
 

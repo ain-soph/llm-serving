@@ -25,7 +25,7 @@ PUBLIC_IN_PRIVATE_DIRS = {"clients/mcp/server.py", "clients/mcp/requirements.txt
                           "clients/mcp-tests/mcp_call.py"}
 PRIVATE_DIRS = {".venv", ".local", "logs", "outputs", "media", "models", "reports", "clients", "mcp"}
 # Public files with fixed names outside the source and data extension list.
-PUBLIC_NAMES = {"platform/agent-bridge/llm-collab.env", "services/tts/indextts/Package.resolved"}
+PUBLIC_NAMES = {"platform/agent-bridge/llm-collab.env", "standby/tts/indextts/Package.resolved"}
 # Directories whose executables (with a #! line) are published.
 SCRIPT_DIRS = {("tools",), ("bin",), ("platform", "agent-bridge")}
 
