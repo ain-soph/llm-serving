@@ -1,0 +1,959 @@
+"""Synthetic CPU-only unit tests for services/tts/finetune/scripts/qwen3tts/train.py."""
+import copy
+import json
+import math
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import soundfile as sf
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file
+
+SCRIPT_DIR = Path(__file__).resolve().parents[1]
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import train  # noqa: E402
+
+
+TEXT_VOCAB = 64
+CODEC_VOCAB = 3072
+SUB_VOCAB = 64
+HIDDEN = 16
+
+
+def make_mock_config():
+    talker_cfg = types.SimpleNamespace(
+        vocab_size=CODEC_VOCAB,
+        hidden_size=HIDDEN,
+        text_vocab_size=TEXT_VOCAB,
+        text_hidden_size=HIDDEN,
+        num_code_groups=16,
+        codec_nothink_id=2990,
+        codec_think_bos_id=2991,
+        codec_think_eos_id=2992,
+        codec_pad_id=2993,
+        codec_bos_id=2994,
+        codec_eos_token_id=2995,
+    )
+    return types.SimpleNamespace(
+        tts_model_type="base",
+        tts_pad_token_id=6,
+        tts_bos_token_id=7,
+        tts_eos_token_id=8,
+        talker_config=talker_cfg,
+    )
+
+
+class MockProcessor:
+    """Deterministic character tokenizer producing length >= 9 so text_ids[:, :-5] has >= 4 tokens."""
+
+    def __call__(self, text, return_tensors="pt", padding=True):
+        body_len = max(1, len(text.splitlines()[1]) if "\n" in text else len(text))
+        body = [10 + ((ord(ch) + i) % 50) for i, ch in enumerate(text[:body_len])]
+        ids = [1, 2, 3] + body + [4, 5, 1, 2, 3]
+        return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+
+class MockSelfAttention(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.q_proj = nn.Linear(hidden, hidden, bias=False)
+        self.k_proj = nn.Linear(hidden, hidden, bias=False)
+        self.v_proj = nn.Linear(hidden, hidden, bias=False)
+        self.o_proj = nn.Linear(hidden, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        q = self.q_proj(x)
+        k = self.k_proj(x)
+        v = self.v_proj(x)
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(dim)
+        causal = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=x.device)).unsqueeze(0)
+        if attention_mask is not None:
+            valid_k = attention_mask.bool().unsqueeze(1)
+            mask = causal & valid_k
+        else:
+            mask = causal.expand(bsz, -1, -1)
+        scores = scores.float().masked_fill(~mask, -1e9)
+        probs = torch.softmax(scores, dim=-1).to(v.dtype)
+        return self.o_proj(torch.matmul(probs, v))
+
+
+class MockMLP(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden, hidden * 2, bias=False)
+        self.up_proj = nn.Linear(hidden, hidden * 2, bias=False)
+        self.down_proj = nn.Linear(hidden * 2, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class MockLayer(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.self_attn = MockSelfAttention(hidden)
+        self.post_attention_layernorm = nn.LayerNorm(hidden)
+        self.mlp = MockMLP(hidden)
+
+    def forward(self, x: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x), attention_mask=attention_mask)
+        x = x + self.mlp(self.post_attention_layernorm(x))
+        return x
+
+
+class MockCodePredictorModel(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.codec_embedding = nn.ModuleList([nn.Embedding(SUB_VOCAB, hidden) for _ in range(15)])
+        self.layers = nn.ModuleList([MockLayer(hidden)])
+        self.norm = nn.LayerNorm(hidden)
+
+    def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
+        x = inputs_embeds
+        for layer in self.layers:
+            x = layer(x, attention_mask=None)
+        return self.norm(x)
+
+
+class MockCodePredictor(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.model = MockCodePredictorModel(hidden)
+        self.lm_head = nn.ModuleList([nn.Linear(hidden, SUB_VOCAB, bias=False) for _ in range(15)])
+
+    def get_input_embeddings(self):
+        return self.model.codec_embedding
+
+    def forward_finetune(self, inputs_embeds: torch.Tensor, labels=None):
+        h = self.model(inputs_embeds=inputs_embeds)
+        logits = torch.stack([self.lm_head[i - 1](h[:, i]) for i in range(1, 16)], dim=1)
+        return types.SimpleNamespace(logits=logits, loss=None)
+
+
+class MockTalkerModel(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.text_embedding = nn.Embedding(TEXT_VOCAB, hidden)
+        self.codec_embedding = nn.Embedding(CODEC_VOCAB, hidden)
+        self.layers = nn.ModuleList([MockLayer(hidden)])
+        self.norm = nn.LayerNorm(hidden)
+
+
+class MockTalker(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.model = MockTalkerModel(hidden)
+        self.text_projection = nn.Linear(hidden, hidden, bias=True)
+        self.codec_head = nn.Linear(hidden, CODEC_VOCAB, bias=False)
+        self.code_predictor = MockCodePredictor(hidden)
+
+    def get_input_embeddings(self):
+        return self.model.codec_embedding
+
+    def forward(self, inputs_embeds: torch.Tensor, attention_mask=None, output_hidden_states: bool = True):
+        x = inputs_embeds
+        for layer in self.layers_iter():
+            x = layer(x, attention_mask=attention_mask)
+        x = self.model.norm(x)
+        logits = self.codec_head(x)
+        return types.SimpleNamespace(logits=logits, hidden_states=((x,), None))
+
+    def layers_iter(self):
+        return self.model.layers
+
+
+class MockSpeakerEncoder(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.proj = nn.Linear(128, hidden)
+
+    def forward(self, mel: torch.Tensor) -> torch.Tensor:
+        return self.proj(mel.mean(dim=1))
+
+
+class MockQwen3TTSModel(nn.Module):
+    def __init__(self, *, with_speaker_encoder: bool = True, with_speech_tokenizer: bool = False):
+        super().__init__()
+        self.talker = MockTalker(HIDDEN)
+        self.speaker_encoder = MockSpeakerEncoder(HIDDEN) if with_speaker_encoder else None
+        self.speech_tokenizer = nn.Linear(4, 4) if with_speech_tokenizer else None
+
+
+def write_synthetic_init_dir(init_dir: Path, config) -> None:
+    init_dir.mkdir(parents=True, exist_ok=True)
+    cfg_dict = {
+        "tts_model_type": config.tts_model_type,
+        "tts_pad_token_id": config.tts_pad_token_id,
+        "tts_bos_token_id": config.tts_bos_token_id,
+        "tts_eos_token_id": config.tts_eos_token_id,
+        "talker_config": {
+            "vocab_size": config.talker_config.vocab_size,
+            "hidden_size": config.talker_config.hidden_size,
+            "text_vocab_size": config.talker_config.text_vocab_size,
+            "text_hidden_size": config.talker_config.text_hidden_size,
+            "num_code_groups": config.talker_config.num_code_groups,
+            "codec_nothink_id": config.talker_config.codec_nothink_id,
+            "codec_think_bos_id": config.talker_config.codec_think_bos_id,
+            "codec_think_eos_id": config.talker_config.codec_think_eos_id,
+            "codec_pad_id": config.talker_config.codec_pad_id,
+            "codec_bos_id": config.talker_config.codec_bos_id,
+            "codec_eos_token_id": config.talker_config.codec_eos_token_id,
+        },
+    }
+    (init_dir / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    (init_dir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    st_dir = init_dir / "speech_tokenizer"
+    st_dir.mkdir(exist_ok=True)
+    (st_dir / "config.json").write_text("{}", encoding="utf-8")
+
+
+def write_synthetic_wav(path: Path, freq_hz: float, amp: float = 0.25, n_samples: int = 4800) -> Path:
+    t = np.arange(n_samples, dtype=np.float32) / 24000.0
+    wav = amp * np.sin(2.0 * math.pi * freq_hz * t).astype(np.float32)
+    sf.write(str(path), wav, 24000, subtype="FLOAT")
+    return path
+
+
+def make_synthetic_rows(tmp_path: Path, lengths: list[int], *, nick_flags: list[bool] | None = None) -> list[dict]:
+    rows = []
+    texts = ["hello", "你好", "hello world", "你好世界", "hi", "test clip", "synthetic"]
+    for i, n_frames in enumerate(lengths):
+        wav = write_synthetic_wav(tmp_path / f"clip_{i}.wav", freq_hz=220.0 + 40.0 * i)
+        codes = [[((i * 7 + f + c) % 40) + 1 for c in range(16)] for f in range(n_frames)]
+        row = {
+            "clip_id": f"clip_{i}",
+            "wav": str(wav),
+            "text": texts[i % len(texts)],
+            "audio_codes": codes,
+            "n_frames": n_frames,
+            "has_nick": bool(nick_flags[i]) if nick_flags is not None else False,
+        }
+        rows.append(row)
+    return rows
+
+
+class OracleCodePredictor(nn.Module):
+    """Deterministic oracle: maps talker hidden[0] (one-hot frame c0) at slot 0 to codebook j = (c0 + j) % 32."""
+
+    def __init__(self):
+        super().__init__()
+        self.codec_emb = nn.ModuleList([nn.Embedding(SUB_VOCAB, 32) for _ in range(15)])
+        with torch.no_grad():
+            for emb in self.codec_emb:
+                emb.weight.zero_()
+
+    def get_input_embeddings(self):
+        return self.codec_emb
+
+    def forward_finetune(self, inputs_embeds: torch.Tensor, labels=None):
+        # inputs_embeds[:, 0, :] carries the one-hot c0 indicator from the talker hidden state at p - 1.
+        base_c0 = inputs_embeds[:, 0, :32].argmax(dim=-1)  # (N,)
+        logits = torch.full((inputs_embeds.shape[0], 15, SUB_VOCAB), -100.0, dtype=torch.float32)
+        batch_idx = torch.arange(inputs_embeds.shape[0])
+        for j in range(1, 16):
+            target = (base_c0 + j) % 32
+            logits[batch_idx, j - 1, target] = 100.0
+        return types.SimpleNamespace(logits=logits, loss=None)
+
+
+class OracleTalker(nn.Module):
+    """Causal Markov oracle for codec sequence bos(2994) -> 5 -> 6 -> 7 -> 8 -> eos(2995)."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.cfg = config.talker_config
+        self.model = nn.Module()
+        self.model.text_embedding = nn.Embedding(TEXT_VOCAB, 32)
+        self.model.codec_embedding = nn.Embedding(CODEC_VOCAB, 32)
+        with torch.no_grad():
+            self.model.text_embedding.weight.zero_()
+            self.model.codec_embedding.weight.zero_()
+            # Encode identity of bos and Markov states 5, 6, 7, 8 directly into embeddings.
+            self.model.codec_embedding.weight[self.cfg.codec_bos_id, 0] = 1.0
+            for c0 in (5, 6, 7, 8):
+                self.model.codec_embedding.weight[c0, c0] = 1.0
+        self.text_projection = nn.Identity()
+        self.code_predictor = OracleCodePredictor()
+
+    def get_input_embeddings(self):
+        return self.model.codec_embedding
+
+    def forward(self, inputs_embeds: torch.Tensor, attention_mask=None, output_hidden_states: bool = True):
+        # Causal rule using only inputs_embeds[:, p, :] (no label access):
+        #   bos(dim 0) -> predict c0=5; c0=5 -> 6; c0=6 -> 7; c0=7 -> 8; c0=8 -> eos.
+        bsz, seq_len, _ = inputs_embeds.shape
+        logits = torch.full((bsz, seq_len, CODEC_VOCAB), -100.0, dtype=torch.float32)
+        hidden = torch.zeros((bsz, seq_len, 32), dtype=torch.float32)
+        for b in range(bsz):
+            for p in range(seq_len):
+                if attention_mask is not None and attention_mask[b, p] == 0:
+                    continue
+                vec = inputs_embeds[b, p]
+                if vec[0] > 0.5:
+                    next_c0 = 5
+                elif vec[5] > 0.5:
+                    next_c0 = 6
+                elif vec[6] > 0.5:
+                    next_c0 = 7
+                elif vec[7] > 0.5:
+                    next_c0 = 8
+                elif vec[8] > 0.5:
+                    next_c0 = self.cfg.codec_eos_token_id
+                else:
+                    next_c0 = self.cfg.codec_pad_id
+                logits[b, p, next_c0] = 100.0
+                if next_c0 < 32:
+                    hidden[b, p, next_c0] = 1.0
+                else:
+                    hidden[b, p, 31] = 1.0
+        return types.SimpleNamespace(logits=logits, hidden_states=((hidden,), None))
+
+
+class OracleAlignmentModel(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.talker = OracleTalker(config)
+        self.speaker_encoder = None
+
+
+class TestQwen3TTSTrainer(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(42)
+        self.cfg = make_mock_config()
+        self.proc = MockProcessor()
+
+    def test_alignment_oracle_fixed_vs_bugs(self):
+        model = OracleAlignmentModel(self.cfg)
+        codes = [[c0] + [(c0 + j) % 32 for j in range(1, 16)] for c0 in (5, 6, 7, 8)]
+        ds = train.CodesDataset(
+            [{"text": "hello", "audio_codes": codes}],
+            self.proc,
+            self.cfg,
+            pad_multiple=1,
+        )
+        batch = ds.collate_fn([ds[0]])
+
+        l0, l1, n0, n1 = train.compute_loss(model, batch, torch.device("cpu"), None, reduction="mean")
+        self.assertEqual(n0, 5)
+        self.assertEqual(n1, 4)
+        self.assertLess(float(l0), 1e-6)
+        self.assertLess(float(l1), 1e-6)
+
+        # Verify buggy variants fail with large CE on the exact same oracle output.
+        with torch.no_grad():
+            t = model.talker
+            ids = batch["input_ids"]
+            cids = batch["codec_ids"]
+            am = batch["attention_mask"]
+            labels = batch["codec_0_labels"]
+            cm = batch["codec_mask"]
+            x = t.text_projection(t.model.text_embedding(ids[:, :, 0])) * batch["text_embedding_mask"]
+            x = x + t.model.codec_embedding(ids[:, :, 1]) * batch["codec_embedding_mask"]
+            out = t(inputs_embeds=x, attention_mask=am, output_hidden_states=True)
+            lg = out.logits.float()
+
+            # Bug A: double-shifted talker (upstream logits[:-2] vs labels[2:])
+            double_shift_ce = F.cross_entropy(
+                lg[:, :-2].reshape(-1, lg.shape[-1]),
+                labels[:, 2:].reshape(-1),
+                ignore_index=-100,
+            )
+            self.assertGreater(float(double_shift_ce), 5.0)
+
+            # Bug B: leaked-hidden sub-talker (upstream h[codec_mask] instead of h[:, :-1][codec_mask[:, 1:]])
+            h = out.hidden_states[0][-1]
+            cid = cids[cm]
+            sub_leaked = t.code_predictor.forward_finetune(inputs_embeds=h[cm].unsqueeze(1))
+            leaked_ce = F.cross_entropy(sub_leaked.logits.reshape(-1, SUB_VOCAB), cid[:, 1:].reshape(-1))
+            self.assertGreater(float(leaked_ce), 5.0)
+
+            # Bug C: double-shifted sub-talker labels (upstream sl[:, :-1] vs cid[:, 2:])
+            th_fixed = h[:, :-1][cm[:, 1:]]
+            sub_fixed = t.code_predictor.forward_finetune(inputs_embeds=th_fixed.unsqueeze(1))
+            sub_double_shift_ce = F.cross_entropy(
+                sub_fixed.logits[:, :-1].reshape(-1, SUB_VOCAB),
+                cid[:, 2:].reshape(-1),
+            )
+            self.assertGreater(float(sub_double_shift_ce), 5.0)
+
+    def test_grad_accum_remainder_equivalence_and_no_epoch_leak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = make_synthetic_rows(Path(tmp), [3, 18, 5, 29, 7, 11, 21])
+            ds = train.CodesDataset(rows, self.proc, self.cfg)
+            sampler = train.LengthBucketBatchSampler(ds.sample_lengths(), batch_size=2, seed=7)
+
+            for accum in (3, 2):
+                torch.manual_seed(11)
+                model_acc = MockQwen3TTSModel(with_speaker_encoder=False)
+                model_ref = copy.deepcopy(model_acc)
+                dev = torch.device("cpu")
+
+                epoch_batches = sampler.batches_for_epoch(0)
+                self.assertEqual(len(epoch_batches), 4)  # N=7, bs=2 -> [2,2,2,1]
+
+                step_count = 0
+                for start in range(0, len(epoch_batches), accum):
+                    group_batches = epoch_batches[start:start + accum]
+                    group_indices = [idx for b in group_batches for idx in b]
+                    micro_batches = [ds.collate_fn([ds[idx] for idx in b]) for b in group_batches]
+                    full_batch = ds.collate_fn([ds[idx] for idx in group_indices])
+
+                    model_acc.zero_grad(set_to_none=True)
+                    model_ref.zero_grad(set_to_none=True)
+
+                    acc_loss, acc_l0, acc_l1, frames = train.accumulate_step(model_acc, micro_batches, dev, None)
+                    ref_l0, ref_l1, _n0, ref_n1 = train.compute_loss(model_ref, full_batch, dev, None, reduction="mean")
+                    (ref_l0 + 0.3 * ref_l1).backward()
+
+                    self.assertEqual(frames, ref_n1)
+                    self.assertAlmostEqual(acc_l0, float(ref_l0.detach()), delta=1e-5)
+                    self.assertAlmostEqual(acc_l1, float(ref_l1.detach()), delta=1e-5)
+                    self.assertAlmostEqual(acc_loss, float((ref_l0 + 0.3 * ref_l1).detach()), delta=1e-5)
+
+                    for (n_a, p_a), (n_r, p_r) in zip(model_acc.named_parameters(), model_ref.named_parameters()):
+                        self.assertEqual(n_a, n_r)
+                        if p_r.grad is None:
+                            self.assertIsNone(p_a.grad)
+                        else:
+                            max_diff = float((p_a.grad - p_r.grad).abs().max())
+                            self.assertLess(max_diff, 1e-5, msg=f"grad mismatch on {n_a} (accum={accum}, step={step_count})")
+
+                    step_count += 1
+                self.assertEqual(step_count, math.ceil(len(epoch_batches) / accum))
+
+            # Verify no gradient leaks across epoch boundary: epoch 0 remainder is flushed, epoch 1 starts fresh.
+            with tempfile.TemporaryDirectory() as run_tmp:
+                run_dir = Path(run_tmp)
+                init_dir = run_dir / "init"
+                write_synthetic_init_dir(init_dir, self.cfg)
+                train_jsonl = run_dir / "train.jsonl"
+                train_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                log_path = run_dir / "train.jsonl.log"
+
+                def _fake_from_pretrained(*args, **kwargs):
+                    torch.manual_seed(123)
+                    return types.SimpleNamespace(
+                        model=MockQwen3TTSModel(with_speaker_encoder=True),
+                        processor=self.proc,
+                    )
+
+                with mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                     mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                    rc = train.main([
+                        "--init-model", str(init_dir),
+                        "--train-jsonl", str(train_jsonl),
+                        "--out", str(run_dir / "out"),
+                        "--log", str(log_path),
+                        "--device", "cpu",
+                        "--precision", "fp32",
+                        "--batch", "2",
+                        "--accum", "3",
+                        "--epochs", "2",
+                        "--seed", "7",
+                    ])
+                self.assertEqual(rc, train.EXIT_COMPLETE)
+                events = [json.loads(l) for l in log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+                step_events = [e for e in events if "step" in e and "event" not in e]
+                self.assertEqual(len(step_events), 4)  # 2 steps in epoch 1 (flush tail), 2 steps in epoch 2
+                self.assertEqual([e["epoch"] for e in step_events], [1, 1, 2, 2])
+                self.assertEqual([e["frames"] for e in step_events], [
+                    sum(rows[i]["n_frames"] for b in sampler.batches_for_epoch(0)[:3] for i in b),
+                    sum(rows[i]["n_frames"] for b in sampler.batches_for_epoch(0)[3:] for i in b),
+                    sum(rows[i]["n_frames"] for b in sampler.batches_for_epoch(1)[:3] for i in b),
+                    sum(rows[i]["n_frames"] for b in sampler.batches_for_epoch(1)[3:] for i in b),
+                ])
+
+    def test_lora_save_every_epoch_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            init_dir = tmp_path / "init"
+            write_synthetic_init_dir(init_dir, self.cfg)
+            rows = make_synthetic_rows(tmp_path, [4, 6])
+            ds = train.CodesDataset(rows, self.proc, self.cfg)
+            batch = ds.collate_fn([ds[0], ds[1]])
+
+            torch.manual_seed(0)
+            model = MockQwen3TTSModel(with_speaker_encoder=True)
+            train.prepare_model_for_training(model, "fp32-autocast")
+            trainable = train.apply_lora(model, lora_r=4, lora_alpha=8)
+            base_keys = sorted(
+                k for k in MockQwen3TTSModel(with_speaker_encoder=False).state_dict().keys()
+                if not k.startswith("speaker_encoder")
+            )
+
+            groups = train.build_param_groups(trainable, 0.01)
+            self.assertEqual(len(groups), 2)
+            self.assertIn(
+                id(trainable.get_base_model().talker.model.codec_embedding.weight),
+                {id(p) for p in groups[1]["params"]},
+            )
+            opt = torch.optim.AdamW(groups, lr=1e-2)
+            for ep in (1, 2):
+                opt.zero_grad(set_to_none=True)
+                l0, l1, _, _ = train.compute_loss(trainable, batch, torch.device("cpu"), torch.bfloat16)
+                (l0 + 0.3 * l1).backward()
+                if ep == 1:
+                    row_grad = trainable.get_base_model().talker.model.codec_embedding.weight.grad[train.SPK_ROW]
+                    self.assertGreater(float(row_grad.abs().sum()), 0.0)
+                opt.step()
+
+                ckpt_dir = tmp_path / f"checkpoint-epoch-{ep}"
+                train.save_checkpoint(init_dir, ckpt_dir, trainable, "test_speaker", lora=True, dtype=torch.bfloat16)
+
+                saved = load_file(str(ckpt_dir / "model.safetensors"))
+                self.assertEqual(sorted(saved.keys()), base_keys)
+                self.assertFalse(any(".lora_" in k or ".base_layer." in k or k.startswith("base_model.") for k in saved))
+
+                ref_merged = copy.deepcopy(trainable).merge_and_unload()
+                ref_sd = {
+                    k: v.detach().to("cpu", torch.bfloat16)
+                    for k, v in ref_merged.state_dict().items()
+                    if not k.startswith("speaker_encoder")
+                }
+                for k in ref_sd:
+                    self.assertTrue(torch.equal(saved[k], ref_sd[k]), msg=f"mismatch at epoch {ep} key {k}")
+
+                # Adapters must remain unmerged and trainable after save_checkpoint.
+                self.assertFalse(any(getattr(m, "merged", False) for m in trainable.modules()))
+                lora_params = [p for n, p in trainable.named_parameters() if "lora_" in n]
+                self.assertTrue(lora_params and all(p.requires_grad for p in lora_params))
+                if ep == 1:
+                    ep1_lora_b = [p.detach().clone() for n, p in trainable.named_parameters() if "lora_B" in n]
+                else:
+                    ep2_lora_b = [p.detach().clone() for n, p in trainable.named_parameters() if "lora_B" in n]
+                    self.assertTrue(any(not torch.equal(a, b) for a, b in zip(ep1_lora_b, ep2_lora_b)))
+
+    def test_param_groups_text_emb_bf16_row3000_and_speaker_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            init_dir = tmp_path / "init"
+            write_synthetic_init_dir(init_dir, self.cfg)
+            rows = make_synthetic_rows(tmp_path, [4, 5, 6])
+
+            # 1) speaker_encoder present + spk_clips=0 averages ALL train clips + fp32-autocast bf16 text_embedding
+            torch.manual_seed(0)
+            model = MockQwen3TTSModel(with_speaker_encoder=True, with_speech_tokenizer=True)
+            train.prepare_model_for_training(model, "fp32-autocast")
+            self.assertEqual(model.talker.model.text_embedding.weight.dtype, torch.bfloat16)
+            self.assertFalse(model.talker.model.text_embedding.weight.requires_grad)
+            self.assertTrue(all(not p.requires_grad for p in model.speaker_encoder.parameters()))
+            self.assertTrue(all(not p.requires_grad for p in model.speech_tokenizer.parameters()))
+
+            groups = train.build_param_groups(model, weight_decay=0.01)
+            self.assertEqual(len(groups), 2)
+            decay_params, no_decay_params = groups[0]["params"], groups[1]["params"]
+            self.assertEqual(groups[0]["weight_decay"], 0.01)
+            self.assertEqual(groups[1]["weight_decay"], 0.0)
+            no_decay_ids = {id(p) for p in no_decay_params}
+            decay_ids = {id(p) for p in decay_params}
+            self.assertNotIn(id(model.talker.model.text_embedding.weight), no_decay_ids | decay_ids)
+            self.assertIn(id(model.talker.model.codec_embedding.weight), no_decay_ids)
+            for name, p in model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if p.ndim < 2 or name == "talker.model.codec_embedding.weight":
+                    self.assertIn(id(p), no_decay_ids, msg=f"{name} should have wd=0.0")
+                else:
+                    self.assertIn(id(p), decay_ids, msg=f"{name} should have wd=0.01")
+
+            spk_init = train.init_speaker_row(model, rows, torch.device("cpu"), spk_clips=0, seed=0)
+            with torch.no_grad():
+                expected_vecs = [model.speaker_encoder(train.mels(sf.read(r["wav"], dtype="float32")[0])).float() for r in rows]
+                expected_mean = torch.cat(expected_vecs, dim=0).mean(0)
+            self.assertTrue(torch.allclose(spk_init, expected_mean, atol=1e-6))
+            self.assertEqual(model.talker.model.codec_embedding.weight.dtype, torch.float32)
+
+            # Sampling option (--spk-clips 2) differs from full-train mean when clips differ
+            spk_sampled = train.init_speaker_row(model, rows, torch.device("cpu"), spk_clips=2, seed=0)
+            self.assertFalse(torch.allclose(spk_sampled, expected_mean, atol=1e-6))
+            # Restore full-train mean for the remainder of the test
+            train.init_speaker_row(model, rows, torch.device("cpu"), spk_clips=0, seed=0)
+
+            # Verify row 3000 receives gradient, updates on step, and is saved without overwrite.
+            ds = train.CodesDataset(rows[:2], self.proc, self.cfg)
+            batch = ds.collate_fn([ds[0], ds[1]])
+            opt = torch.optim.AdamW(groups, lr=1e-2)
+            l0, l1, _, _ = train.compute_loss(model, batch, torch.device("cpu"), torch.bfloat16)
+            (l0 + 0.3 * l1).backward()
+            row_grad = model.talker.model.codec_embedding.weight.grad[train.SPK_ROW].detach().clone()
+            self.assertGreater(float(row_grad.abs().sum()), 0.0)
+            row_before = model.talker.model.codec_embedding.weight[train.SPK_ROW].detach().clone()
+            opt.step()
+            row_after = model.talker.model.codec_embedding.weight[train.SPK_ROW].detach().clone()
+            self.assertFalse(torch.allclose(row_before, row_after))
+
+            ckpt_dir = tmp_path / "ckpt_row3000"
+            train.save_checkpoint(init_dir, ckpt_dir, model, "test_speaker", lora=False, dtype=torch.bfloat16)
+            saved = load_file(str(ckpt_dir / "model.safetensors"))
+            self.assertTrue(torch.equal(saved["talker.model.codec_embedding.weight"][train.SPK_ROW], row_after.to(torch.bfloat16)))
+            cfg_saved = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_saved["tts_model_type"], "custom_voice")
+            self.assertEqual(cfg_saved["talker_config"]["spk_id"], {"test_speaker": train.SPK_ROW})
+
+            # 2) speaker_encoder=None guards and works with --spk-init-row and --spk-embed-path (.npy & .pt)
+            no_enc = MockQwen3TTSModel(with_speaker_encoder=False)
+            with self.assertRaises(ValueError):
+                train.init_speaker_row(no_enc, rows, torch.device("cpu"))
+
+            train.init_speaker_row(no_enc, rows, torch.device("cpu"), spk_init_row=42)
+            self.assertTrue(
+                torch.equal(no_enc.talker.model.codec_embedding.weight[train.SPK_ROW],
+                            no_enc.talker.model.codec_embedding.weight[42])
+            )
+
+            vec = np.linspace(-0.5, 0.5, HIDDEN, dtype=np.float32)
+            npy_path = tmp_path / "spk.npy"
+            np.save(npy_path, vec)
+            train.init_speaker_row(no_enc, rows, torch.device("cpu"), spk_embed_path=npy_path)
+            self.assertTrue(torch.allclose(no_enc.talker.model.codec_embedding.weight[train.SPK_ROW], torch.from_numpy(vec)))
+
+            pt_path = tmp_path / "spk.pt"
+            torch.save(torch.from_numpy(vec * 2.0), pt_path)
+            train.init_speaker_row(no_enc, rows, torch.device("cpu"), spk_embed_path=pt_path)
+            self.assertTrue(torch.allclose(no_enc.talker.model.codec_embedding.weight[train.SPK_ROW], torch.from_numpy(vec * 2.0)))
+
+    def test_resume_mid_epoch_and_epoch_boundary_and_deadlines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            init_dir = tmp_path / "init"
+            write_synthetic_init_dir(init_dir, self.cfg)
+            rows = make_synthetic_rows(tmp_path, [4, 6, 8, 5, 7, 9, 10])
+            (tmp_path / "val").mkdir(exist_ok=True)
+            val_rows = make_synthetic_rows(tmp_path / "val", [5, 7])
+
+            train_jsonl = tmp_path / "train.jsonl"
+            val_jsonl = tmp_path / "val.jsonl"
+            train_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            val_jsonl.write_text("\n".join(json.dumps(r) for r in val_rows) + "\n", encoding="utf-8")
+
+            def _fake_from_pretrained(*args, **kwargs):
+                torch.manual_seed(999)
+                return types.SimpleNamespace(
+                    model=MockQwen3TTSModel(with_speaker_encoder=True),
+                    processor=self.proc,
+                )
+
+            def _step_records(log_file: Path) -> list[dict]:
+                return [
+                    json.loads(l)
+                    for l in log_file.read_text(encoding="utf-8").splitlines()
+                    if l.strip() and "step" in json.loads(l) and "event" not in json.loads(l)
+                ]
+
+            # 1) Uninterrupted 2-epoch baseline (N=7, bs=2, accum=2 -> 2 steps/epoch, 4 total steps)
+            base_log = tmp_path / "base.jsonl"
+            base_out = tmp_path / "base_out"
+            with mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                 mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                rc = train.main([
+                    "--init-model", str(init_dir),
+                    "--train-jsonl", str(train_jsonl),
+                    "--val-jsonl", str(val_jsonl),
+                    "--out", str(base_out),
+                    "--log", str(base_log),
+                    "--device", "cpu",
+                    "--precision", "fp32",
+                    "--batch", "2",
+                    "--accum", "2",
+                    "--lr", "1e-3",
+                    "--warmup", "2",
+                    "--cosine-min", "0.1",
+                    "--epochs", "2",
+                    "--save-epochs", "1,2",
+                    "--seed", "5",
+                ])
+            self.assertEqual(rc, train.EXIT_COMPLETE)
+            base_steps = _step_records(base_log)
+            self.assertEqual(len(base_steps), 4)
+            self.assertTrue((base_out / "checkpoint-epoch-1" / "model.safetensors").is_file())
+            self.assertTrue((base_out / "checkpoint-epoch-2" / "model.safetensors").is_file())
+
+            # 2) Mid-epoch interrupt after step 1, then resume to completion
+            mid_resume = tmp_path / "mid_resume"
+            mid_log = tmp_path / "mid.jsonl"
+            mid_out = tmp_path / "mid_out"
+            clock = {"t": 1000.0}
+
+            def _fake_now_mid():
+                clock["t"] += 1.0
+                return clock["t"]
+
+            # Deadline chosen so remaining_s < 300 right after step 1 finishes
+            env = {**os.environ, "GPU_LOCK_DEADLINE_EPOCH_S": "1250"}
+            with mock.patch.dict(os.environ, env, clear=False), \
+                 mock.patch.object(train, "_now", side_effect=_fake_now_mid), \
+                 mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                 mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                rc1 = train.main([
+                    "--init-model", str(init_dir),
+                    "--train-jsonl", str(train_jsonl),
+                    "--val-jsonl", str(val_jsonl),
+                    "--out", str(mid_out),
+                    "--log", str(mid_log),
+                    "--device", "cpu",
+                    "--precision", "fp32",
+                    "--batch", "2",
+                    "--accum", "2",
+                    "--lr", "1e-3",
+                    "--warmup", "2",
+                    "--cosine-min", "0.1",
+                    "--epochs", "2",
+                    "--save-epochs", "1,2",
+                    "--resume", str(mid_resume),
+                    "--deadline-margin-s", "300",
+                    "--seed", "5",
+                ])
+            self.assertEqual(rc1, train.EXIT_DEADLINE)
+            self.assertTrue((mid_resume / "state.pt").is_file())
+            self.assertEqual([p.name for p in tmp_path.glob(".mid_resume.*")], [])
+            self.assertEqual(len(_step_records(mid_log)), 1)
+
+            # Resume without deadline -> completes steps 2..4, exits 10
+            clean_env = {k: v for k, v in os.environ.items() if k != "GPU_LOCK_DEADLINE_EPOCH_S"}
+            with mock.patch.dict(os.environ, clean_env, clear=True), \
+                 mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                 mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                rc2 = train.main([
+                    "--init-model", str(init_dir),
+                    "--train-jsonl", str(train_jsonl),
+                    "--val-jsonl", str(val_jsonl),
+                    "--out", str(mid_out),
+                    "--log", str(mid_log),
+                    "--device", "cpu",
+                    "--precision", "fp32",
+                    "--batch", "2",
+                    "--accum", "2",
+                    "--lr", "1e-3",
+                    "--warmup", "2",
+                    "--cosine-min", "0.1",
+                    "--epochs", "2",
+                    "--save-epochs", "1,2",
+                    "--resume", str(mid_resume),
+                    "--seed", "5",
+                ])
+            self.assertEqual(rc2, train.EXIT_COMPLETE)
+            self.assertTrue(train.is_resume_finished(mid_resume))
+            self.assertFalse((mid_resume / "state.pt").exists())
+
+            mid_steps = _step_records(mid_log)
+            self.assertEqual(len(mid_steps), 4)
+            for bs, ms in zip(base_steps, mid_steps):
+                self.assertEqual(bs["step"], ms["step"])
+                self.assertAlmostEqual(bs["loss"], ms["loss"], delta=1e-5)
+                self.assertAlmostEqual(bs["lr"], ms["lr"], delta=1e-12)
+
+            # 3) Running --resume on a finished state exits 10 immediately without loading the model
+            with mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=AssertionError("should not load")):
+                rc_done = train.main([
+                    "--init-model", str(init_dir),
+                    "--train-jsonl", str(train_jsonl),
+                    "--out", str(mid_out),
+                    "--resume", str(mid_resume),
+                ])
+            self.assertEqual(rc_done, train.EXIT_COMPLETE)
+
+            # 4) Epoch-boundary interrupt (before_val after step 2) then resume
+            ep_resume = tmp_path / "ep_resume"
+            ep_log = tmp_path / "ep.jsonl"
+            ep_out = tmp_path / "ep_out"
+            ep_clock = {"t": 1000.0, "steps": 0}
+            orig_acc_step = train.accumulate_step
+
+            def _counting_acc_step(*args, **kwargs):
+                ep_clock["steps"] += 1
+                res = orig_acc_step(*args, **kwargs)
+                if ep_clock["steps"] >= 2:
+                    ep_clock["t"] = 1250.0
+                return res
+
+            ep_env = {**os.environ, "GPU_LOCK_DEADLINE_EPOCH_S": "1500"}
+            with mock.patch.dict(os.environ, ep_env, clear=False), \
+                 mock.patch.object(train, "_now", side_effect=lambda: ep_clock["t"]), \
+                 mock.patch.object(train, "accumulate_step", side_effect=_counting_acc_step), \
+                 mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                 mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                rc_ep1 = train.main([
+                    "--init-model", str(init_dir),
+                    "--train-jsonl", str(train_jsonl),
+                    "--val-jsonl", str(val_jsonl),
+                    "--out", str(ep_out),
+                    "--log", str(ep_log),
+                    "--device", "cpu",
+                    "--precision", "fp32",
+                    "--batch", "2",
+                    "--accum", "2",
+                    "--lr", "1e-3",
+                    "--warmup", "2",
+                    "--cosine-min", "0.1",
+                    "--epochs", "2",
+                    "--save-epochs", "1,2",
+                    "--resume", str(ep_resume),
+                    "--deadline-margin-s", "300",
+                    "--seed", "5",
+                ])
+            self.assertEqual(rc_ep1, train.EXIT_DEADLINE)
+            ep_events1 = [json.loads(l) for l in ep_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            deadline_ev = [e for e in ep_events1 if e.get("event") == "deadline_exit"][0]
+            self.assertEqual(deadline_ev["reason"], "before_val")
+            self.assertEqual(deadline_ev["step"], 2)
+
+            with mock.patch.dict(os.environ, clean_env, clear=True), \
+                 mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                 mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                rc_ep2 = train.main([
+                    "--init-model", str(init_dir),
+                    "--train-jsonl", str(train_jsonl),
+                    "--val-jsonl", str(val_jsonl),
+                    "--out", str(ep_out),
+                    "--log", str(ep_log),
+                    "--device", "cpu",
+                    "--precision", "fp32",
+                    "--batch", "2",
+                    "--accum", "2",
+                    "--lr", "1e-3",
+                    "--warmup", "2",
+                    "--cosine-min", "0.1",
+                    "--epochs", "2",
+                    "--save-epochs", "1,2",
+                    "--resume", str(ep_resume),
+                    "--seed", "5",
+                ])
+            self.assertEqual(rc_ep2, train.EXIT_COMPLETE)
+            ep_steps = _step_records(ep_log)
+            self.assertEqual(len(ep_steps), 4)
+            for bs, es in zip(base_steps, ep_steps):
+                self.assertAlmostEqual(bs["loss"], es["loss"], delta=1e-5)
+                self.assertAlmostEqual(bs["lr"], es["lr"], delta=1e-12)
+
+    def test_bucket_sampler_determinism_and_longest_first(self):
+        lengths = [12, 95, 34, 88, 15, 40, 102, 19, 99, 25]
+        s1 = train.LengthBucketBatchSampler(lengths, batch_size=3, seed=42, longest_first=False)
+        s2 = train.LengthBucketBatchSampler(lengths, batch_size=3, seed=42, longest_first=False)
+        s3 = train.LengthBucketBatchSampler(lengths, batch_size=3, seed=99, longest_first=False)
+
+        self.assertEqual(s1.batches_for_epoch(0), s2.batches_for_epoch(0))
+        self.assertEqual(s1.batches_for_epoch(1), s2.batches_for_epoch(1))
+        self.assertNotEqual(s1.batches_for_epoch(0), s1.batches_for_epoch(1))
+        self.assertNotEqual(s1.batches_for_epoch(0), s3.batches_for_epoch(0))
+
+        # Check all indices appear exactly once
+        flat = [i for b in s1.batches_for_epoch(0) for i in b]
+        self.assertEqual(sorted(flat), list(range(len(lengths))))
+
+        # Longest-first places the 3 longest items (102->idx6, 99->idx8, 95->idx1) in batch 0 of epoch 0
+        lf = train.LengthBucketBatchSampler(lengths, batch_size=3, seed=42, longest_first=True)
+        b0 = lf.batches_for_epoch(0)[0]
+        self.assertEqual(set(b0), {6, 8, 1})
+
+    def test_padding_multiple_of_32_and_spk_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Construct items whose unpadded collated lengths hit non-multiples and exact multiple 32.
+            rows = make_synthetic_rows(Path(tmp), [5, 19, 24])
+            ds = train.CodesDataset(rows, self.proc, self.cfg, pad_multiple=32)
+
+            b_short = ds.collate_fn([ds[0]])
+            self.assertEqual(b_short["input_ids"].shape[1] % 32, 0)
+            self.assertEqual(b_short["input_ids"].shape[1], 32)
+            self.assertEqual(int(b_short["input_ids"][0, 6, 1]), train.SPK_ROW)
+            self.assertTrue(bool(b_short["codec_embedding_mask"][0, 6, 0]))
+
+            unpadded_len = ds.sample_lengths()[0]
+            self.assertLess(unpadded_len, 32)
+            self.assertTrue(torch.all(b_short["attention_mask"][0, unpadded_len:] == 0))
+            self.assertTrue(torch.all(b_short["codec_0_labels"][0, unpadded_len:] == -100))
+            self.assertFalse(bool(b_short["text_embedding_mask"][0, unpadded_len:].any()))
+            self.assertFalse(bool(b_short["codec_embedding_mask"][0, unpadded_len:].any()))
+            self.assertFalse(bool(b_short["codec_mask"][0, unpadded_len:].any()))
+
+            # Check exact multiple of 32 is not over-padded to 64
+            exact_text = "hi"
+            exact_tlen = self.proc(f"<|im_start|>assistant\n{exact_text}<|im_end|>\n<|im_start|>assistant\n")["input_ids"].shape[1] - 5
+            needed_codes = 32 - exact_tlen - 8
+            exact_row = make_synthetic_rows(Path(tmp), [needed_codes])[0]
+            exact_row["text"] = exact_text
+            ds_exact = train.CodesDataset([exact_row], self.proc, self.cfg, pad_multiple=32)
+            b_exact = ds_exact.collate_fn([ds_exact[0]])
+            self.assertEqual(b_exact["input_ids"].shape[1], 32)
+
+            # Longer batch pads to 64
+            b_long = ds.collate_fn([ds[2]])
+            self.assertEqual(b_long["input_ids"].shape[1], 64)
+
+    def test_nick_oversample_counts_and_save_epochs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            init_dir = tmp_path / "init"
+            write_synthetic_init_dir(init_dir, self.cfg)
+            rows = make_synthetic_rows(tmp_path, [4, 5, 6], nick_flags=[True, False, True])
+            (tmp_path / "val").mkdir(exist_ok=True)
+            val_rows = make_synthetic_rows(tmp_path / "val", [4, 5], nick_flags=[True, False])
+
+            expanded = train.expand_nick_oversample(rows, 3)
+            self.assertEqual(len(expanded), 7)  # 3 + 1 + 3
+            self.assertEqual(sum(1 for r in expanded if r["clip_id"] == "clip_0"), 3)
+            self.assertEqual(sum(1 for r in expanded if r["clip_id"] == "clip_1"), 1)
+            self.assertEqual(sum(1 for r in expanded if r["clip_id"] == "clip_2"), 3)
+
+            train_jsonl = tmp_path / "train.jsonl"
+            val_jsonl = tmp_path / "val.jsonl"
+            train_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            val_jsonl.write_text("\n".join(json.dumps(r) for r in val_rows) + "\n", encoding="utf-8")
+            out_dir = tmp_path / "out"
+            log_path = tmp_path / "run.jsonl"
+
+            def _fake_from_pretrained(*args, **kwargs):
+                torch.manual_seed(0)
+                return types.SimpleNamespace(
+                    model=MockQwen3TTSModel(with_speaker_encoder=True),
+                    processor=self.proc,
+                )
+
+            with mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                 mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                rc = train.main([
+                    "--init-model", str(init_dir),
+                    "--train-jsonl", str(train_jsonl),
+                    "--val-jsonl", str(val_jsonl),
+                    "--out", str(out_dir),
+                    "--log", str(log_path),
+                    "--device", "cpu",
+                    "--precision", "fp32",
+                    "--batch", "2",
+                    "--accum", "1",
+                    "--epochs", "4",
+                    "--save-epochs", "2,4",
+                    "--nick-oversample", "3",
+                ])
+            self.assertEqual(rc, train.EXIT_COMPLETE)
+
+            events = [json.loads(l) for l in log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            start_ev = [e for e in events if e.get("event") == "start"][0]
+            self.assertEqual(start_ev["train_clips"], 3)
+            self.assertEqual(start_ev["train_clips_effective"], 7)
+            self.assertEqual(start_ev["val_clips"], 2)  # val never oversampled
+
+            val_events = [e for e in events if e.get("event") == "val"]
+            self.assertEqual([e["epoch"] for e in val_events], [1, 2, 3, 4])
+
+            save_events = [e for e in events if e.get("event") == "save"]
+            self.assertEqual([e["epoch"] for e in save_events], [2, 4])
+            self.assertFalse((out_dir / "checkpoint-epoch-1").exists())
+            self.assertTrue((out_dir / "checkpoint-epoch-2" / "model.safetensors").is_file())
+            self.assertFalse((out_dir / "checkpoint-epoch-3").exists())
+            self.assertTrue((out_dir / "checkpoint-epoch-4" / "model.safetensors").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

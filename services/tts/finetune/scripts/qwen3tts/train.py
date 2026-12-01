@@ -2,15 +2,17 @@
 """Qwen3-TTS 12Hz single-speaker SFT on Apple Silicon (PyTorch MPS). Port of the official finetuning/sft_12hz.py.
 
 Same objective as upstream: talker CE on codebook 0 (+ EOS) + 0.3 x code-predictor CE on codebooks 1..15, speaker
-embedding injected at position 6 and written into codec_embedding row 3000 of the saved custom_voice checkpoint.
+embedding injected at position 6 and trained end-to-end in codec_embedding row 3000 of the saved custom_voice model.
 Differences from upstream (each one a flag or a documented choice):
   - device mps / cpu, SDPA attention (no flash-attn on Metal), no accelerate;
-  - --precision fp32-autocast (FP32 master weights + AdamW state, bf16 autocast forward; default) or bf16 (upstream:
-    pure bf16 weights + AdamW, small updates round away at lr 2e-6..2e-5);
-  - the speaker embedding is ONE fixed vector: the mean x-vector of --spk-clips training clips (upstream takes the first
-    batch's embedding and feeds each batch its own ref), so training and the saved row 3000 agree;
-  - optional LoRA (--lora-r > 0, peft) on the talker / code-predictor linear layers;
-  - step log (loss, step time, frames/s, MPS driver memory) to --log as jsonl; --max-steps for smoke tests.
+  - --precision fp32-autocast (FP32 master weights + AdamW state, bf16 autocast forward, frozen bf16 text_embedding;
+    default) or bf16 or fp32;
+  - speaker row 3000 initialized from mean train x-vector (--spk-clips 0 = all), or --spk-embed-path / --spk-init-row
+    when model.speaker_encoder is None, and trained end-to-end without forward/save overwrite;
+  - length-bucketed batching, sequence padding to multiple of 32, exact token-weighted grad accumulation across uneven
+    tail micro-batches, non-destructive LoRA adapter merge/unmerge on save, and decoupled weight decay;
+  - atomic single-copy --resume and GPU_LOCK_DEADLINE_EPOCH_S slice deadline exits (0 = yield, 10 = complete);
+  - step/event log (accumulated loss, lr, grad norm, frames/s, MPS memory, resume/save/deadline events) to --log.
 
   train.py --init-model DIR --train-jsonl CODES.jsonl --out DIR [--val-jsonl CODES.jsonl] [--batch 4] [--accum 1]
            [--lr 2e-5] [--epochs 3] [--max-steps N] [--speaker-name NAME] [--save-every-epoch] [--save-final]
@@ -38,21 +40,161 @@ from qwen_tts.core.models.modeling_qwen3_tts import mel_spectrogram  # noqa: E40
 from transformers import AutoConfig  # noqa: E402
 
 SPK_ROW = 3000
+PAD_MULTIPLE = 32
+EXIT_DEADLINE = 0
+EXIT_COMPLETE = 10
+LORA_TARGET_MODULES = (
+    r"talker\.(model|code_predictor\.model)\.layers\.\d+\."
+    r"(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)"
+)
+
+
+def _now() -> float:
+    return time.time()
+
+
+def parse_save_epochs(spec: str) -> set[int]:
+    """Parse comma-separated 1-based epoch numbers into a set."""
+    if not spec or not spec.strip():
+        return set()
+    out: set[int] = set()
+    for raw in spec.split(","):
+        tok = raw.strip()
+        if not tok:
+            raise ValueError(f"Empty epoch entry in --save-epochs={spec!r}")
+        ep = int(tok)
+        if ep < 1:
+            raise ValueError(f"--save-epochs entries must be >= 1 (1-based), got {ep}")
+        out.add(ep)
+    return out
+
+
+def expand_nick_oversample(rows: list[dict], factor: int) -> list[dict]:
+    """Repeat training rows with has_nick=True `factor` times per epoch."""
+    if factor < 1:
+        raise ValueError(f"--nick-oversample must be >= 1, got {factor}")
+    if factor == 1:
+        return list(rows)
+    out: list[dict] = []
+    for row in rows:
+        copies = factor if row.get("has_nick") else 1
+        out.extend([row] * copies)
+    return out
+
+
+def _pad_seq_dim(tensor: torch.Tensor, pad: int, value) -> torch.Tensor:
+    if pad <= 0:
+        return tensor
+    tail = tensor.new_full((tensor.shape[0], pad, *tensor.shape[2:]), value)
+    return torch.cat([tensor, tail], dim=1)
 
 
 class CodesDataset(TTSDataset):
-    """Upstream TTSDataset without the per-item reference mel (the speaker vector is fixed)."""
+    """Upstream TTSDataset with fixed speaker row 3000 and sequence padding to a multiple of 32."""
+
+    def __init__(self, data_list, processor, config, lag_num=-1, pad_multiple=PAD_MULTIPLE, spk_row=SPK_ROW):
+        super().__init__(data_list, processor, config, lag_num=lag_num)
+        self.pad_multiple = int(pad_multiple)
+        self.spk_row = int(spk_row)
 
     def __getitem__(self, idx):
         item = self.data_list[idx]
         text_ids = self._tokenize_texts(self._build_assistant_text(item["text"]))
-        return {"text_ids": text_ids[:, :-5], "audio_codes": torch.tensor(item["audio_codes"], dtype=torch.long),
-                "ref_mel": torch.zeros(1, 1, 128)}
+        return {
+            "text_ids": text_ids[:, :-5],
+            "audio_codes": torch.tensor(item["audio_codes"], dtype=torch.long),
+            "ref_mel": torch.zeros(1, 1, 128),
+        }
+
+    def sample_lengths(self) -> list[int]:
+        """Exact collated sequence length (before padding to multiple) for each dataset row."""
+        text_len_cache: dict[str, int] = {}
+        lengths: list[int] = []
+        for item in self.data_list:
+            text = item["text"]
+            tlen = text_len_cache.get(text)
+            if tlen is None:
+                tids = self._tokenize_texts(self._build_assistant_text(text))
+                tlen = int(tids.shape[1] - 5)
+                text_len_cache[text] = tlen
+            lengths.append(tlen + len(item["audio_codes"]) + 8)
+        return lengths
+
+    def collate_fn(self, batch):
+        out = super().collate_fn(batch)
+        out["input_ids"][:, 6, 1] = self.spk_row
+        out["codec_embedding_mask"][:, 6] = True
+        seq_len = int(out["input_ids"].shape[1])
+        if self.pad_multiple > 1 and seq_len % self.pad_multiple != 0:
+            pad = self.pad_multiple - (seq_len % self.pad_multiple)
+            out["input_ids"] = _pad_seq_dim(out["input_ids"], pad, 0)
+            out["codec_ids"] = _pad_seq_dim(out["codec_ids"], pad, 0)
+            out["attention_mask"] = _pad_seq_dim(out["attention_mask"], pad, 0)
+            out["codec_0_labels"] = _pad_seq_dim(out["codec_0_labels"], pad, -100)
+            out["text_embedding_mask"] = _pad_seq_dim(out["text_embedding_mask"], pad, False)
+            out["codec_embedding_mask"] = _pad_seq_dim(out["codec_embedding_mask"], pad, False)
+            out["codec_mask"] = _pad_seq_dim(out["codec_mask"], pad, False)
+        return out
+
+
+class LengthBucketBatchSampler(torch.utils.data.Sampler):
+    """Deterministic length-bucketed batch sampler with optional longest-first epoch-0 batch."""
+
+    def __init__(self, lengths: list[int], batch_size: int, seed: int = 0, longest_first: bool = False):
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        self.lengths = [int(x) for x in lengths]
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.longest_first = bool(longest_first)
+        self._epoch = 0
+        self._start_batch = 0
+
+    @property
+    def num_batches_per_epoch(self) -> int:
+        return math.ceil(len(self.lengths) / self.batch_size) if self.lengths else 0
+
+    def batches_for_epoch(self, epoch: int) -> list[list[int]]:
+        if not self.lengths:
+            return []
+        rng = random.Random(f"{self.seed}:{epoch}")
+        order = list(range(len(self.lengths)))
+        # Descending order ensures batch 0 holds `batch_size` longest samples when longest_first is set.
+        order.sort(key=lambda i: (self.lengths[i], rng.random()), reverse=True)
+        batches = [order[i:i + self.batch_size] for i in range(0, len(order), self.batch_size)]
+        if self.longest_first and epoch == 0 and len(batches) > 1:
+            first = batches[0]
+            rest = batches[1:]
+            rng.shuffle(rest)
+            batches = [first] + rest
+        else:
+            rng.shuffle(batches)
+        return batches
+
+    def set_epoch(self, epoch: int, start_batch: int = 0):
+        self._epoch = int(epoch)
+        self._start_batch = max(0, int(start_batch))
+
+    def __iter__(self):
+        batches = self.batches_for_epoch(self._epoch)
+        for batch in batches[self._start_batch:]:
+            yield batch
+
+    def __len__(self) -> int:
+        return max(0, self.num_batches_per_epoch - self._start_batch)
 
 
 def mels(wav: np.ndarray) -> torch.Tensor:
-    return mel_spectrogram(torch.from_numpy(wav).unsqueeze(0), n_fft=1024, num_mels=128, sampling_rate=24000,
-                           hop_size=256, win_size=1024, fmin=0, fmax=12000).transpose(1, 2)
+    return mel_spectrogram(
+        torch.from_numpy(wav).unsqueeze(0),
+        n_fft=1024,
+        num_mels=128,
+        sampling_rate=24000,
+        hop_size=256,
+        win_size=1024,
+        fmin=0,
+        fmax=12000,
+    ).transpose(1, 2)
 
 
 def mem_mb():
@@ -61,7 +203,152 @@ def mem_mb():
     return None, None
 
 
-def compute_loss(model, batch, spk, dev, amp_dtype):
+def prepare_model_for_training(model, precision: str):
+    """Freeze encoder/tokenizer components and keep frozen talker.model.text_embedding in bf16 under fp32-autocast."""
+    spk_enc = getattr(model, "speaker_encoder", None)
+    if spk_enc is not None:
+        for p in spk_enc.parameters():
+            p.requires_grad_(False)
+    speech_tok = getattr(model, "speech_tokenizer", None)
+    if speech_tok is not None and isinstance(speech_tok, torch.nn.Module):
+        for p in speech_tok.parameters():
+            p.requires_grad_(False)
+    text_emb = model.talker.model.text_embedding
+    for p in text_emb.parameters():
+        p.requires_grad_(False)
+    if precision == "fp32-autocast":
+        text_emb.to(torch.bfloat16)
+
+
+def load_speaker_vector(path: Path) -> torch.Tensor:
+    """Load a 1-D speaker embedding vector from .npy, .safetensors, or .pt/.pth."""
+    suffix = path.suffix.lower()
+    if suffix == ".npy":
+        vec = torch.from_numpy(np.load(path))
+    elif suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        tensors = load_file(str(path))
+        if len(tensors) != 1:
+            raise ValueError(f"Expected 1 tensor in {path}, found {len(tensors)}")
+        vec = next(iter(tensors.values()))
+    else:
+        obj = torch.load(path, map_location="cpu", weights_only=True)
+        if isinstance(obj, dict):
+            if len(obj) != 1:
+                raise ValueError(f"Expected 1 tensor in {path}, found {len(obj)}")
+            vec = next(iter(obj.values()))
+        else:
+            vec = obj
+    if not isinstance(vec, torch.Tensor):
+        raise ValueError(f"Speaker vector in {path} is not a tensor")
+    if vec.ndim == 2 and vec.shape[0] == 1:
+        vec = vec.squeeze(0)
+    if vec.ndim != 1:
+        raise ValueError(f"Expected 1-D speaker vector in {path}, got shape {tuple(vec.shape)}")
+    return vec.detach().to(dtype=torch.float32)
+
+
+def init_speaker_row(
+    model,
+    rows: list[dict],
+    dev: torch.device,
+    *,
+    spk_clips: int = 0,
+    seed: int = 0,
+    spk_embed_path: Path | None = None,
+    spk_init_row: int | None = None,
+) -> torch.Tensor:
+    """Initialize talker.model.codec_embedding.weight[3000] from speaker_encoder, --spk-embed-path, or --spk-init-row."""
+    if spk_embed_path is not None and spk_init_row is not None:
+        raise ValueError("Specify at most one of --spk-embed-path and --spk-init-row")
+
+    emb = model.talker.model.codec_embedding.weight
+    if spk_embed_path is not None:
+        vec = load_speaker_vector(spk_embed_path)
+        if vec.shape != (emb.shape[1],):
+            raise ValueError(f"Speaker vector dim {tuple(vec.shape)} != codec_embedding dim {(emb.shape[1],)}")
+        with torch.no_grad():
+            emb[SPK_ROW].copy_(vec.to(device=emb.device, dtype=emb.dtype))
+        return emb[SPK_ROW].detach().clone()
+
+    if spk_init_row is not None:
+        if spk_init_row < 0 or spk_init_row >= emb.shape[0]:
+            raise ValueError(f"--spk-init-row {spk_init_row} out of range [0, {emb.shape[0]})")
+        with torch.no_grad():
+            emb[SPK_ROW].copy_(emb[spk_init_row].detach().clone())
+        return emb[SPK_ROW].detach().clone()
+
+    spk_enc = getattr(model, "speaker_encoder", None)
+    if spk_enc is None:
+        raise ValueError(
+            "model.speaker_encoder is None (for example a CustomVoice checkpoint); "
+            "provide --spk-embed-path or --spk-init-row"
+        )
+    if not rows:
+        raise ValueError("Cannot compute mean speaker vector from empty train dataset")
+
+    pick = rows if spk_clips <= 0 or spk_clips >= len(rows) else random.Random(seed).sample(rows, spk_clips)
+    enc_params = list(spk_enc.parameters())
+    enc_dtype = enc_params[0].dtype if enc_params else torch.float32
+    with torch.no_grad():
+        vecs = []
+        for row in pick:
+            wav = sf.read(row["wav"], dtype="float32")[0]
+            mel = mels(wav).to(dev, enc_dtype)
+            vec = spk_enc(mel).float()
+            if vec.ndim == 1:
+                vec = vec.unsqueeze(0)
+            vecs.append(vec)
+        mean_vec = torch.cat(vecs, dim=0).mean(0)
+        emb[SPK_ROW].copy_(mean_vec.to(device=emb.device, dtype=emb.dtype))
+    return emb[SPK_ROW].detach().clone()
+
+
+def apply_lora(model, lora_r: int, lora_alpha: int = 0):
+    """Wrap model with PEFT LoRA while keeping talker.model.codec_embedding trainable for speaker row 3000."""
+    from peft import LoraConfig, get_peft_model
+
+    trainable = get_peft_model(
+        model,
+        LoraConfig(
+            r=lora_r,
+            lora_alpha=lora_alpha or 2 * lora_r,
+            target_modules=LORA_TARGET_MODULES,
+            lora_dropout=0.0,
+        ),
+    )
+    base = trainable.get_base_model() if hasattr(trainable, "get_base_model") else trainable
+    base.talker.model.codec_embedding.weight.requires_grad_(True)
+    return trainable
+
+
+def build_param_groups(model, weight_decay: float) -> list[dict]:
+    """Assign weight_decay=0.0 to talker.model.codec_embedding and all 1-D params; weight_decay to >=2-D weights."""
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        clean = name[len("base_model.model."):] if name.startswith("base_model.model.") else name
+        if param.ndim < 2 or clean == "talker.model.codec_embedding.weight" or clean.startswith(
+            "talker.model.codec_embedding."
+        ):
+            no_decay.append(param)
+        else:
+            decay.append(param)
+    groups = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": float(weight_decay)})
+    if no_decay:
+        groups.append({"params": no_decay, "weight_decay": 0.0})
+    return groups
+
+
+def compute_loss(model, batch, dev, amp_dtype=None, *, reduction: str = "mean"):
+    """Forward pass and CE loss for talker codebook 0 and sub-talker codebooks 1..15."""
+    if reduction not in ("mean", "sum"):
+        raise ValueError(f"Unsupported reduction: {reduction!r}")
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
     input_ids = batch["input_ids"].to(dev)
     codec_ids = batch["codec_ids"].to(dev)
     text_mask = batch["text_embedding_mask"].to(dev)
@@ -72,56 +359,256 @@ def compute_loss(model, batch, spk, dev, amp_dtype):
     ctx = torch.autocast(device_type=dev.type, dtype=amp_dtype) if amp_dtype else torch.autocast(dev.type, enabled=False)
     ce = torch.nn.functional.cross_entropy
     with ctx:
-        t = model.talker
+        t = base.talker
         # FIX 1 (upstream #120/#188/#384): inference always runs text embeddings through text_projection
         x = t.text_projection(t.model.text_embedding(input_ids[:, :, 0])) * text_mask
+        # Position 6 uses input_ids[:, 6, 1] == SPK_ROW and codec_emb_mask[:, 6] == True so row 3000 trains end-to-end.
         c = t.model.codec_embedding(input_ids[:, :, 1]) * codec_emb_mask
-        c[:, 6, :] = spk.to(c.dtype)
         x = x + c
         for i in range(1, 16):
             e = t.code_predictor.get_input_embeddings()[i - 1](codec_ids[:, :, i])
             x = x + e * codec_mask.unsqueeze(-1)
         out = t(inputs_embeds=x, attention_mask=attention_mask, output_hidden_states=True)
         # FIX 2 (upstream #278/#371): shift exactly once: logits at p predict the codebook-0 label at p + 1
-        # (upstream sliced [:-1]/[1:] AND let ForCausalLMLoss shift again = trained on frame t+2, EOS dropped)
         logits = out.logits[:, :-1].float()
-        loss0 = ce(logits.reshape(-1, logits.shape[-1]), labels[:, 1:].reshape(-1), ignore_index=-100)
+        target0 = labels[:, 1:]
+        n0 = int((target0 != -100).sum())
+        if n0 > 0:
+            loss0_sum = ce(logits.reshape(-1, logits.shape[-1]), target0.reshape(-1), ignore_index=-100, reduction="sum")
+        else:
+            loss0_sum = logits.new_zeros(())
         # FIX 3 (#371): the talker hidden that generates frame k sits one position before frame k's input
         h = out.hidden_states[0][-1][:, :-1]
         th = h[codec_mask[:, 1:]]
         cid = codec_ids[codec_mask]
-        # sub-talker (code predictor) input as in forward_sub_talker_finetune: [hidden, c0, c1..c14]
-        sub_in = [th.unsqueeze(1), t.get_input_embeddings()(cid[:, :1])]
-        sub_in += [t.code_predictor.get_input_embeddings()[i - 1](cid[:, i:i + 1]) for i in range(1, 15)]
-        sub = t.code_predictor.forward_finetune(inputs_embeds=torch.cat(sub_in, dim=1), labels=None)
-        # FIX 4 (#278/#371): position i (1..15) predicts codebook i directly; no extra causal shift of the labels
-        sl = sub.logits.float()
-        loss1 = ce(sl.reshape(-1, sl.shape[-1]), cid[:, 1:].reshape(-1))
-    return loss0, loss1, int(codec_mask.sum())
+        n1 = int(codec_mask.sum())
+        if n1 > 0:
+            # sub-talker (code predictor) input as in forward_sub_talker_finetune: [hidden, c0, c1..c14]
+            sub_in = [th.unsqueeze(1), t.get_input_embeddings()(cid[:, :1])]
+            sub_in += [t.code_predictor.get_input_embeddings()[i - 1](cid[:, i:i + 1]) for i in range(1, 15)]
+            sub = t.code_predictor.forward_finetune(inputs_embeds=torch.cat(sub_in, dim=1), labels=None)
+            # FIX 4 (#278/#371): position i (1..15) predicts codebook i directly; no extra causal shift of the labels
+            sl = sub.logits.float()
+            num_sub = max(1, cid.shape[1] - 1)
+            loss1_sum = ce(sl.reshape(-1, sl.shape[-1]), cid[:, 1:].reshape(-1), reduction="sum") / num_sub
+        else:
+            loss1_sum = logits.new_zeros(())
+    if reduction == "sum":
+        return loss0_sum, loss1_sum, n0, n1
+    return loss0_sum / max(1, n0), loss1_sum / max(1, n1), n0, n1
 
 
-def save_checkpoint(init_dir: Path, out_dir: Path, model, spk, speaker_name: str, lora: bool, dtype=torch.bfloat16):
+def accumulate_step(model, micro_batches: list[dict], dev, amp_dtype=None) -> tuple[float, float, float, int]:
+    """Accumulate gradients over micro-batches with exact token weighting matching one big batch."""
+    total_n0 = sum(int((mb["codec_0_labels"][:, 1:] != -100).sum()) for mb in micro_batches)
+    total_n1 = sum(int(mb["codec_mask"].sum()) for mb in micro_batches)
+    acc_l0 = 0.0
+    acc_l1 = 0.0
+    frames = 0
+    for mb in micro_batches:
+        l0_sum, l1_sum, _n0, n1 = compute_loss(model, mb, dev, amp_dtype, reduction="sum")
+        term0 = l0_sum / max(1, total_n0)
+        term1 = l1_sum / max(1, total_n1)
+        (term0 + 0.3 * term1).backward()
+        acc_l0 += float(term0.detach())
+        acc_l1 += float(term1.detach())
+        frames += n1
+    return acc_l0 + 0.3 * acc_l1, acc_l0, acc_l1, frames
+
+
+def _link_or_copy(src: str, dst: str):
+    if os.path.exists(dst):
+        return
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def extract_merged_state_dict(model, lora: bool, dtype=torch.bfloat16) -> dict[str, torch.Tensor]:
+    """Copy model state dict in `dtype` on CPU, temporarily merging LoRA adapters without unloading them."""
+    if not lora:
+        return {
+            k: v.detach().to("cpu", dtype).clone()
+            for k, v in model.state_dict().items()
+            if not k.startswith("speaker_encoder")
+        }
+    model.merge_adapter()
+    try:
+        sd: dict[str, torch.Tensor] = {}
+        for k, v in model.state_dict().items():
+            if ".lora_" in k:
+                continue
+            ck = k[len("base_model.model."):] if k.startswith("base_model.model.") else k
+            ck = ck.replace(".base_layer.", ".")
+            if ck.startswith("speaker_encoder"):
+                continue
+            sd[ck] = v.detach().to("cpu", dtype).clone()
+        return sd
+    finally:
+        model.unmerge_adapter()
+
+
+def save_checkpoint(init_dir: Path, out_dir: Path, model, speaker_name: str, lora: bool, dtype=torch.bfloat16):
+    """Write a custom_voice checkpoint with trained row 3000 preserved and non-destructive LoRA merge."""
     from safetensors.torch import save_file
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    for f in init_dir.iterdir():  # tokenizer files, speech_tokenizer/ (hard links: one copy on disk)
+    for f in init_dir.iterdir():  # tokenizer files, speech_tokenizer/ (hard links when same filesystem)
         if f.name in ("model.safetensors", "config.json") or f.name.startswith("."):
             continue
         d = out_dir / f.name
         if f.is_dir():
-            shutil.copytree(f, d, copy_function=os.link, dirs_exist_ok=True)
+            shutil.copytree(f, d, copy_function=_link_or_copy, dirs_exist_ok=True)
         elif not d.exists():
-            shutil.copy2(f, d)
+            _link_or_copy(str(f), str(d))
     cfg = json.loads((init_dir / "config.json").read_text(encoding="utf-8"))
     cfg["tts_model_type"] = "custom_voice"
     tc = cfg.setdefault("talker_config", {})
     tc["spk_id"] = {speaker_name: SPK_ROW}
     tc["spk_is_dialect"] = {speaker_name: False}
     (out_dir / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
-    m = model.merge_and_unload() if lora else model
-    sd = {k: v.detach().to("cpu", dtype) for k, v in m.state_dict().items() if not k.startswith("speaker_encoder")}
-    sd["talker.model.codec_embedding.weight"][SPK_ROW] = spk.detach().to("cpu", dtype)
-    save_file(sd, str(out_dir / "model.safetensors"))
+
+    sd = extract_merged_state_dict(model, lora=lora, dtype=dtype)
+    tmp_weights = out_dir / "model.safetensors.tmp"
+    save_file(sd, str(tmp_weights))
+    tmp_weights.replace(out_dir / "model.safetensors")
     return out_dir
+
+
+def read_resume_meta(resume_dir: Path) -> dict | None:
+    meta_path = resume_dir / "meta.json"
+    if not meta_path.is_file():
+        return None
+    return json.loads(meta_path.read_text(encoding="utf-8"))
+
+
+def is_resume_finished(resume_dir: Path | None) -> bool:
+    if resume_dir is None:
+        return False
+    meta = read_resume_meta(resume_dir)
+    return bool(meta and meta.get("finished"))
+
+
+def _atomic_replace_dir(target_dir: Path, writer_fn):
+    target_dir = Path(target_dir)
+    parent = target_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    suffix = f"{os.getpid()}.{time.time_ns()}"
+    tmp_dir = parent / f".{target_dir.name}.tmp.{suffix}"
+    old_dir = parent / f".{target_dir.name}.old.{suffix}"
+    moved_old = False
+    try:
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        writer_fn(tmp_dir)
+        if target_dir.exists():
+            os.replace(target_dir, old_dir)
+            moved_old = True
+        os.replace(tmp_dir, target_dir)
+    except Exception:
+        if moved_old and old_dir.exists() and not target_dir.exists():
+            os.replace(old_dir, target_dir)
+        raise
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    if moved_old and old_dir.exists():
+        shutil.rmtree(old_dir)
+
+
+def _capture_rng_state(dev: torch.device) -> dict:
+    np_st = np.random.get_state()
+    return {
+        "python": random.getstate(),
+        "numpy": [np_st[0], np_st[1].tolist(), int(np_st[2]), int(np_st[3]), float(np_st[4])],
+        "torch": torch.get_rng_state(),
+        "mps": torch.mps.get_rng_state() if dev.type == "mps" else None,
+    }
+
+
+def _restore_rng_state(rng: dict, dev: torch.device):
+    random.setstate(rng["python"])
+    np_st = rng["numpy"]
+    np.random.set_state((np_st[0], np.array(np_st[1], dtype=np.uint32), np_st[2], np_st[3], np_st[4]))
+    torch.set_rng_state(rng["torch"])
+    if dev.type == "mps" and rng.get("mps") is not None:
+        torch.mps.set_rng_state(rng["mps"])
+
+
+def save_resume_state(
+    resume_dir: Path,
+    trainable,
+    opt,
+    sched,
+    dev: torch.device,
+    *,
+    epoch: int,
+    batch_pos: int,
+    val_done: bool,
+    save_done: bool,
+    done: bool,
+    step: int,
+    last_val_s: float,
+    last_save_s: float,
+    peak_drv: int,
+):
+    """Write a complete resume snapshot to a temp directory and atomically swap it into `resume_dir`."""
+    weights = {n: p.detach().to("cpu").clone() for n, p in trainable.named_parameters() if p.requires_grad}
+    payload = {
+        "weights": weights,
+        "optimizer": opt.state_dict(),
+        "scheduler": sched.state_dict(),
+        "rng": _capture_rng_state(dev),
+        "epoch": int(epoch),
+        "batch_pos": int(batch_pos),
+        "val_done": bool(val_done),
+        "save_done": bool(save_done),
+        "done": bool(done),
+        "step": int(step),
+        "last_val_s": float(last_val_s),
+        "last_save_s": float(last_save_s),
+        "peak_drv": int(peak_drv),
+    }
+    meta = {
+        "finished": False,
+        "epoch": int(epoch),
+        "batch_pos": int(batch_pos),
+        "val_done": bool(val_done),
+        "save_done": bool(save_done),
+        "done": bool(done),
+        "step": int(step),
+    }
+
+    def _write(tmp_dir: Path):
+        torch.save(payload, tmp_dir / "state.pt")
+        (tmp_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    _atomic_replace_dir(resume_dir, _write)
+
+
+def mark_resume_finished(resume_dir: Path, *, step: int, epoch: int):
+    meta = {"finished": True, "step": int(step), "epoch": int(epoch)}
+
+    def _write(tmp_dir: Path):
+        (tmp_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    _atomic_replace_dir(resume_dir, _write)
+
+
+def load_resume_state(resume_dir: Path, trainable, opt, sched, dev: torch.device) -> dict:
+    ckpt = torch.load(resume_dir / "state.pt", map_location="cpu", weights_only=True)
+    weights = ckpt["weights"]
+    with torch.no_grad():
+        for name, param in trainable.named_parameters():
+            if not param.requires_grad:
+                continue
+            if name not in weights:
+                raise KeyError(f"Missing parameter {name!r} in resume state {resume_dir}")
+            param.copy_(weights[name].to(device=param.device, dtype=param.dtype))
+    opt.load_state_dict(ckpt["optimizer"])
+    sched.load_state_dict(ckpt["scheduler"])
+    _restore_rng_state(ckpt["rng"], dev)
+    return ckpt
 
 
 def main(argv=None):
@@ -141,137 +628,355 @@ def main(argv=None):
     ap.add_argument("--cosine-min", type=float, default=0.0, help=">0: cosine decay to this fraction of lr after warmup")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--max-steps", type=int, default=0)
-    ap.add_argument("--spk-clips", type=int, default=64, help="train clips averaged into the speaker vector")
+    ap.add_argument("--spk-clips", type=int, default=0, help="train clips averaged into the speaker vector (0 = all)")
+    ap.add_argument("--spk-embed-path", type=Path, help="1-D speaker vector (.npy/.pt/.safetensors) when speaker_encoder is None")
+    ap.add_argument("--spk-init-row", type=int, help="copy existing codec_embedding row K into row 3000 when speaker_encoder is None")
     ap.add_argument("--speaker-name", default="ft_speaker")
     ap.add_argument("--lora-r", type=int, default=0)
     ap.add_argument("--lora-alpha", type=int, default=0)
     ap.add_argument("--save-every-epoch", action="store_true")
     ap.add_argument("--save-final", action="store_true")
+    ap.add_argument("--save-epochs", default="", help="comma-separated 1-based epochs to save, e.g. 2,4,6,8,10")
+    ap.add_argument("--nick-oversample", type=int, default=1, help="repeat train rows with has_nick=true N times per epoch")
+    ap.add_argument("--empty-cache-every", type=int, default=50, help="call torch.mps.empty_cache() every N optimizer steps on mps")
+    ap.add_argument("--longest-first", action="store_true", help="put the longest bucket first in epoch 0")
+    ap.add_argument("--resume", type=Path, help="single-copy resume state directory")
+    ap.add_argument("--deadline-margin-s", type=float, default=300.0, help="seconds before GPU_LOCK_DEADLINE_EPOCH_S to yield")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
 
-    torch.manual_seed(a.seed)
-    random.seed(a.seed)
-    dev = torch.device(a.device)
-    load_dtype = torch.bfloat16 if a.precision == "bf16" else torch.float32
-    amp = torch.bfloat16 if a.precision == "fp32-autocast" else None
-    t_load = time.time()
-    q = Qwen3TTSModel.from_pretrained(str(a.init_model), dtype=load_dtype, attn_implementation="sdpa")
-    model = q.model.to(dev)
-    config = AutoConfig.from_pretrained(str(a.init_model))
-    for p in model.speaker_encoder.parameters():
-        p.requires_grad_(False)
-    if getattr(model, "speech_tokenizer", None) is not None and isinstance(model.speech_tokenizer, torch.nn.Module):
-        for p in model.speech_tokenizer.parameters():
-            p.requires_grad_(False)
-    t_load = time.time() - t_load
+    if a.batch < 1 or a.accum < 1:
+        ap.error("--batch and --accum must be >= 1")
+    save_epochs = parse_save_epochs(a.save_epochs)
+    if a.nick_oversample < 1:
+        ap.error("--nick-oversample must be >= 1")
 
-    rows = [json.loads(l) for l in a.train_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
-    val = [json.loads(l) for l in a.val_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()] if a.val_jsonl else []
-
-    # fixed speaker vector: mean x-vector over spk-clips train clips (speaker encoder in FP32, no grad)
-    with torch.no_grad():
-        pick = random.Random(a.seed).sample(rows, min(a.spk_clips, len(rows)))
-        vecs = []
-        for r in pick:
-            m = mels(sf.read(r["wav"], dtype="float32")[0]).to(dev, load_dtype)
-            vecs.append(model.speaker_encoder(m).float())
-        spk = torch.cat(vecs).mean(0)
-    trainable = model
-    if a.lora_r:
-        from peft import LoraConfig, get_peft_model
-        tgt = r"talker\.(model|code_predictor\.model)\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)"
-        trainable = get_peft_model(model, LoraConfig(r=a.lora_r, lora_alpha=a.lora_alpha or 2 * a.lora_r,
-                                                     target_modules=tgt, lora_dropout=0.0))
-    params = [p for p in trainable.parameters() if p.requires_grad]
-    n_train = sum(p.numel() for p in params)
-    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=a.weight_decay)
-
-    ds = CodesDataset(rows, q.processor, config)
-    dl = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, collate_fn=ds.collate_fn,
-                                     generator=torch.Generator().manual_seed(a.seed))
-    vds = CodesDataset(val, q.processor, config) if val else None
-    total = a.epochs * math.ceil(len(dl) / a.accum)
-    if a.max_steps:
-        total = min(total, a.max_steps)
-    def lr_at(s):
-        if a.warmup and s < a.warmup:
-            return (s + 1) / a.warmup
-        if a.cosine_min > 0:
-            p = min(1.0, (s - a.warmup) / max(1, total - a.warmup))
-            return a.cosine_min + (1 - a.cosine_min) * 0.5 * (1 + math.cos(math.pi * p))
-        return 1.0
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
+    if a.log:
+        a.log.parent.mkdir(parents=True, exist_ok=True)
     logf = open(a.log, "a", encoding="utf-8") if a.log else None
 
     def log(d):
-        d = {"t": round(time.time(), 1), **d}
+        d = {"t": round(_now(), 1), **d}
         print(json.dumps(d), flush=True)
         if logf:
             logf.write(json.dumps(d) + "\n")
             logf.flush()
 
-    log({"event": "start", "precision": a.precision, "batch": a.batch, "accum": a.accum, "lr": a.lr,
-         "lora_r": a.lora_r, "trainable_params": n_train, "train_clips": len(rows), "val_clips": len(val),
-         "steps_planned": total, "load_s": round(t_load, 1), "mem_mb": mem_mb()})
+    try:
+        if is_resume_finished(a.resume):
+            log({"event": "resume_already_finished", "dir": str(a.resume), "exit_code": EXIT_COMPLETE})
+            return EXIT_COMPLETE
 
-    def evaluate():
-        if not vds:
-            return None
-        trainable.eval()
-        tot, n = 0.0, 0
-        with torch.no_grad():
-            for i in range(0, len(vds), a.batch):
-                b = vds.collate_fn([vds[j] for j in range(i, min(i + a.batch, len(vds)))])
-                l0, l1, nf = compute_loss(model, b, spk, dev, amp)
-                tot += float(l0 + 0.3 * l1) * nf
-                n += nf
+        deadline_raw = os.environ.get("GPU_LOCK_DEADLINE_EPOCH_S", "").strip()
+        deadline_s = float(deadline_raw) if deadline_raw else None
+
+        def remaining_s() -> float | None:
+            return None if deadline_s is None else deadline_s - _now()
+
+        resume_dir = a.resume or (a.out / "resume" if deadline_s is not None else None)
+        has_resume_ckpt = a.resume is not None and (a.resume / "state.pt").is_file()
+        if a.resume is not None and not has_resume_ckpt and (a.resume / "meta.json").is_file():
+            raise FileNotFoundError(f"Unfinished resume metadata found without state.pt in {a.resume}")
+
+        torch.manual_seed(a.seed)
+        random.seed(a.seed)
+        np.random.seed(a.seed)
+        dev = torch.device(a.device)
+        load_dtype = torch.bfloat16 if a.precision == "bf16" else torch.float32
+        amp = torch.bfloat16 if a.precision == "fp32-autocast" else None
+
+        t_load = _now()
+        q = Qwen3TTSModel.from_pretrained(str(a.init_model), dtype=load_dtype, attn_implementation="sdpa")
+        model = q.model.to(dev)
+        config = AutoConfig.from_pretrained(str(a.init_model))
+        prepare_model_for_training(model, a.precision)
+        t_load = _now() - t_load
+
+        rows = [json.loads(l) for l in a.train_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+        val = [json.loads(l) for l in a.val_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()] if a.val_jsonl else []
+
+        if not has_resume_ckpt:
+            init_speaker_row(
+                model,
+                rows,
+                dev,
+                spk_clips=a.spk_clips,
+                seed=a.seed,
+                spk_embed_path=a.spk_embed_path,
+                spk_init_row=a.spk_init_row,
+            )
+
+        trainable = apply_lora(model, a.lora_r, a.lora_alpha) if a.lora_r else model
+        param_groups = build_param_groups(trainable, a.weight_decay)
+        params = [p for g in param_groups for p in g["params"]]
+        n_train = sum(p.numel() for p in params)
+        opt = torch.optim.AdamW(param_groups, lr=a.lr)
+
+        train_rows = expand_nick_oversample(rows, a.nick_oversample)
+        ds = CodesDataset(train_rows, q.processor, config)
+        sampler = LengthBucketBatchSampler(ds.sample_lengths(), a.batch, seed=a.seed, longest_first=a.longest_first)
+        vds = CodesDataset(val, q.processor, config) if val else None
+
+        steps_per_epoch = math.ceil(sampler.num_batches_per_epoch / a.accum) if sampler.num_batches_per_epoch else 0
+        total = a.epochs * steps_per_epoch
+        if a.max_steps:
+            total = min(total, a.max_steps)
+
+        def lr_at(s):
+            if a.warmup and s < a.warmup:
+                return (s + 1) / a.warmup
+            if a.cosine_min > 0:
+                p = min(1.0, (s - a.warmup) / max(1, total - a.warmup))
+                return a.cosine_min + (1 - a.cosine_min) * 0.5 * (1 + math.cos(math.pi * p))
+            return 1.0
+
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
+
+        start_ep = 0
+        start_batch_pos = 0
+        val_done = False
+        save_done = False
+        done = False
+        step = 0
+        last_val_s = 0.0
+        last_save_s = 0.0
+        peak_drv = 0
+
+        if has_resume_ckpt:
+            ckpt = load_resume_state(a.resume, trainable, opt, sched, dev)
+            start_ep = int(ckpt["epoch"])
+            start_batch_pos = int(ckpt["batch_pos"])
+            val_done = bool(ckpt["val_done"])
+            save_done = bool(ckpt["save_done"])
+            done = bool(ckpt.get("done", False))
+            step = int(ckpt["step"])
+            last_val_s = float(ckpt.get("last_val_s", 0.0))
+            last_save_s = float(ckpt.get("last_save_s", 0.0))
+            peak_drv = int(ckpt.get("peak_drv", 0))
+            log({
+                "event": "resume",
+                "dir": str(a.resume),
+                "step": step,
+                "epoch": start_ep + 1,
+                "batch_pos": start_batch_pos,
+            })
+
+        log({
+            "event": "start",
+            "precision": a.precision,
+            "batch": a.batch,
+            "accum": a.accum,
+            "lr": a.lr,
+            "weight_decay": a.weight_decay,
+            "lora_r": a.lora_r,
+            "trainable_params": n_train,
+            "train_clips": len(rows),
+            "train_clips_effective": len(train_rows),
+            "nick_oversample": a.nick_oversample,
+            "val_clips": len(val),
+            "steps_planned": total,
+            "load_s": round(t_load, 1),
+            "mem_mb": mem_mb(),
+        })
+
+        def evaluate():
+            if not vds:
+                return None
+            trainable.eval()
+            tot0, n0_tot = 0.0, 0
+            tot1, n1_tot = 0.0, 0
+            with torch.no_grad():
+                for i in range(0, len(vds), a.batch):
+                    b = vds.collate_fn([vds[j] for j in range(i, min(i + a.batch, len(vds)))])
+                    l0_sum, l1_sum, n0, n1 = compute_loss(trainable, b, dev, amp, reduction="sum")
+                    tot0 += float(l0_sum)
+                    n0_tot += n0
+                    tot1 += float(l1_sum)
+                    n1_tot += n1
+            trainable.train()
+            return (tot0 / max(1, n0_tot)) + 0.3 * (tot1 / max(1, n1_tot))
+
+        def yield_for_deadline(
+            reason: str,
+            *,
+            epoch_idx: int,
+            batch_idx: int,
+            ep_val_done: bool,
+            ep_save_done: bool,
+            is_done: bool,
+            rem: float,
+        ) -> int:
+            save_resume_state(
+                resume_dir,
+                trainable,
+                opt,
+                sched,
+                dev,
+                epoch=epoch_idx,
+                batch_pos=batch_idx,
+                val_done=ep_val_done,
+                save_done=ep_save_done,
+                done=is_done,
+                step=step,
+                last_val_s=last_val_s,
+                last_save_s=last_save_s,
+                peak_drv=peak_drv,
+            )
+            log({"event": "resume_save", "dir": str(resume_dir), "epoch": epoch_idx + 1, "batch_pos": batch_idx, "step": step})
+            log({
+                "event": "deadline_exit",
+                "reason": reason,
+                "epoch": epoch_idx + 1,
+                "batch_pos": batch_idx,
+                "step": step,
+                "remaining_s": round(rem, 1),
+            })
+            return EXIT_DEADLINE
+
         trainable.train()
-        return tot / max(1, n)
-
-    trainable.train()
-    step, peak_drv = 0, 0
-    t_prev = time.time()
-    frames = 0
-    done = False
-    for ep in range(a.epochs):
-        for i, b in enumerate(dl):
-            l0, l1, nf = compute_loss(model, b, spk, dev, amp)
-            loss = l0 + 0.3 * l1
-            (loss / a.accum).backward()
-            frames += nf
-            if (i + 1) % a.accum:
-                continue
-            gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
-            opt.step()
-            sched.step()
+        t_prev = _now()
+        for ep in range(start_ep, a.epochs):
+            epoch_1 = ep + 1
+            epoch_batches = sampler.batches_for_epoch(ep)
+            num_batches = len(epoch_batches)
+            batch_pos = start_batch_pos if ep == start_ep else 0
+            ep_val_done = val_done if ep == start_ep else False
+            ep_save_done = save_done if ep == start_ep else False
             opt.zero_grad(set_to_none=True)
-            if dev.type == "mps":
-                torch.mps.synchronize()
-            step += 1
-            now = time.time()
-            drv, cur = mem_mb()
-            peak_drv = max(peak_drv, drv or 0)
-            log({"step": step, "epoch": ep, "loss": round(float(loss), 4), "loss_c0": round(float(l0), 4),
-                 "loss_sub": round(float(l1), 4), "lr": sched.get_last_lr()[0], "grad_norm": round(float(gn), 3), "step_s": round(now - t_prev, 3),
-                 "frames": frames, "frames_per_s": round(frames / (now - t_prev), 1), "mps_driver_mb": drv,
-                 "mps_alloc_mb": cur})
-            t_prev, frames = now, 0
-            if a.max_steps and step >= a.max_steps:
-                done = True
+
+            while batch_pos < num_batches and not done:
+                group_indices = epoch_batches[batch_pos:batch_pos + a.accum]
+                micro_batches = [ds.collate_fn([ds[idx] for idx in idxs]) for idxs in group_indices]
+                acc_loss, acc_l0, acc_l1, frames = accumulate_step(trainable, micro_batches, dev, amp)
+                gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
+                step_lr = float(opt.param_groups[0]["lr"])
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                if dev.type == "mps":
+                    torch.mps.synchronize()
+                step += 1
+                if a.empty_cache_every > 0 and step % a.empty_cache_every == 0 and dev.type == "mps":
+                    torch.mps.empty_cache()
+                batch_pos += len(group_indices)
+
+                now = _now()
+                step_dt = max(now - t_prev, 1e-9)
+                drv, cur = mem_mb()
+                peak_drv = max(peak_drv, drv or 0)
+                log({
+                    "step": step,
+                    "epoch": epoch_1,
+                    "loss": round(acc_loss, 6),
+                    "loss_c0": round(acc_l0, 6),
+                    "loss_sub": round(acc_l1, 6),
+                    "lr": step_lr,
+                    "grad_norm": round(float(gn), 3),
+                    "step_s": round(step_dt, 3),
+                    "frames": frames,
+                    "frames_per_s": round(frames / step_dt, 1),
+                    "mps_driver_mb": drv,
+                    "mps_alloc_mb": cur,
+                })
+                t_prev = now
+                if a.max_steps and step >= a.max_steps:
+                    done = True
+                    break
+                rem = remaining_s()
+                if rem is not None and rem < a.deadline_margin_s and batch_pos < num_batches:
+                    return yield_for_deadline(
+                        "step_boundary",
+                        epoch_idx=ep,
+                        batch_idx=batch_pos,
+                        ep_val_done=False,
+                        ep_save_done=False,
+                        is_done=False,
+                        rem=rem,
+                    )
+
+            if vds is not None and not ep_val_done:
+                rem = remaining_s()
+                if rem is not None and rem < a.deadline_margin_s + last_val_s:
+                    return yield_for_deadline(
+                        "before_val",
+                        epoch_idx=ep,
+                        batch_idx=batch_pos,
+                        ep_val_done=False,
+                        ep_save_done=False,
+                        is_done=done,
+                        rem=rem,
+                    )
+                t0 = _now()
+                vl = evaluate()
+                last_val_s = _now() - t0
+                ep_val_done = True
+                log({"event": "val", "epoch": epoch_1, "step": step, "val_loss": round(vl, 6), "val_s": round(last_val_s, 2)})
+
+            should_save = (epoch_1 in save_epochs) or a.save_every_epoch or (a.save_final and (done or ep == a.epochs - 1))
+            if should_save and not ep_save_done:
+                rem = remaining_s()
+                if rem is not None and rem < a.deadline_margin_s + last_save_s:
+                    return yield_for_deadline(
+                        "before_save",
+                        epoch_idx=ep,
+                        batch_idx=batch_pos,
+                        ep_val_done=ep_val_done,
+                        ep_save_done=False,
+                        is_done=done,
+                        rem=rem,
+                    )
+                t0 = _now()
+                d = save_checkpoint(
+                    a.init_model,
+                    a.out / f"checkpoint-epoch-{epoch_1}",
+                    trainable,
+                    a.speaker_name,
+                    bool(a.lora_r),
+                )
+                last_save_s = _now() - t0
+                ep_save_done = True
+                log({"event": "save", "epoch": epoch_1, "step": step, "dir": str(d), "save_s": round(last_save_s, 2)})
+
+            if done or ep == a.epochs - 1:
                 break
-        vl = evaluate()
-        if vl is not None:
-            log({"event": "val", "epoch": ep, "step": step, "val_loss": round(vl, 4)})
-        if a.save_every_epoch or (a.save_final and (done or ep == a.epochs - 1)):
-            t = time.time()
-            d = save_checkpoint(a.init_model, a.out / f"checkpoint-epoch-{ep}", trainable, spk, a.speaker_name,
-                                bool(a.lora_r))
-            log({"event": "save", "dir": str(d), "save_s": round(time.time() - t, 1)})
-        if done:
-            break
-    log({"event": "end", "steps": step, "peak_mps_driver_mb": peak_drv})
-    return 0
+
+            rem = remaining_s()
+            if rem is not None and rem < a.deadline_margin_s:
+                return yield_for_deadline(
+                    "epoch_boundary",
+                    epoch_idx=ep + 1,
+                    batch_idx=0,
+                    ep_val_done=False,
+                    ep_save_done=False,
+                    is_done=False,
+                    rem=rem,
+                )
+            if resume_dir is not None:
+                save_resume_state(
+                    resume_dir,
+                    trainable,
+                    opt,
+                    sched,
+                    dev,
+                    epoch=ep + 1,
+                    batch_pos=0,
+                    val_done=False,
+                    save_done=False,
+                    done=False,
+                    step=step,
+                    last_val_s=last_val_s,
+                    last_save_s=last_save_s,
+                    peak_drv=peak_drv,
+                )
+                log({"event": "resume_save", "dir": str(resume_dir), "epoch": ep + 2, "batch_pos": 0, "step": step})
+
+        if resume_dir is not None:
+            mark_resume_finished(resume_dir, step=step, epoch=a.epochs)
+        log({"event": "end", "steps": step, "peak_mps_driver_mb": peak_drv, "exit_code": EXIT_COMPLETE})
+        return EXIT_COMPLETE
+    finally:
+        if logf is not None:
+            logf.close()
 
 
 if __name__ == "__main__":
