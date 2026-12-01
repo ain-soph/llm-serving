@@ -69,7 +69,10 @@ LRC 没有结束时间，而 `parseLrc` 会删掉空文本行：上一句会一�
   启动时还会把本 worker 名下、`state.json` 没记的“转写中”任务放回待处理。`redo` / `finish` 时 kikoeru 连不上，就在循环里重试。
   所以 kikoeru 的任务不会一直卡在“转写中”。
 - kikoeru 在内网（经 SWAG 反代到 mini）。macOS 的“本地网络”隐私限制会让没有授权的 Homebrew Python 连不上局域网地址
-  （EHOSTUNREACH），`/usr/bin/curl` 不受限：客户端遇到这个错误就改用 curl 发请求（JWT 和登录请求体经 0600 临时文件传给 curl，不进命令行）。
+  （EHOSTUNREACH）。从终端启动时 `/usr/bin/curl` 不受限：客户端遇到这个错误就改用 curl 发请求（JWT 和登录请求体经 0600 临时文件传给 curl，不进命令行）。
+  **LaunchAgent 下不行**：这时整个任务（包括它启动的 ssh、curl）都算在 Python 名下，连 mini 也是 “No route to host”，worker 读不到凭据、连不上 kikoeru，
+  只在日志里每轮报错（不影响别的服务）。需要在“系统设置 → 隐私与安全性 → 本地网络”里允许 Python（Homebrew 的 python3.15，列表里显示为 Python），
+  或在 macOS 弹出的询问里点“允许”；之后 worker 自动恢复（KeepAlive，不用重装）。
   kikoeru 给出的 audio_path 是相对它登记的作品目录的，有时是 `../../../<社团>/new/<作品>/x.flac`，worker 按磁盘上的实际路径换算。
 - 日志 `logs/ai-subtitles/worker.log`；LLM 回复缓存 `logs/ai-subtitles/llm_cache.jsonl`（崩溃续做时已完成的块不再计算）。
 
