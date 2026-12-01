@@ -189,6 +189,20 @@ effort low 时简单问题的 reasoning tokens 是 0，不产生 reasoning 条�
 3. 网络：`docker network disconnect owui-openai open-webui`，open-webui compose 换回 `compose.yaml.bak-20261126-openai-plan`，
    最后 `docker network rm owui-openai`。
 
+## Claude（Anthropic API，2026-11-30）
+
+Key：Mac mini `~/docker/secrets/anthropic.secret`（按量计费的 API key）。
+
+- **LobeChat**：内置的 Anthropic provider。`~/docker/config/lobechat/lobechat.env` 末尾加了 `ANTHROPIC_API_KEY`
+  （备份 `lobechat.env.bak-20261130-anthropic`），然后只重建 `lobechat` 容器。模型列表用镜像自带的。
+  这是服务端 key，所有 LobeChat 用户都能用。回滚：删掉那两行，再 `docker compose up -d --no-deps lobechat`。
+- **Open WebUI**：Open WebUI 只支持 OpenAI / Ollama 两种协议，所以走 Anthropic 的 OpenAI 兼容层：第 3 个 OpenAI 连接
+  `https://api.anthropic.com/v1`（Chat Completions，无前缀，标签 Claude），模型固定为 `claude-opus-5-5`、`claude-sonnet-5-5`、
+  `claude-haiku-5-5` 和 `claude-fable-5-2`。没有建模型记录，所以只有管理员能看到。兼容层不支持 prompt caching
+  等原生功能。脚本 `clients/open-webui/set_anthropic.py`（容器内运行，key 经 `docker exec -e ANTHROPIC_KEY` 传入，不打印），
+  有 `show|apply|test|rollback` 几种模式，全量配置备份在 `/app/backend/data/config-backup-20261130-anthropic.json`。
+  Opus 5.5 会先思考，`max_tokens` 太小时 content 为空。
+
 ## Qwen-Image ControlNet（2026-11-24）
 
 三个 qwen-image 入口（`qwen-image-2.1-turbo`、`-turbo-pe`、`qwen-image-2.1`）接受两个可选字段，不带时输出与以前逐字节相同，客户端的默认设置都不变：
