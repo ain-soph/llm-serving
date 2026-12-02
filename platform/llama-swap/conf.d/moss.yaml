@@ -6,6 +6,9 @@
 macros:
   "moss-cmd": >
     ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/audio/moss/server.py --port ${PORT}
+# moss-music-8b-instruct / -thinking weights archived 2026-12-01 to mac:/Volumes/SSD/model-archive/<name> (manifests
+# ~/models/<name>.archive); their entries run through bin/archive-restore, which copies them back on demand when
+# >100 GiB stays free, else answers 503 with the manual restore command. regress SKIPs them as archived.
 
 models:
   "moss-audio-8b-instruct":
@@ -37,7 +40,8 @@ models:
   "moss-music-8b-instruct":
     name: "MOSS Music 8B Instruct"
     description: "Music description, lyrics, musical structure and other audio queries"
-    cmd: ${moss-cmd} --model ${env.LLM_MODELS}/moss-music-8b-instruct --model-id moss-music-8b-instruct
+    cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model moss-music-8b-instruct --
+      ${moss-cmd} --model ${env.LLM_MODELS}/moss-music-8b-instruct --model-id moss-music-8b-instruct
     env: *moss-env
     capabilities: *moss-caps
     checkEndpoint: /health
@@ -49,7 +53,8 @@ models:
   "moss-music-8b-thinking":
     name: "MOSS Music 8B Thinking"
     description: "Music description, lyrics and musical analysis with reasoning"
-    cmd: ${moss-cmd} --model ${env.LLM_MODELS}/moss-music-8b-thinking --model-id moss-music-8b-thinking
+    cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model moss-music-8b-thinking --
+      ${moss-cmd} --model ${env.LLM_MODELS}/moss-music-8b-thinking --model-id moss-music-8b-thinking
     env: *moss-env
     capabilities: *moss-caps
     metadata: {reasoning: true}
