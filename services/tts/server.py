@@ -68,7 +68,9 @@ Single-voice mode (--voice-config FILE, 2026-12-01): serves one fine-tuned speak
      "refiner": {...}                  optional text refiner (Refiner, REFINER_DEFAULTS): request "refine_only": true
                                        returns the input with pause marks placed (JSON, no audio) for the user to edit;
                                        "refine": true refines then synthesizes; "refine_method" rules|llm. Off unless
-                                       asked: the default request synthesizes the raw input.
+                                       asked: the default request synthesizes the raw input. "refine_breath": true
+                                       (default refiner.breath, false) also inserts [breath] (insert_breaths) into the
+                                       refined text, for a tag-trained checkpoint (not with inline_tags "drop").
   Any other `voice`, ref_audio / ref_text / ref_speaker (cloning) and `instructions` (unless enabled) are a 400.
 
 Output formats (user principle 2026-11-29: the default keeps the model's output unchanged; lossy formats are options).
@@ -343,11 +345,13 @@ def load_voice_config(path: str) -> dict:
     clause_max = cfg.get("clause_max_chars")
     if clause_max is not None and (type(clause_max) is not int or clause_max < 8):
         raise ValueError("voice config clause_max_chars must be an integer >= 8")
+    refiner = parse_refiner(cfg.get("refiner"))
+    if refiner and refiner["breath"] and tags == "drop":
+        raise ValueError("voice config refiner.breath needs inline_tags 'keep' or 'canonical'")
     return {"voice": cfg["voice"].strip(), "speaker": cfg["speaker"].strip().lower(),
             "language": str(cfg.get("language") or "auto").lower(), "instructions": bool(cfg.get("instructions")),
             "max_chars": max_chars, "text_map": rules, "punctuation": punct, "clause_max_chars": clause_max,
-            "duration_guard": parse_guard(cfg.get("duration_guard")), "inline_tags": tags,
-            "refiner": parse_refiner(cfg.get("refiner"))}
+            "duration_guard": parse_guard(cfg.get("duration_guard")), "inline_tags": tags, "refiner": refiner}
 
 
 def map_text(text: str, rules) -> str:
@@ -369,7 +373,7 @@ def map_text(text: str, rules) -> str:
 # one deadline below llama-swap's unloadTimeout ("deadline_s"), and the first failed call stops the remaining chunks.
 REFINER_DEFAULTS = {"default": "rules", "model": "", "url": "http://127.0.0.1:8081", "api_key_env": "LLAMA_API_KEY",
                     "api_key_file": "", "examples": "", "shots": 0, "timeout_s": 20.0, "deadline_s": 25.0,
-                    "chunk_chars": 200, "parallel": 2}
+                    "chunk_chars": 200, "parallel": 2, "breath": False, "breath_min_units": 20}
 REFINE_SYSTEM = ("你负责给语音合成整理文本的停顿。只能增加、删除或替换标点，不得改动、增加或删除任何文字（包括数字、字母、"
                  "语气词）。，表示短停顿，。表示长停顿，问句用？，感叹用！；不用引号、顿号、分号、冒号、省略号、破折号。"
                  "方括号标签（如 [breath]）原样保留在原位置。按说话人的停顿习惯断句，只输出整理后的文本。")
@@ -400,6 +404,34 @@ def _core_segment(text: str) -> str:
             out.append(" ")
         i = j
     return "".join(out)
+
+
+# Breath insertion (refine_breath, 2026-12-02): a rules policy fitted on the [breath] positions of a tagged training
+# set (2,451 clips, 2,107 breaths; 67 % sit right before ，, 17 % at the clip start, the rest before 。？！ or
+# mid-phrase). Grid over mark set x units since the last breath x next-phrase length, rate-matched (as many breaths as
+# the data has): [breath] before a ， once >= breath_min_units speech units (CJK characters + Latin/digit words) have
+# passed since the text start or the last [breath], never before the last mark. Validation (134 clips, 100 real
+# breaths, exact boundary match): precision 0.28, recall 0.34; the same number of breaths at random ， boundaries
+# scores 0.17 / 0.21. Breath placement is only weakly predictable from text, so this stays opt-in.
+_BREATH_MARK = re.compile(r"(?<=[^\s，。？！,.?!])，")
+_TAG_END = re.compile(_TAG.pattern + r"$")
+
+
+def insert_breaths(text: str, min_units: int) -> tuple[str, int]:
+    """[breath] before a ， after >= min_units units since the start or the last [breath] (existing tags count),
+    when more speech follows and no tag already sits there. Returns (text, number added); removing the added tags
+    gives back `text`."""
+    out, pos, since, added = [], 0, 0, 0
+    for m in _BREATH_MARK.finditer(text):
+        seg, pos = text[pos:m.start()], m.start()
+        breaths = [t for t in _TAG.finditer(seg) if t.group() == "[breath]"]
+        since = speech_units(seg[breaths[-1].end():]) if breaths else since + speech_units(seg)
+        out.append(seg)
+        if since >= min_units and not _TAG_END.search(seg) and speech_units(text[pos:]) > 0:
+            out.append("[breath]")
+            since, added = 0, added + 1
+    out.append(text[pos:])
+    return "".join(out), added
 
 
 def text_core(text: str) -> list[str]:
@@ -450,9 +482,11 @@ def parse_refiner(value) -> dict | None:
         raise ValueError("voice config refiner.default must be 'rules' or 'llm'")
     if r["default"] == "llm" and not r["model"]:
         raise ValueError("voice config refiner.default llm needs refiner.model")
-    for k in ("shots", "chunk_chars", "parallel"):
+    for k in ("shots", "chunk_chars", "parallel", "breath_min_units"):
         if type(r[k]) is not int or r[k] < (0 if k == "shots" else 1) or (k == "parallel" and r[k] > 16):
             raise ValueError(f"voice config refiner.{k} must be a positive integer (parallel <= 16)")
+    if type(r["breath"]) is not bool:
+        raise ValueError("voice config refiner.breath must be true or false")
     if r["api_key_file"] and not os.access(Path(r["api_key_file"]).expanduser(), os.R_OK):
         raise ValueError("voice config refiner.api_key_file is not readable")
     for k in ("timeout_s", "deadline_s"):
@@ -487,7 +521,9 @@ class Refiner:
             return normalize_punctuation(text, self.voice.get("clause_max_chars"))
         return text
 
-    def refine(self, text: str, method: str | None = None) -> tuple[str, dict]:
+    def refine(self, text: str, method: str | None = None, breath: bool | None = None) -> tuple[str, dict]:
+        """`method` rules|llm (default cfg default); `breath` inserts [breath] afterwards (default cfg breath). The
+        LLM never places breaths: its output is checked against the input before insert_breaths runs."""
         t0 = time.time()
         method = method or self.cfg["default"]
         info = {"method": "rules", "fallback": None}
@@ -498,6 +534,8 @@ class Refiner:
             else:
                 text, info = self._llm(text, t0 + self.cfg["deadline_s"])
         refined = self.rules(text)
+        if self.cfg["breath"] if breath is None else breath:
+            refined, info["breaths_added"] = insert_breaths(refined, self.cfg["breath_min_units"])
         info["seconds"] = round(time.time() - t0, 3)
         return refined, info
 
@@ -1038,6 +1076,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "application/json", {"kind": "single", "voices": [engine.single["voice"]],
                                                  "openai_voices": {}, "refine": {
                                                      "default": engine.refiner.cfg["default"],
+                                                     "breath": engine.refiner.cfg["breath"],
                                                      "methods": engine.refiner.methods}})
         elif path == "/v1/audio/voices":
             mapped = ({k: engine.speakers[0] for k in OPENAI_VOICES} if engine.kind == "cosyvoice3"
@@ -1060,9 +1099,11 @@ class Handler(BaseHTTPRequestHandler):
             if fmt not in CTYPES:
                 raise BadRequest(f"response_format must be one of {', '.join(CTYPES)}")
             sse = str(req.get("stream_format") or "audio").lower() == "sse"
-            for flag in ("refine_only", "refine"):
+            for flag in ("refine_only", "refine", "refine_breath"):
                 if req.get(flag) is not None and type(req.get(flag)) is not bool:
                     raise BadRequest(f"{flag} must be true or false")
+            if req.get("refine_breath") and not (req.get("refine_only") or req.get("refine")):
+                raise BadRequest("refine_breath needs refine_only or refine")
             if req.get("refine_only"):
                 return self._send(200, "application/json", self._refine(req))
             opts = self.server.engine.options(req)           # validate everything before a refine call
@@ -1090,7 +1131,10 @@ class Handler(BaseHTTPRequestHandler):
         method = req.get("refine_method")
         if method not in (None, "", "rules", "llm"):
             raise BadRequest("refine_method must be 'rules' or 'llm'")
-        refined, info = refiner.refine(text, method or None)
+        breath = req.get("refine_breath")
+        if breath and self.server.engine.single.get("inline_tags") == "drop":
+            raise BadRequest("refine_breath: this voice drops inline [tags] (inline_tags 'drop')")
+        refined, info = refiner.refine(text, method or None, breath)
         out = {"object": "audio.speech.refined", "model": self.server.model_id, "input": text, "refined": refined,
                **info}
         if self.server.engine.single.get("inline_tags") == "drop" and _TAG.search(refined):

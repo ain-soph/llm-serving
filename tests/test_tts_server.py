@@ -483,13 +483,78 @@ class RefinerTests(unittest.TestCase):
                                                                "refine_method": "llm"})[0], 503)
             self.assertEqual(fake.calls, [])
             status, out = call("GET", "/v1/audio/voices")
-            self.assertEqual(out["refine"], {"default": "rules", "methods": ["rules", "llm"]})
+            self.assertEqual(out["refine"], {"default": "rules", "breath": False, "methods": ["rules", "llm"]})
+            self.assertEqual(call("POST", "/v1/audio/speech", {"input": "x", "refine_only": True,   # tags dropped
+                                                               "refine_breath": True})[0], 400)
+            self.assertEqual(call("POST", "/v1/audio/speech", {"input": "x", "refine_only": True,
+                                                               "refine_breath": "yes"})[0], 400)
+            self.assertEqual(call("POST", "/v1/audio/speech", {"input": "x", "refine_breath": True})[0], 400)
+            e.single = dict(cfg, inline_tags="canonical")
+            status, out = call("POST", "/v1/audio/speech", {"input": "一二三四五六七八九十，一二三四五六七八九十，好。",
+                                                            "refine_only": True, "refine_breath": True})
+            self.assertEqual((status, out["refined"], out["breaths_added"]),
+                             (200, "一二三四五六七八九十，一二三四五六七八九十[breath]，好。", 1))
             e.single, e.refiner = None, None                                 # multi-voice models: 400
             self.assertEqual(call("POST", "/v1/audio/speech", {"input": "x", "refine_only": True})[0], 400)
         finally:
             httpd.shutdown()
             httpd.server_close()
             fake.close()
+
+
+class BreathTests(unittest.TestCase):
+    def setUp(self):
+        self.server = load_server()
+
+    def test_insert_breaths(self):
+        ins = self.server.insert_breaths
+        ten = "一二三四五六七八九十"
+        self.assertEqual(ins(f"{ten}，{ten}，{ten}，{ten}。", 20),
+                         (f"{ten}，{ten}[breath]，{ten}，{ten}。", 1))            # resets, 2nd chance at 40 = end
+        self.assertEqual(ins(f"{ten}，{ten}，{ten}，{ten}，好。", 20)[1], 2)
+        self.assertEqual(ins(f"{ten}{ten}，", 20), (f"{ten}{ten}，", 0))          # nothing spoken after the mark
+        self.assertEqual(ins(f"{ten}，{ten}[laugh]，好", 20), (f"{ten}，{ten}[laugh]，好", 0))  # a tag is there
+        self.assertEqual(ins(f"{ten}，{ten}，，好", 20), (f"{ten}，{ten}[breath]，，好", 1))
+        self.assertEqual(ins(f"{ten}[breath]{ten}，好", 20), (f"{ten}[breath]{ten}，好", 0))   # existing breath counts
+        self.assertEqual(ins("hello world foo bar，好", 4), ("hello world foo bar[breath]，好", 1))  # Latin words
+        text = f"{ten}，{ten}，{ten}，{ten}，{ten}，好。"
+        out, n = ins(text, 20)
+        self.assertEqual(out.replace("[breath]", ""), text)
+        self.assertEqual(n, out.count("[breath]"))
+
+    def test_refiner_breath_option_and_llm_check(self):
+        s = self.server
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        v = Path(d.name) / "v.json"
+        ten = "一二三四五六七八九十"
+        v.write_text(json.dumps({"voice": "V", "speaker": "narrator", "punctuation": "prosodic", "inline_tags": "drop",
+                                 "refiner": {"breath": True}}))
+        with self.assertRaises(ValueError):                                  # breath with dropped tags
+            s.load_voice_config(str(v))
+        for bad in ({"breath": "yes"}, {"breath_min_units": 0}):
+            v.write_text(json.dumps({"voice": "V", "speaker": "narrator", "refiner": bad}))
+            with self.assertRaises(ValueError):
+                s.load_voice_config(str(v))
+        fake = FakeLLM(lambda t: t.replace("十一", "十，一"))
+        self.addCleanup(fake.close)
+        v.write_text(json.dumps({"voice": "V", "speaker": "narrator", "punctuation": "prosodic",
+                                 "inline_tags": "canonical", "refiner": {"model": "chat", "url": fake.url}}))
+        cfg = s.load_voice_config(str(v))
+        self.assertFalse(cfg["refiner"]["breath"])                           # off by default
+        r = s.Refiner(cfg["refiner"], cfg)
+        raw = f"{ten}{ten}{ten}{ten}。"
+        self.assertEqual(r.refine(raw, "llm")[0], f"{ten}，{ten}，{ten}，{ten}。")
+        text, info = r.refine(raw, "llm", True)
+        self.assertEqual((text, info["method"], info["breaths_added"]),
+                         (f"{ten}，{ten}[breath]，{ten}，{ten}。", "llm", 1))
+        self.assertNotIn("breath", fake.calls[-1]["messages"][0]["content"].replace("[breath]", ""))
+        fake.reply = lambda t: t.replace("十一", "十[breath]，一")                # the LLM may not add tags itself
+        text, info = r.refine(raw, "llm", True)
+        self.assertEqual((text, info["fallback"]), (raw, "llm changed the text"))
+        on = s.Refiner(dict(cfg["refiner"], breath=True), cfg)                 # config default on, request off
+        self.assertEqual(on.refine(f"{ten}，{ten}，好", "rules")[1]["breaths_added"], 1)
+        self.assertNotIn("breaths_added", on.refine(f"{ten}，{ten}，好", "rules", False)[1])
 
 
 class MultiVoiceUnchangedTests(unittest.TestCase):
