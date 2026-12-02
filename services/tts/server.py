@@ -48,6 +48,9 @@ Single-voice mode (--voice-config FILE, 2026-12-01): serves one fine-tuned speak
                                        "raw" (unchanged)
      "clause_max_chars": 30,           optional, with "prosodic": a run of more characters without a mark gets ，
                                        before a clause connective (但是, 然后, 所以, ...), keeping runs short
+     "inline_tags": "keep",            optional: "keep" (default) passes [breath]-style tags to the model; "drop" removes
+                                       them first (a pause mark in prosodic mode), for checkpoints never trained on
+                                       tags, which would read the tag word aloud
      "duration_guard": {...}}          optional (true = the defaults in GUARD_DEFAULTS): a piece whose audio length is
                                        implausible for its text is generated again with the next seed (request seed
                                        + 1, + 2, ...; unseeded requests just draw again), at most `retries` times.
@@ -299,7 +302,7 @@ def load_voice_config(path: str) -> dict:
         if not isinstance(cfg.get(key), str) or not cfg[key].strip():
             raise ValueError(f"voice config needs a non-empty string {key!r}")
     unknown = set(cfg) - {"voice", "speaker", "language", "instructions", "max_chars", "text_map", "punctuation",
-                          "clause_max_chars", "duration_guard"}
+                          "clause_max_chars", "duration_guard", "inline_tags"}
     if unknown:
         raise ValueError(f"voice config has unknown keys {sorted(unknown)}")
     rules = []
@@ -314,13 +317,16 @@ def load_voice_config(path: str) -> dict:
     punct = cfg.get("punctuation") or "raw"
     if punct not in ("raw", "prosodic"):
         raise ValueError("voice config punctuation must be 'raw' or 'prosodic'")
+    tags = cfg.get("inline_tags") or "keep"
+    if tags not in ("keep", "drop"):
+        raise ValueError("voice config inline_tags must be 'keep' or 'drop'")
     clause_max = cfg.get("clause_max_chars")
     if clause_max is not None and (type(clause_max) is not int or clause_max < 8):
         raise ValueError("voice config clause_max_chars must be an integer >= 8")
     return {"voice": cfg["voice"].strip(), "speaker": cfg["speaker"].strip().lower(),
             "language": str(cfg.get("language") or "auto").lower(), "instructions": bool(cfg.get("instructions")),
             "max_chars": max_chars, "text_map": rules, "punctuation": punct, "clause_max_chars": clause_max,
-            "duration_guard": parse_guard(cfg.get("duration_guard"))}
+            "duration_guard": parse_guard(cfg.get("duration_guard")), "inline_tags": tags}
 
 
 def map_text(text: str, rules) -> str:
@@ -521,6 +527,8 @@ class Engine:
         if instruct and not cfg["instructions"]:
             raise BadRequest("this model's voice does not take `instructions`")
         text = map_text(text, cfg["text_map"])
+        if cfg.get("inline_tags") == "drop":
+            text = _TAG.sub("，" if cfg.get("punctuation") == "prosodic" else "", text)
         if cfg.get("punctuation") == "prosodic":
             text = normalize_punctuation(text, cfg.get("clause_max_chars"))
         opts = {"pieces": split_text(text, self.max_chars), "instruct": instruct,

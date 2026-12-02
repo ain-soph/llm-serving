@@ -208,6 +208,23 @@ class DurationGuardTests(unittest.TestCase):
             self.assertNotIn("guard", opts)
 
 
+class InlineTagTests(unittest.TestCase):
+    def test_keep_and_drop(self):
+        server = load_server()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "v.json"
+            for tags, want in ((None, "好啦[breath]晚安"), ("drop", "好啦，晚安")):
+                cfg = {"voice": "V", "speaker": "narrator", "punctuation": "prosodic"}
+                if tags:
+                    cfg["inline_tags"] = tags
+                p.write_text(json.dumps(cfg))
+                opts = engine(server, config=server.load_voice_config(str(p))).options({"input": "好啦[breath]晚安"})
+                self.assertEqual(opts["pieces"], [want])
+            p.write_text(json.dumps({"voice": "V", "speaker": "narrator", "inline_tags": "strip"}))
+            with self.assertRaises(ValueError):
+                server.load_voice_config(str(p))
+
+
 class MultiVoiceUnchangedTests(unittest.TestCase):
     def test_custom_voice_and_top_p(self):
         server = load_server()
