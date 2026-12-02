@@ -125,16 +125,44 @@ def prepend_instruct(out: dict, instruct_ids: list, lens: list[int]) -> dict:
     return out
 
 
+def pick_instruct(item: dict, epoch: int, idx: int, seed: int, dropout: float):
+    """The instruction a row trains with in `epoch`. A row with `instruct_choices` (a description and its paraphrases)
+    gets none with probability `dropout`, else one choice uniformly; deterministic in (seed, epoch, row index), so a
+    resumed epoch sees the same picks and nick-oversampled copies draw independently. Other rows: their `instruct`."""
+    choices = item.get("instruct_choices")
+    if not choices:
+        return item.get("instruct")
+    if not isinstance(choices, list) or not all(isinstance(c, str) and c.strip() for c in choices):
+        raise ValueError("row field `instruct_choices` must be a list of non-empty strings")
+    rng = random.Random(f"instruct:{seed}:{epoch}:{idx}")
+    if rng.random() < dropout:
+        return None
+    return choices[rng.randrange(len(choices))]
+
+
 class CodesDataset(TTSDataset):
     """Upstream TTSDataset with fixed speaker row 3000 and sequence padding to a multiple of 32.
 
     Optional row field `instruct` (CustomVoice instruction, lead 14): its tokens are prepended as at inference
-    (prepend_instruct); rows without it are laid out exactly as before."""
+    (prepend_instruct); rows without it are laid out exactly as before. Optional `instruct_choices` (list): one is
+    drawn per epoch (pick_instruct; call set_epoch), none with probability instruct_dropout."""
 
-    def __init__(self, data_list, processor, config, lag_num=-1, pad_multiple=PAD_MULTIPLE, spk_row=SPK_ROW):
+    def __init__(self, data_list, processor, config, lag_num=-1, pad_multiple=PAD_MULTIPLE, spk_row=SPK_ROW,
+                 instruct_dropout: float = 0.0, instruct_seed: int = 0):
         super().__init__(data_list, processor, config, lag_num=lag_num)
         self.pad_multiple = int(pad_multiple)
         self.spk_row = int(spk_row)
+        if not 0.0 <= instruct_dropout <= 1.0:
+            raise ValueError(f"instruct_dropout must be in [0, 1], got {instruct_dropout}")
+        self.instruct_dropout = float(instruct_dropout)
+        self.instruct_seed = int(instruct_seed)
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int):
+        self.epoch = int(epoch)
+
+    def instruct_for(self, idx: int):
+        return pick_instruct(self.data_list[idx], self.epoch, idx, self.instruct_seed, self.instruct_dropout)
 
     def __getitem__(self, idx):
         item = self.data_list[idx]
@@ -143,22 +171,26 @@ class CodesDataset(TTSDataset):
             "text_ids": text_ids[:, :-5],
             "audio_codes": torch.tensor(item["audio_codes"], dtype=torch.long),
             "ref_mel": torch.zeros(1, 1, 128),
-            "instruct_ids": self._instruct_ids(item.get("instruct")),
+            "instruct_ids": self._instruct_ids(self.instruct_for(idx)),
             "spk_row": int(item.get("spk_row", self.spk_row)),   # replay rows of a preset speaker (instruct arm I2)
         }
 
     def _instruct_ids(self, instruct):
-        if instruct is None or instruct == "":
+        if instruct is None:
             return None
         if not isinstance(instruct, str):
             raise ValueError("row field `instruct` must be a string")
+        instruct = instruct.strip()        # serving strips `instructions` too (server.py)
+        if not instruct:
+            return None
         return self._tokenize_texts(build_instruct_text(instruct))
 
     def sample_lengths(self, strip_tags: bool = False) -> list[int]:
         """Exact collated sequence length (before padding to multiple) for each dataset row.
 
         strip_tags: measure the text with inline [tag]s removed (bucketing only), so a tagged ablation gets the same
-        batches as the untagged run it is paired with."""
+        batches as the untagged run it is paired with. Per-epoch `instruct_choices` are NOT counted (bucketing only:
+        the batches stay those of the same rows without instructions); a fixed `instruct` is."""
         text_len_cache: dict[str, int] = {}
         lengths: list[int] = []
         for item in self.data_list:
@@ -168,7 +200,7 @@ class CodesDataset(TTSDataset):
                 tids = self._tokenize_texts(self._build_assistant_text(text))
                 tlen = int(tids.shape[1] - 5)
                 text_len_cache[text] = tlen
-            ins = self._instruct_ids(item.get("instruct"))
+            ins = None if item.get("instruct_choices") else self._instruct_ids(item.get("instruct"))
             lengths.append(tlen + len(item["audio_codes"]) + 8 + (0 if ins is None else int(ins.shape[1])))
         return lengths
 
@@ -778,6 +810,8 @@ def main(argv=None):
     ap.add_argument("--spk-embed-path", type=Path, help="1-D speaker vector (.npy/.pt/.safetensors) when speaker_encoder is None")
     ap.add_argument("--spk-init-row", type=int, help="copy existing codec_embedding row K into row 3000 when speaker_encoder is None")
     ap.add_argument("--speaker-name", default="ft_speaker")
+    ap.add_argument("--instruct-dropout", type=float, default=0.0,
+                    help="rows with instruct_choices train without an instruction with this probability per epoch")
     ap.add_argument("--keep-preset-speakers", action="store_true",
                     help="keep the init model's preset speakers in spk_id (CustomVoice init; instruct arms)")
     ap.add_argument("--lora-r", type=int, default=0)
@@ -882,9 +916,9 @@ def main(argv=None):
         opt = torch.optim.AdamW(param_groups, lr=a.lr)
 
         train_rows = expand_nick_oversample(rows, a.nick_oversample)
-        ds = CodesDataset(train_rows, q.processor, config)
+        ds = CodesDataset(train_rows, q.processor, config, instruct_dropout=a.instruct_dropout, instruct_seed=a.seed)
         sampler = LengthBucketBatchSampler(ds.sample_lengths(strip_tags=a.bucket_strip_tags), a.batch, seed=a.seed, longest_first=a.longest_first)
-        vds = CodesDataset(val, q.processor, config) if val else None
+        vds = CodesDataset(val, q.processor, config, instruct_dropout=a.instruct_dropout, instruct_seed=a.seed) if val else None
 
         steps_per_epoch = math.ceil(sampler.num_batches_per_epoch / a.accum) if sampler.num_batches_per_epoch else 0
         total = a.epochs * steps_per_epoch
@@ -948,6 +982,10 @@ def main(argv=None):
             "train_clips_effective": len(train_rows),
             "nick_oversample": a.nick_oversample,
             "val_clips": len(val),
+            "instruct_dropout": a.instruct_dropout,
+            "rows_instruct_choices": sum(1 for r in rows if r.get("instruct_choices")),
+            "rows_instruct_fixed": sum(1 for r in rows if not r.get("instruct_choices") and r.get("instruct")),
+            "keep_preset_speakers": a.keep_preset_speakers,
             "steps_planned": total,
             "load_s": round(t_load, 1),
             "mem_mb": mem_mb(),
@@ -1013,6 +1051,11 @@ def main(argv=None):
         for ep in range(start_ep, a.epochs):
             epoch_1 = ep + 1
             epoch_batches = sampler.batches_for_epoch(ep)
+            ds.set_epoch(ep)
+            if a.instruct_dropout or any(r.get("instruct_choices") or r.get("instruct") for r in train_rows):
+                picks = [ds.instruct_for(i) for i in range(len(train_rows))]
+                log({"event": "instruct_epoch", "epoch": epoch_1, "with": sum(1 for x in picks if x and x.strip()),
+                     "without": sum(1 for x in picks if not (x and x.strip()))})
             num_batches = len(epoch_batches)
             batch_pos = start_batch_pos if ep == start_ep else 0
             ep_val_done = val_done if ep == start_ep else False

@@ -108,12 +108,22 @@ def main(argv=None):
             hid_diff = float((hid_tr[:, P - 1:P + F] - hid_inf[:, P - 1:P + F]).abs().max())
             kv_diff = None
             try:
-                o = t(inputs_embeds=x_inf[:, :P], use_cache=True)
+                # Teacher-forced KV-cached decode with generate()'s own position logic: the prefill goes through
+                # talker.forward with an attention mask (sets rope_deltas, cache_position 0..P-1); each decode step
+                # then uses position = cache_position + rope_deltas (talker.forward's generate branch, which samples
+                # the sub-codebooks itself, so the step runs the inner model + codec_head on the known frame embed).
+                t.rope_deltas = None
+                o = t(inputs_embeds=x_inf[:, :P], attention_mask=torch.ones(1, P, dtype=torch.long), use_cache=True,
+                      cache_position=torch.arange(P))
                 steps, past = [o.logits[:, -1:]], o.past_key_values
                 for k in range(F):
-                    o = t(inputs_embeds=x_inf[:, P + k:P + k + 1], past_key_values=past, use_cache=True)
-                    steps.append(o.logits[:, -1:])
-                    past = o.past_key_values
+                    cp = torch.tensor([P + k])
+                    pos = (torch.arange(1).view(1, -1) + cp[0] + t.rope_deltas).unsqueeze(0).expand(3, -1, -1)
+                    om = t.model(inputs_embeds=x_inf[:, P + k:P + k + 1], attention_mask=torch.ones(1, P + k + 1,
+                                 dtype=torch.long), position_ids=pos, past_key_values=past, use_cache=True,
+                                 cache_position=cp)
+                    steps.append(t.codec_head(om.last_hidden_state))
+                    past = om.past_key_values
                 kv_diff = float((torch.cat(steps, 1).float() - lg_inf[:, P - 1:P + F]).abs().max())
             except Exception as e:  # noqa: BLE001 - report, do not hide
                 kv_diff = f"error {type(e).__name__}: {e}"[:200]

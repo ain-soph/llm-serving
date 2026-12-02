@@ -1,4 +1,5 @@
 """Synthetic CPU-only unit tests for services/tts/finetune/scripts/qwen3tts/train.py."""
+import contextlib
 import copy
 import json
 import math
@@ -1188,6 +1189,128 @@ class TestInstructPath(unittest.TestCase):
                 train.save_checkpoint(init_dir, Path(tmp) / "c", model, "ft_speaker", False, keep_preset_speakers=True)
             with self.assertRaises(ValueError):
                 train.save_checkpoint(init_dir, Path(tmp) / "d", model, "FT_Speaker", False, keep_preset_speakers=True)
+
+    def test_instruct_strip_matches_serving(self):
+        a = self.ds([{"text": "hello", "audio_codes": self.codes, "instruct": "slowly"}])
+        b = self.ds([{"text": "hello", "audio_codes": self.codes, "instruct": "  slowly \n"}])
+        c = self.ds([{"text": "hello", "audio_codes": self.codes, "instruct": "   "}])
+        d = self.ds([{"text": "hello", "audio_codes": self.codes}])
+        self.assertTrue(torch.equal(a[0]["instruct_ids"], b[0]["instruct_ids"]))
+        self.assertIsNone(c[0]["instruct_ids"])
+        bc, bd = c.collate_fn([c[0]]), d.collate_fn([d[0]])
+        for k in train.INSTRUCT_KEYS:
+            self.assertTrue(torch.equal(bc[k], bd[k]), k)
+
+    def test_instruct_choices_per_epoch(self):
+        choices = ["slowly", "very slowly please", "take it slow"]
+        rows = [{"text": "hello", "audio_codes": self.codes, "instruct_choices": choices} for _ in range(400)]
+        ds = train.CodesDataset(rows, self.proc, self.cfg, pad_multiple=1, instruct_dropout=0.25, instruct_seed=2)
+        e0 = [ds.instruct_for(i) for i in range(len(rows))]
+        frac_none = sum(x is None for x in e0) / len(e0)
+        self.assertTrue(0.18 < frac_none < 0.32, frac_none)                      # ~25 % without an instruction
+        self.assertEqual({x for x in e0 if x}, set(choices))                     # every paraphrase is used
+        ds2 = train.CodesDataset(rows, self.proc, self.cfg, pad_multiple=1, instruct_dropout=0.25, instruct_seed=2)
+        self.assertEqual(e0, [ds2.instruct_for(i) for i in range(len(rows))])   # deterministic (resume-safe)
+        ds.set_epoch(1)
+        e1 = [ds.instruct_for(i) for i in range(len(rows))]
+        self.assertNotEqual(e0, e1)                                              # re-drawn per epoch
+        ds.set_epoch(0)
+        self.assertEqual(e0, [ds.instruct_for(i) for i in range(len(rows))])
+        # __getitem__ uses the epoch's pick; the collated layout equals a fixed-instruct row with that pick
+        i = next(k for k, x in enumerate(e0) if x)
+        fixed = self.ds([{"text": "hello", "audio_codes": self.codes, "instruct": e0[i]}])
+        self.assertTrue(torch.equal(ds[i]["instruct_ids"], fixed[0]["instruct_ids"]))
+        j = next(k for k, x in enumerate(e0) if x is None)
+        self.assertIsNone(ds[j]["instruct_ids"])
+        # dropout 0 -> always an instruction; dropout 1 -> never
+        all_in = train.CodesDataset(rows[:50], self.proc, self.cfg, instruct_dropout=0.0)
+        self.assertTrue(all(all_in.instruct_for(k) for k in range(50)))
+        none_in = train.CodesDataset(rows[:50], self.proc, self.cfg, instruct_dropout=1.0)
+        self.assertTrue(all(none_in.instruct_for(k) is None for k in range(50)))
+        with self.assertRaises(ValueError):
+            train.CodesDataset(rows[:1], self.proc, self.cfg, instruct_dropout=1.5)
+        bad = train.CodesDataset([{"text": "hello", "audio_codes": self.codes, "instruct_choices": ["ok", ""]}],
+                                 self.proc, self.cfg)
+        with self.assertRaises(ValueError):
+            bad.instruct_for(0)
+
+    def test_bucket_lengths_ignore_instruct_choices(self):
+        base = [{"text": "hello", "audio_codes": self.codes}, {"text": "hello there", "audio_codes": self.codes}]
+        with_ch = [dict(r, instruct_choices=["slowly", "a much longer instruction"]) for r in base]
+        a = self.ds(base).sample_lengths()
+        b = train.CodesDataset(with_ch, self.proc, self.cfg, pad_multiple=1, instruct_dropout=0.25).sample_lengths()
+        self.assertEqual(a, b)
+        self.assertEqual(train.LengthBucketBatchSampler(a, 1, seed=2).batches_for_epoch(3),
+                         train.LengthBucketBatchSampler(b, 1, seed=2).batches_for_epoch(3))
+
+    def test_main_instruct_choices_resume_mid_epoch(self):
+        """End to end through main(): per-epoch instruction picks survive a mid-epoch deadline + resume (same losses as
+        an uninterrupted run), the instruct_epoch events report the split, and the loss differs from no instructions."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            init_dir = tmp_path / "init"
+            write_synthetic_init_dir(init_dir, self.cfg)
+            rows = make_synthetic_rows(tmp_path, [4, 6, 8, 5, 7, 9, 10])
+            for i, r in enumerate(rows):
+                if i != 3:                                   # one row without any instruction data
+                    r["instruct_choices"] = ["slowly", f"variant {i}", "a longer instruction text"]
+            jl = tmp_path / "train.jsonl"
+            jl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            plain = tmp_path / "plain.jsonl"
+            plain.write_text("\n".join(json.dumps({k: v for k, v in r.items() if k != "instruct_choices"})
+                                       for r in rows) + "\n", encoding="utf-8")
+
+            def fake(*args, **kwargs):
+                torch.manual_seed(999)
+                return types.SimpleNamespace(model=MockQwen3TTSModel(with_speaker_encoder=True), processor=self.proc)
+
+            def run(train_jsonl, name, extra=(), env=None, now=None):
+                log = tmp_path / f"{name}.jsonl"
+                ctx = [mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=fake),
+                       mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg),
+                       mock.patch.dict(os.environ, env if env is not None else
+                                       {k: v for k, v in os.environ.items() if k != "GPU_LOCK_DEADLINE_EPOCH_S"},
+                                       clear=True)]
+                if now:
+                    ctx.append(mock.patch.object(train, "_now", side_effect=now))
+                with contextlib.ExitStack() as st:
+                    for c in ctx:
+                        st.enter_context(c)
+                    rc = train.main(["--init-model", str(init_dir), "--train-jsonl", str(train_jsonl),
+                                     "--out", str(tmp_path / f"{name}_out"), "--log", str(log), "--device", "cpu",
+                                     "--precision", "fp32", "--batch", "2", "--accum", "2", "--lr", "1e-3",
+                                     "--warmup", "2", "--cosine-min", "0.1", "--epochs", "2", "--save-epochs", "2",
+                                     "--seed", "5", "--instruct-dropout", "0.25", *extra])
+                recs = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if x.strip()]
+                return rc, recs
+
+            rc, base = run(jl, "base")
+            self.assertEqual(rc, train.EXIT_COMPLETE)
+            ev = [r for r in base if r.get("event") == "instruct_epoch"]
+            self.assertEqual([r["epoch"] for r in ev], [1, 2])
+            self.assertTrue(all(r["with"] + r["without"] == 7 and r["without"] >= 1 for r in ev))
+            start = next(r for r in base if r.get("event") == "start")
+            self.assertEqual((start["rows_instruct_choices"], start["instruct_dropout"]), (6, 0.25))
+            steps = [r for r in base if "step" in r and "event" not in r]
+            clock = {"t": 1000.0}
+
+            def tick():
+                clock["t"] += 1.0
+                return clock["t"]
+            res = tmp_path / "res"
+            rc1, _ = run(jl, "mid", ("--resume", str(res), "--deadline-margin-s", "300"),
+                         env={**os.environ, "GPU_LOCK_DEADLINE_EPOCH_S": "1250"}, now=tick)
+            self.assertEqual(rc1, train.EXIT_DEADLINE)
+            rc2, _ = run(jl, "mid", ("--resume", str(res)))
+            self.assertEqual(rc2, train.EXIT_COMPLETE)
+            mid = [json.loads(x) for x in (tmp_path / "mid.jsonl").read_text().splitlines() if x.strip()]
+            mid_steps = [r for r in mid if "step" in r and "event" not in r]
+            self.assertEqual([r["step"] for r in mid_steps], [r["step"] for r in steps])
+            for a, b in zip(steps, mid_steps):
+                self.assertAlmostEqual(a["loss"], b["loss"], delta=1e-5)
+            _, pl = run(plain, "plain")
+            pl_steps = [r for r in pl if "step" in r and "event" not in r]
+            self.assertGreater(max(abs(a["loss"] - b["loss"]) for a, b in zip(steps, pl_steps)), 1e-6)
 
 
 if __name__ == "__main__":
