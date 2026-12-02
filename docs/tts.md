@@ -19,6 +19,7 @@
 `voice`（对外的音色名）、`speaker`（检查点 `spk_id` 里的说话人 ID）、`language`（默认 `auto`，请求里的 `language` 不起作用）、
 `instructions`（检查点训练过指令才设 true）、可选的 `max_chars`（覆盖 `--max-chars`）和 `text_map`（`[{pattern, replace, ignore_case}]`，
 按顺序对 `input` 做正则替换，用来把名字的各种写法统一成模型学过的写法）。
+可选的 `punctuation: "prosodic"` 把书面标点换成按停顿训练的模型认识的标记（，短停顿、。长停顿，？！保留），`clause_max_chars` 在过长无标点的片段里于连词前补，。`[breath]` 这类行内标签（`[字母开头的英文/数字/_- ]`，最长 32 字符）原样保留，不会被当成括号换成停顿，分段时也不会被切开。
 请求里 `voice` 可以不填、填 `default` 或配置的音色名，其他值返回 400；`ref_audio`／`ref_text`／`ref_speaker`（克隆参数）返回 400；
 `instructions` 在配置未开启时返回 400；`response_format`、`speed`、`seed`、`temperature`、`top_p` 照常生效。
 对应的 llama-swap 条目和配置文件属于私有部署，不进仓库。测试：`tests/test_tts_server.py`。

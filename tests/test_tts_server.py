@@ -108,6 +108,20 @@ class PunctuationTests(unittest.TestCase):
         self.assertEqual(n(long), long)                        # off by default
         self.assertEqual(n("短句然后结束", 12), "短句然后结束")   # short runs untouched
 
+    def test_inline_tags_kept(self):
+        n = self.server.normalize_punctuation
+        self.assertEqual(n("好的[breath]我们开始吧……"), "好的[breath]我们开始吧。")
+        self.assertEqual(n("[laugh]真的吗？[breath]"), "[laugh]真的吗？[breath]")
+        self.assertEqual(n("他说：[breath]“好”"), "他说，[breath]好")
+        self.assertEqual(n("【注意】和[1]"), "注意，和，1。")          # non-tag brackets still map to pauses
+        long = "今天天气很好我们一起去公园散步[breath]然后去吃饭但是下雨了所以我们就回家看电视了其实也挺好的"
+        out = n(long, 12)
+        self.assertEqual(out.replace("，", ""), long)
+        self.assertIn("[breath]", out)
+        cut = self.server.split_text("一二三四五六七[breath]八九十" * 2, 10)
+        self.assertTrue(all(c.count("[") == c.count("]") for c in cut))
+        self.assertEqual("".join(cut), "一二三四五六七[breath]八九十" * 2)
+
     def test_config_and_options(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "v.json"

@@ -160,6 +160,19 @@ _SENTENCE = re.compile(r"(?<=[。！？!?；;…])|(?<=[.](?=\s))")
 _CLAUSE = re.compile(r"(?<=[，,、：:])")
 
 
+# Inline tags such as [breath] or [laugh] pass through the normalizer and the chunker untouched (never mapped to
+# pauses, never cut in half), so tag-trained checkpoints and user-edited refined text keep working.
+_TAG = re.compile(r"\[[A-Za-z][A-Za-z0-9_ -]{0,31}\]")
+
+
+def _tag_safe_cut(clause: str, limit: int) -> int:
+    """Cut position <= limit that does not fall inside an inline tag (a tag longer than limit is cut after it)."""
+    for m in _TAG.finditer(clause):
+        if m.start() < limit < m.end():
+            return m.start() if m.start() > 0 else m.end()
+    return limit
+
+
 def split_text(text: str, limit: int) -> list[str]:
     """Paragraphs, then sentences packed up to `limit` characters; an over-long sentence is cut at commas."""
     pieces = []
@@ -174,8 +187,9 @@ def split_text(text: str, limit: int) -> list[str]:
                 continue
             for clause in [c for c in _CLAUSE.split(sent) if c.strip()]:
                 while len(clause) > limit:
-                    units.append(clause[:limit])
-                    clause = clause[limit:]
+                    cut = _tag_safe_cut(clause, limit)
+                    units.append(clause[:cut])
+                    clause = clause[cut:]
                 units.append(clause)
         current = ""
         for unit in units:
@@ -239,7 +253,16 @@ def _split_run(run: str, limit: int) -> str:
 
 
 def normalize_punctuation(text: str, clause_max: int | None = None) -> str:
-    """Written punctuation -> the prosodic marks (see _PUNCT_*): ， short pause, 。 long pause, ？！ kept."""
+    """Written punctuation -> the prosodic marks (see _PUNCT_*): ， short pause, 。 long pause, ？！ kept.
+    Inline tags (_TAG, e.g. [breath]) are kept verbatim."""
+    tags = []
+
+    def hold(m):
+        tags.append(m.group(0))
+        return chr(0xE000 + len(tags) - 1)
+
+    if not re.search("[\ue000-\uefff]", text) and len(_TAG.findall(text)) <= 0x1000:
+        text = _TAG.sub(hold, text)
     text = _PUNCT_DROP.sub("", text)
     text = _PUNCT_TO_COMMA.sub("，", text)
     text = re.sub(r"[,?!]", lambda m: _PUNCT_ASCII[m.group(0)], text)
@@ -250,6 +273,9 @@ def normalize_punctuation(text: str, clause_max: int | None = None) -> str:
     text = re.sub(r"(?m)，$", "。", text)        # a trailing ……/：/—— ends the sentence
     if clause_max:
         text = _split_long(text, clause_max)
+    if tags:
+        text = re.sub("[\ue000-\uefff]", lambda m: tags[ord(m.group(0)) - 0xE000]
+                      if ord(m.group(0)) - 0xE000 < len(tags) else m.group(0), text)
     return text
 
 
