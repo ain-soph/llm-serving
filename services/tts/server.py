@@ -378,7 +378,7 @@ def _core_segment(text: str) -> str:
         while j < n and _removable(text[j]):
             j += 1
         a, b, run = text[i - 1] if i else "", text[j] if j < n else "", text[i:j]
-        if a.isascii() and a.isdigit() and b.isascii() and b.isdigit() and run in ".:,/":
+        if a.isascii() and a.isdigit() and b.isascii() and b.isdigit() and run in (".", ":", ",", "/"):
             out.append(run)
         elif a.isascii() and a.isalnum() and b.isascii() and b.isalnum():
             out.append(" ")
@@ -435,8 +435,10 @@ def parse_refiner(value) -> dict | None:
     if r["default"] == "llm" and not r["model"]:
         raise ValueError("voice config refiner.default llm needs refiner.model")
     for k in ("shots", "chunk_chars", "parallel"):
-        if type(r[k]) is not int or r[k] < (0 if k == "shots" else 1):
-            raise ValueError(f"voice config refiner.{k} must be a positive integer")
+        if type(r[k]) is not int or r[k] < (0 if k == "shots" else 1) or (k == "parallel" and r[k] > 16):
+            raise ValueError(f"voice config refiner.{k} must be a positive integer (parallel <= 16)")
+    if r["api_key_file"] and not os.access(Path(r["api_key_file"]).expanduser(), os.R_OK):
+        raise ValueError("voice config refiner.api_key_file is not readable")
     for k in ("timeout_s", "deadline_s"):
         if type(r[k]) not in (int, float) or not 0 < r[k] <= 600:
             raise ValueError(f"voice config refiner.{k} must be a number of seconds in (0, 600]")
@@ -445,7 +447,7 @@ def parse_refiner(value) -> dict | None:
         if not r["examples"]:
             raise ValueError("voice config refiner.shots > 0 needs refiner.examples")
         rows = [json.loads(line) for line in Path(r["examples"]).read_text(encoding="utf-8").splitlines() if line.strip()]
-        if not all(isinstance(x, dict) and isinstance(x.get("input"), str) and isinstance(x.get("output"), str)
+        if not rows or not all(isinstance(x, dict) and isinstance(x.get("input"), str) and isinstance(x.get("output"), str)
                    and text_core(x["input"]) == text_core(x["output"]) for x in rows):
             raise ValueError("voice config refiner.examples: every row needs input/output with the same characters")
         r["example_rows"] = rows[:r["shots"]]
@@ -488,12 +490,14 @@ class Refiner:
         work = [i for i, c in enumerate(chunks) if c.strip() and not c.startswith("\n")]
         stop = threading.Event()
         futures = [self.pool.submit(self._chunk, chunks[i], deadline, stop) for i in work]
-        results = []
-        for f in futures:
+        results, wait_until = [], deadline + 0.5      # one shared bound for the whole request
+        for k, f in enumerate(futures):
             try:
-                results.append(f.result(timeout=max(0.0, deadline - time.time()) + 1.0))
-            except Exception as e:  # noqa: BLE001 - a stuck worker: give up on this chunk
+                results.append(f.result(timeout=max(0.0, wait_until - time.time())))
+            except (Exception, cf.CancelledError) as e:  # noqa: BLE001 - stuck, failed or cancelled: give up
                 stop.set()
+                for g in futures[k + 1:]:
+                    g.cancel()
                 results.append((None, f"llm request failed ({type(e).__name__})"))
         failed = [why for _, why in results if why]
         for i, (new, why) in zip(work, results):
@@ -512,6 +516,7 @@ class Refiner:
         return os.environ.get(self.cfg["api_key_env"] or "", "")
 
     def _request(self, path: str, body: dict | None, timeout: float):
+        import urllib.error
         import urllib.request
         headers = {"Content-Type": "application/json"}
         key = self._api_key()
@@ -519,8 +524,12 @@ class Refiner:
             headers["Authorization"] = f"Bearer {key}"
         req = urllib.request.Request(self.cfg["url"].rstrip("/") + path, headers=headers,
                                      data=json.dumps(body).encode() if body is not None else None)
-        with urllib.request.urlopen(req, timeout=max(0.1, timeout)) as r:
-            return json.loads(r.read())
+        try:
+            with urllib.request.urlopen(req, timeout=max(0.1, timeout)) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            e.close()
+            raise
 
     def _llm_unavailable(self, deadline: float) -> str | None:
         if not self.cfg["model"]:
@@ -1034,7 +1043,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadRequest(f"response_format must be one of {', '.join(CTYPES)}")
             sse = str(req.get("stream_format") or "audio").lower() == "sse"
             for flag in ("refine_only", "refine"):
-                if req.get(flag) not in (None, True, False):
+                if req.get(flag) is not None and type(req.get(flag)) is not bool:
                     raise BadRequest(f"{flag} must be true or false")
             if req.get("refine_only"):
                 return self._send(200, "application/json", self._refine(req))

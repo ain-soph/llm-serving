@@ -329,7 +329,7 @@ class RefinerTests(unittest.TestCase):
         self.assertIn("no LLM", info["fallback"])
 
     def test_config_errors(self):
-        for bad in ({"method": "rules"}, {"default": "llm"}, {"default": "magic"}, {"shots": -1}, {"colour": 1},
+        for bad in ({"parallel": 17}, {"api_key_file": "/nonexistent/key"}, {"method": "rules"}, {"default": "llm"}, {"default": "magic"}, {"shots": -1}, {"colour": 1},
                     {"model": "chat", "shots": 2}, {"timeout_s": "x"}, {"deadline_s": 0}, {"model": 3}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 self.cfg(**bad)
@@ -363,7 +363,7 @@ class RefinerTests(unittest.TestCase):
             fake.reply = lambda t: t.replace(" ", "")          # Latin words glued -> change
             fake.reply = lambda t: t                          # a hard cut at a space keeps the space
             self.assertEqual(r.refine("Hello world")[0], "Hello world")
-            fake.reply = lambda t: t.replace(" ", "")
+            fake.reply = lambda t: t.replace(" ", "")          # used by `wide` below (gluing Latin words)
             wide = self.server.Refiner(dict(cfg["refiner"], chunk_chars=200), cfg)
             self.assertEqual(wide.refine("Hello world again")[1]["fallback"], "llm changed the text")
             fake.loaded = ()                                   # never asks llama-swap for a load
@@ -445,8 +445,21 @@ class RefinerTests(unittest.TestCase):
             self.assertEqual(call("POST", "/v1/audio/speech", {"input": "x", "refine_only": True,
                                                                "refine_method": "gpt"})[0], 400)
             self.assertEqual(call("POST", "/v1/audio/speech", {"input": " ", "refine_only": True})[0], 400)
-            for flag in ("refine_only", "refine"):                           # strings are not booleans
-                self.assertEqual(call("POST", "/v1/audio/speech", {"input": "x", flag: "false"})[0], 400)
+            for flag in ("refine_only", "refine"):                           # only JSON booleans
+                for bad in ("false", 1, 0):
+                    self.assertEqual(call("POST", "/v1/audio/speech", {"input": "x", flag: bad})[0], 400)
+            spoken = []                                                      # refine: true -> refined text is synthesized
+            orig = s.Handler._speech
+            s.Handler._speech = lambda h, opts, fmt, sse: (spoken.append(opts), h._send(200, "application/json", {}))
+            try:
+                fake.reply = lambda t: t.replace("天气不错", "天气不错，")
+                self.assertEqual(call("POST", "/v1/audio/speech", {"input": "今天天气不错我们走吧", "refine": True,
+                                                                   "refine_method": "llm"})[0], 200)
+                self.assertEqual(len(fake.calls), 1)
+                self.assertIn("今天天气不错，我们走吧", json.dumps(spoken[0], ensure_ascii=False))
+            finally:
+                s.Handler._speech = orig
+                fake.calls.clear()
             e.ready = False                                                  # refine: true checks readiness first
             self.assertEqual(call("POST", "/v1/audio/speech", {"input": "你好", "refine": True,
                                                                "refine_method": "llm"})[0], 503)
