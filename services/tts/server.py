@@ -62,6 +62,10 @@ Single-voice mode (--voice-config FILE, 2026-12-01): serves one fine-tuned speak
                                        logged. With the guard on, each piece is sent once it is complete (the first
                                        audio arrives after the first piece, not after 0.32 s). temperature 0 (greedy)
                                        skips retries (they would repeat the same audio).
+     "refiner": {...}                  optional text refiner (Refiner, REFINER_DEFAULTS): request "refine_only": true
+                                       returns the input with pause marks placed (JSON, no audio) for the user to edit;
+                                       "refine": true refines then synthesizes; "refine_method" rules|llm. Off unless
+                                       asked: the default request synthesizes the raw input.
   Any other `voice`, ref_audio / ref_text / ref_speaker (cloning) and `instructions` (unless enabled) are a 400.
 
 Output formats (user principle 2026-11-29: the default keeps the model's output unchanged; lossy formats are options).
@@ -337,40 +341,79 @@ def map_text(text: str, rules) -> str:
 
 
 # Refiner (single-voice mode, "refiner"; 2026-12-02): the first step of a two-step use. `refine_only` returns the text
-# the voice will read, with pause marks placed, for the user to read and edit; the edited text is then sent as a normal
-# `input`. Method "rules" = text_map + the prosodic normalizer (what synthesis does anyway, made visible and editable).
-# Method "llm" asks a chat model already served by llama-swap to re-place the pause marks the way the speaker pauses
-# (few-shot examples from a private JSONL of {"input": written text, "output": the same characters with the speaker's
-# measured pauses as marks}). LLM output is accepted only if it keeps every character and inline tag of its input
-# (only punctuation and spaces may change); otherwise that chunk falls back to the rules text. By default the LLM is
-# used only when it is already loaded ("load": false), so a refine request never makes llama-swap swap models.
-REFINER_DEFAULTS = {"method": "rules", "url": "http://127.0.0.1:8081", "model": "", "api_key_env": "LLAMA_API_KEY",
-                    "examples": "", "shots": 16, "timeout_s": 20.0, "chunk_chars": 200, "parallel": 2, "load": False}
+# with pause marks placed, for the user to read and edit; the edited text is then sent as a normal `input` (synthesis
+# applies text_map and the normalizer as for any input, so the refined text never has text_map applied).
+# Method "rules" = the prosodic normalizer (what synthesis does anyway, made visible and editable); always available.
+# Method "llm" (only when "model" is set) asks a chat model served by llama-swap to place the pause marks: zero-shot by
+# default, or few-shot from a private JSONL of {"input": written text, "output": same characters with the speaker's
+# measured pauses as marks}. LLM output is accepted per chunk only if every character, Latin word gap, digit-internal
+# separator and inline tag (and the tag's position) survive; otherwise that chunk keeps the rules text.
+# Deadlock safety: this server is itself behind llama-swap, which waits for in-flight requests before it unloads a
+# model. The LLM is therefore only called when GET /running shows it ready (never asks for a load), all calls share
+# one deadline below llama-swap's unloadTimeout ("deadline_s"), and the first failed call stops the remaining chunks.
+REFINER_DEFAULTS = {"default": "rules", "model": "", "url": "http://127.0.0.1:8081", "api_key_env": "LLAMA_API_KEY",
+                    "api_key_file": "", "examples": "", "shots": 0, "timeout_s": 20.0, "deadline_s": 25.0,
+                    "chunk_chars": 200, "parallel": 2}
 REFINE_SYSTEM = ("你负责给语音合成整理文本的停顿。只能增加、删除或替换标点，不得改动、增加或删除任何文字（包括数字、字母、"
                  "语气词）。，表示短停顿，。表示长停顿，问句用？，感叹用！；不用引号、顿号、分号、冒号、省略号、破折号。"
-                 "方括号标签（如 [breath]）原样保留在原位置。按示例中说话人的停顿习惯断句，只输出整理后的文本。")
+                 "方括号标签（如 [breath]）原样保留在原位置。按说话人的停顿习惯断句，只输出整理后的文本。")
 
 
-def text_core(text: str) -> str:
-    """The characters that must survive refinement: inline tags, punctuation, symbols ～~ and whitespace removed."""
+def _removable(c: str) -> bool:
     import unicodedata
-    return "".join(c for c in _TAG.sub("", text)
-                   if not (c.isspace() or c in "～~" or unicodedata.category(c)[0] in "PZ"))
+    return c.isspace() or c in "～~" or unicodedata.category(c)[0] in "PZ"
+
+
+def _core_segment(text: str) -> str:
+    """Characters that must survive refinement in one tag-free segment: punctuation and spaces removed, except a gap
+    between two ASCII letters/digits (kept as one space: "Hello world" != "Helloworld") and a single . : , / between
+    two digits (kept verbatim: "3.5" != "35")."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if not _removable(text[i]):
+            out.append(text[i])
+            i += 1
+            continue
+        j = i
+        while j < n and _removable(text[j]):
+            j += 1
+        a, b, run = text[i - 1] if i else "", text[j] if j < n else "", text[i:j]
+        if a.isascii() and a.isdigit() and b.isascii() and b.isdigit() and run in ".:,/":
+            out.append(run)
+        elif a.isascii() and a.isalnum() and b.isascii() and b.isalnum():
+            out.append(" ")
+        i = j
+    return "".join(out)
+
+
+def text_core(text: str) -> list[str]:
+    """What refinement must keep: the inline tags in order and, between them, the _core_segment of each piece (so a
+    tag cannot move to another position either)."""
+    return [_core_segment(s) for s in _TAG.split(text)] + _TAG.findall(text)
 
 
 def refine_chunks(text: str, limit: int) -> list[str]:
-    """Lines (newlines kept as their own items), each packed from whole sentences up to `limit` characters."""
+    """Lines (newline runs kept as their own items), each packed from whole sentences up to `limit` characters; an
+    over-long sentence is cut at clause marks, then hard at `limit` (never inside a tag). "".join() == text."""
     out = []
     for line in re.split(r"(\n+)", text):
         if not line or line.startswith("\n"):
             out.append(line)
             continue
-        current = ""
+        units = []
         for sent in [s for s in _SENTENCE.split(line) if s]:
-            if current and len(current) + len(sent) > limit:
+            for clause in ([sent] if len(sent) <= limit else [c for c in _CLAUSE.split(sent) if c]):
+                while len(clause) > limit:
+                    cut = _tag_safe_cut(clause, limit)
+                    units.append(clause[:cut])
+                    clause = clause[cut:]
+                units.append(clause)
+        current = ""
+        for unit in units:
+            if current and len(current) + len(unit) > limit:
                 out.append(current)
                 current = ""
-            current += sent
+            current += unit
         if current:
             out.append(current)
     return out
@@ -384,27 +427,42 @@ def parse_refiner(value) -> dict | None:
     if not isinstance(value, dict) or set(value) - set(REFINER_DEFAULTS):
         raise ValueError(f"voice config refiner must be true or an object with keys {sorted(REFINER_DEFAULTS)}")
     r = dict(REFINER_DEFAULTS, **value)
-    if r["method"] not in ("rules", "llm"):
-        raise ValueError("voice config refiner.method must be 'rules' or 'llm'")
-    if r["method"] == "llm":
-        if not r["model"] or not r["examples"]:
-            raise ValueError("voice config refiner.method llm needs model and examples")
+    for k in ("model", "url", "api_key_env", "api_key_file", "examples"):
+        if not isinstance(r[k], str):
+            raise ValueError(f"voice config refiner.{k} must be a string")
+    if r["default"] not in ("rules", "llm"):
+        raise ValueError("voice config refiner.default must be 'rules' or 'llm'")
+    if r["default"] == "llm" and not r["model"]:
+        raise ValueError("voice config refiner.default llm needs refiner.model")
+    for k in ("shots", "chunk_chars", "parallel"):
+        if type(r[k]) is not int or r[k] < (0 if k == "shots" else 1):
+            raise ValueError(f"voice config refiner.{k} must be a positive integer")
+    for k in ("timeout_s", "deadline_s"):
+        if type(r[k]) not in (int, float) or not 0 < r[k] <= 600:
+            raise ValueError(f"voice config refiner.{k} must be a number of seconds in (0, 600]")
+    r["example_rows"] = []
+    if r["shots"]:
+        if not r["examples"]:
+            raise ValueError("voice config refiner.shots > 0 needs refiner.examples")
         rows = [json.loads(line) for line in Path(r["examples"]).read_text(encoding="utf-8").splitlines() if line.strip()]
         if not all(isinstance(x, dict) and isinstance(x.get("input"), str) and isinstance(x.get("output"), str)
                    and text_core(x["input"]) == text_core(x["output"]) for x in rows):
             raise ValueError("voice config refiner.examples: every row needs input/output with the same characters")
-        r["example_rows"] = rows[:max(0, int(r["shots"]))]
-    for k in ("shots", "chunk_chars", "parallel"):
-        if type(r[k]) is not int or r[k] < (0 if k == "shots" else 1):
-            raise ValueError(f"voice config refiner.{k} must be a positive integer")
+        r["example_rows"] = rows[:r["shots"]]
     return r
 
 
 class Refiner:
-    """Raw text -> refined text (see REFINER_DEFAULTS). `refine` returns (text, info)."""
+    """Raw text -> refined text (see REFINER_DEFAULTS). `refine` returns (text, info). One bounded thread pool is
+    shared by all requests."""
 
     def __init__(self, cfg: dict, voice: dict):
         self.cfg, self.voice = cfg, voice
+        self.pool = cf.ThreadPoolExecutor(cfg["parallel"], thread_name_prefix="refine") if cfg["model"] else None
+
+    @property
+    def methods(self) -> list[str]:
+        return ["rules", "llm"] if self.cfg["model"] else ["rules"]
 
     def rules(self, text: str) -> str:
         if self.voice.get("punctuation") == "prosodic":
@@ -413,70 +471,89 @@ class Refiner:
 
     def refine(self, text: str, method: str | None = None) -> tuple[str, dict]:
         t0 = time.time()
-        text = map_text(text, self.voice["text_map"])
-        method = method or self.cfg["method"]
+        method = method or self.cfg["default"]
         info = {"method": "rules", "fallback": None}
         if method == "llm":
-            reason = self._llm_unavailable()
+            reason = self._llm_unavailable(t0 + self.cfg["deadline_s"])
             if reason:
                 info["fallback"] = reason
             else:
-                chunks = refine_chunks(text, self.cfg["chunk_chars"])
-                work = [i for i, c in enumerate(chunks) if c.strip() and not c.startswith("\n")]
-                with cf.ThreadPoolExecutor(self.cfg["parallel"]) as pool:
-                    results = list(pool.map(lambda i: self._chunk(chunks[i]), work))
-                failed = [why for _, why in results if why]
-                for i, (new, why) in zip(work, results):
-                    chunks[i] = new if not why else chunks[i]
-                text = "".join(chunks)
-                info.update(method="llm", chunks=len(work), fallback_chunks=len(failed))
-                if failed:
-                    info["fallback"] = "; ".join(sorted(set(failed)))
+                text, info = self._llm(text, t0 + self.cfg["deadline_s"])
         refined = self.rules(text)
         info["seconds"] = round(time.time() - t0, 3)
         return refined, info
 
-    def _request(self, path: str, body: dict | None = None):
+    def _llm(self, text: str, deadline: float) -> tuple[str, dict]:
+        chunks = refine_chunks(text, self.cfg["chunk_chars"])
+        work = [i for i, c in enumerate(chunks) if c.strip() and not c.startswith("\n")]
+        stop = threading.Event()
+        futures = [self.pool.submit(self._chunk, chunks[i], deadline, stop) for i in work]
+        results = []
+        for f in futures:
+            try:
+                results.append(f.result(timeout=max(0.0, deadline - time.time()) + 1.0))
+            except Exception as e:  # noqa: BLE001 - a stuck worker: give up on this chunk
+                stop.set()
+                results.append((None, f"llm request failed ({type(e).__name__})"))
+        failed = [why for _, why in results if why]
+        for i, (new, why) in zip(work, results):
+            if not why:
+                chunks[i] = new
+        info = {"method": "llm" if len(failed) < len(work) else "rules", "chunks": len(work),
+                "fallback_chunks": len(failed), "fallback": "; ".join(sorted(set(failed))) or None}
+        return "".join(chunks), info
+
+    def _api_key(self) -> str:
+        if self.cfg["api_key_file"]:
+            try:
+                return Path(self.cfg["api_key_file"]).expanduser().read_text().strip()
+            except OSError:
+                return ""
+        return os.environ.get(self.cfg["api_key_env"] or "", "")
+
+    def _request(self, path: str, body: dict | None, timeout: float):
         import urllib.request
         headers = {"Content-Type": "application/json"}
-        key = os.environ.get(self.cfg["api_key_env"] or "", "")
+        key = self._api_key()
         if key:
             headers["Authorization"] = f"Bearer {key}"
         req = urllib.request.Request(self.cfg["url"].rstrip("/") + path, headers=headers,
                                      data=json.dumps(body).encode() if body is not None else None)
-        with urllib.request.urlopen(req, timeout=self.cfg["timeout_s"]) as r:
+        with urllib.request.urlopen(req, timeout=max(0.1, timeout)) as r:
             return json.loads(r.read())
 
-    def _llm_unavailable(self) -> str | None:
-        if self.cfg["method"] != "llm":
+    def _llm_unavailable(self, deadline: float) -> str | None:
+        if not self.cfg["model"]:
             return "the voice has no LLM refiner configured"
-        if self.cfg["load"]:
-            return None
         try:
-            running = self._request("/running").get("running") or []
+            running = self._request("/running", None, min(5.0, deadline - time.time())).get("running") or []
         except Exception as e:  # noqa: BLE001 - any failure means: use the rules
             return f"llm status unavailable ({type(e).__name__})"
         if not any(m.get("model") == self.cfg["model"] and m.get("state") == "ready" for m in running):
             return "llm not loaded"
         return None
 
-    def _chunk(self, chunk: str) -> tuple[str, str | None]:
-        """One chunk through the LLM: (refined chunk, None) or (input chunk, reason) when it cannot be used."""
+    def _chunk(self, chunk: str, deadline: float, stop: threading.Event) -> tuple[str | None, str | None]:
+        """One chunk through the LLM: (refined chunk, None) or (None, reason) when it cannot be used."""
+        left = min(self.cfg["timeout_s"], deadline - time.time())
+        if stop.is_set() or left <= 0.5:
+            return None, "llm skipped after an earlier failure or the deadline"
         messages = [{"role": "system", "content": REFINE_SYSTEM}]
         for x in self.cfg["example_rows"]:
             messages += [{"role": "user", "content": x["input"]}, {"role": "assistant", "content": x["output"]}]
-        lead = chunk[:len(chunk) - len(chunk.lstrip())]
+        lead, trail = chunk[:len(chunk) - len(chunk.lstrip())], chunk[len(chunk.rstrip()):]
         messages.append({"role": "user", "content": chunk.strip()})
         try:
             resp = self._request("/v1/chat/completions", {
                 "model": self.cfg["model"], "messages": messages, "temperature": 0, "max_tokens": 4 * len(chunk) + 64,
-                "chat_template_kwargs": {"enable_thinking": False}})
+                "chat_template_kwargs": {"enable_thinking": False}}, left)
             out = (resp["choices"][0]["message"].get("content") or "").strip()
         except Exception as e:  # noqa: BLE001
-            return chunk, f"llm request failed ({type(e).__name__})"
-        if text_core(out) != text_core(chunk) or _TAG.findall(out) != _TAG.findall(chunk):
-            return chunk, "llm changed the text"
-        return lead + out, None
+            stop.set()
+            return None, f"llm request failed ({type(e).__name__})"
+        if text_core(out) != text_core(chunk):
+            return None, "llm changed the text"
+        return lead + out + trail, None
 
 
 CLONE_KEYS = ("ref_audio", "ref_text", "ref_speaker")
@@ -523,7 +600,7 @@ class Engine:
         self.model_dir, self.cache_mb, self.max_chars = model_dir, cache_mb, max_chars
         self.voices_file, self.s3tokenizer = voices, s3tokenizer
         self.single = voice_config
-        self.refiner = Refiner(voice_config.get("refiner") or dict(REFINER_DEFAULTS), voice_config) \
+        self.refiner = Refiner(voice_config.get("refiner") or parse_refiner(True), voice_config) \
             if voice_config else None
         if voice_config and voice_config.get("max_chars"):
             self.max_chars = voice_config["max_chars"]
@@ -933,9 +1010,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/v1/audio/voices" and engine.single:
             self._send(200, "application/json", {"kind": "single", "voices": [engine.single["voice"]],
                                                  "openai_voices": {}, "refine": {
-                                                     "default": engine.refiner.cfg["method"],
-                                                     "methods": ["rules", "llm"] if engine.refiner.cfg["method"] == "llm"
-                                                     else ["rules"]}})
+                                                     "default": engine.refiner.cfg["default"],
+                                                     "methods": engine.refiner.methods}})
         elif path == "/v1/audio/voices":
             mapped = ({k: engine.speakers[0] for k in OPENAI_VOICES} if engine.kind == "cosyvoice3"
                       else {k: "(model's choice)" for k in OPENAI_VOICES} if engine.kind == "fish_drama3"
@@ -957,13 +1033,17 @@ class Handler(BaseHTTPRequestHandler):
             if fmt not in CTYPES:
                 raise BadRequest(f"response_format must be one of {', '.join(CTYPES)}")
             sse = str(req.get("stream_format") or "audio").lower() == "sse"
-            if req.get("refine_only") or req.get("refine"):
-                refined = self._refine(req)
-                if req.get("refine_only"):
-                    return self._send(200, "application/json", refined)
-                req = dict(req, input=refined["refined"])
-            opts = self.server.engine.options(req)
+            for flag in ("refine_only", "refine"):
+                if req.get(flag) not in (None, True, False):
+                    raise BadRequest(f"{flag} must be true or false")
+            if req.get("refine_only"):
+                return self._send(200, "application/json", self._refine(req))
+            opts = self.server.engine.options(req)           # validate everything before a refine call
             opts["bitrate"] = parse_bitrate(req, fmt, self.server.engine.sr)
+            if req.get("refine") and self.server.engine.ready:
+                req = dict(req, input=self._refine(req)["refined"])
+                opts = self.server.engine.options(req)
+                opts["bitrate"] = parse_bitrate(req, fmt, self.server.engine.sr)
         except (BadRequest, ValueError, TypeError) as e:
             return self._error(400, str(e))
         if not self.server.engine.ready:

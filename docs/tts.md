@@ -29,6 +29,29 @@
 `max_s_per_unit`（0.4 s）× 单位数 = 长静音／失控。音频本身不做任何修改；几次都不合格时发离合理范围最近的那次。每次重试都写日志，
 请求结束的日志行带重试次数。开启后每段生成完才发送（首个音频要等第一段生成完，而不是 0.32 s）；temperature 0（贪心）不重试。
 默认阈值只在验证集（val + b，7 个 Qwen3-TTS 微调模型共 4,780 条生成，每段 ≤ 80 字）上调定：4,695 条好的生成里 2 条（0.04 %）被判不合格；提前停止 9 条中抓到 8 条，长静音（段内 > 3.5 s 或结尾 > 2 s）28 条中抓到 10 条。
+
+#### 文本整理（refine，2026-12-02）
+
+两步用法（类似 ChatTTS）：先 `POST /v1/audio/speech` 带 `"refine_only": true`，返回 JSON
+`{object: "audio.speech.refined", input, refined, method, fallback, seconds[, chunks, fallback_chunks, note]}`，不合成；
+用户看过、改过 `refined` 后，再把它当普通 `input` 发出去合成。`"refine": true` 表示整理完直接合成（模型未就绪时先返回 503，
+不会先调 LLM）。`refine_method: "rules"|"llm"` 覆盖默认方法。两个开关只接受 JSON 布尔值。**默认（不带开关）仍是原始输入直接合成。**
+整理只放停顿标记，不应用 `text_map`（合成时照常应用），所以整理结果再发回来不会被替换两次。
+- `rules`（总是可用）：上面的 prosodic 标点规范化，把合成时本来就会做的处理显示出来、可以编辑。
+- `llm`（配置了 `refiner.model` 才有）：让 llama-swap 里**已经加载**的聊天模型按说话人的停顿习惯重放标点（默认零样本；
+  `shots` + `examples` 可给少样本，`examples` 是私有 JSONL `{input, output}`）。按句（过长按逗号，再按 `chunk_chars` 硬切，不切开标签）
+  分块并行请求；某块只有在文字、英文词间空格、数字内的 `.:,/`、行内标签及其位置都不变时才采用，否则这块用 rules 的结果；全部
+  回退时 `method` 报 `rules`。
+- 防死锁：本服务自己在 llama-swap 后面，llama-swap 卸载模型前要等进行中的请求。所以只在 `GET /running` 显示该模型 ready 时才调用
+  （从不触发加载），所有请求共用一个截止时间 `deadline_s`（默认 25 s，小于 `unloadTimeout` 30 s），第一次失败后其余块不再请求。
+  极少数情况下模型在检查后、请求前被卸载，请求会让 llama-swap 去加载它（等本请求结束后才换），本请求按截止时间回退到 rules。
+- 配置 `refiner`（可选，`true` 或对象）：`default`（`rules`|`llm`，默认 rules）、`model`、`url`（默认 `http://127.0.0.1:8081`）、
+  `api_key_file` 或 `api_key_env`（默认 `LLAMA_API_KEY`）、`shots`（0）、`examples`、`timeout_s`（20）、`deadline_s`（25）、
+  `chunk_chars`（200）、`parallel`（2，所有请求共用一个线程池）。`GET /v1/audio/voices` 返回 `refine: {default, methods}`。
+- 评测（私有验证集，文字层面：停顿标记位置对真实录音测得的停顿的 F1，按条配对 bootstrap 95% CI）：有标点输入上 llm（零样本/8 例）
+  与 rules 打平（ΔF1 −0.01～+0.03，CI 跨 0），32 例更差（−0.08）；**无标点输入**上 rules 为 0，llm 零样本 0.61（CI [0.57, 0.64]），
+  8 例与零样本相同。所以默认 rules，llm 按需（主要用于无标点文本），零样本，每块约 0.4 s（独占 GPU 时测）。
+
 对应的 llama-swap 条目和配置文件属于私有部署，不进仓库：私有片段命名为 `conf.d/<名字>.private.yaml`（`*.private.*` 在 .gitignore 里），
 llama-swap 照常加载。测试：`tests/test_tts_server.py`。
 
