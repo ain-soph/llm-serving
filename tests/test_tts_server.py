@@ -225,6 +225,148 @@ class InlineTagTests(unittest.TestCase):
                 server.load_voice_config(str(p))
 
 
+class FakeLLM:
+    """llama-swap stand-in: GET /running lists `loaded`; chat completions answer with `reply(user text)`."""
+
+    def __init__(self, reply, loaded=("chat",)):
+        import http.server
+        import threading
+        fake = self
+        self.reply, self.loaded, self.calls = reply, loaded, []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def _json(self, obj):
+                body = json.dumps(obj, ensure_ascii=False).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self._json({"running": [{"model": m, "state": "ready"} for m in fake.loaded]})
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.calls.append(req)
+                self._json({"choices": [{"message": {"content": fake.reply(req["messages"][-1]["content"])}}]})
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class RefinerTests(unittest.TestCase):
+    def setUp(self):
+        self.server = load_server()
+        self.dir = tempfile.TemporaryDirectory()
+        d = Path(self.dir.name)
+        (d / "ex.jsonl").write_text(json.dumps({"input": "你好，世界。", "output": "你好世界。"}, ensure_ascii=False) + "\n")
+        self.ex = str(d / "ex.jsonl")
+        self.voice = d / "v.json"
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def cfg(self, **refiner):
+        cfg = {"voice": "V", "speaker": "narrator", "punctuation": "prosodic",
+               "text_map": [{"pattern": "narr", "replace": "Narr"}]}
+        if refiner:
+            cfg["refiner"] = refiner
+        self.voice.write_text(json.dumps(cfg, ensure_ascii=False))
+        return self.server.load_voice_config(str(self.voice))
+
+    def test_core_and_chunks(self):
+        s = self.server
+        self.assertEqual(s.text_core("你好，[breath] 世界！～ ok."), "你好世界ok")
+        self.assertEqual(s.refine_chunks("一二。三四。五\n\n六七", 3), ["一二。", "三四。", "五", "\n\n", "六七"])
+        self.assertEqual("".join(s.refine_chunks("甲乙丙。丁戊己。\n庚", 100)), "甲乙丙。丁戊己。\n庚")
+
+    def test_rules_default(self):
+        cfg = self.cfg()
+        self.assertIsNone(cfg["refiner"])
+        r = self.server.Refiner(dict(self.server.REFINER_DEFAULTS), cfg)
+        text, info = r.refine("narr说：“你好”……再见")
+        self.assertEqual(text, "Narr说，你好，再见")
+        self.assertEqual((info["method"], info["fallback"]), ("rules", None))
+        text, info = r.refine("你好", "llm")       # asked for, not configured
+        self.assertEqual((text, info["method"]), ("你好", "rules"))
+        self.assertIn("no LLM", info["fallback"])
+
+    def test_config_errors(self):
+        for bad in ({"method": "magic"}, {"method": "llm", "model": "chat"}, {"shots": -1}, {"colour": 1}):
+            with self.assertRaises(ValueError):
+                self.cfg(**bad)
+        Path(self.ex).write_text(json.dumps({"input": "你好", "output": "你们好"}) + "\n")
+        with self.assertRaises(ValueError):
+            self.cfg(method="llm", model="chat", examples=self.ex)
+
+    def test_llm_accepted_and_fallbacks(self):
+        fake = FakeLLM(lambda t: t.replace("，", "").replace("后", "后，"))
+        try:
+            cfg = self.cfg(method="llm", model="chat", examples=self.ex, url=fake.url, chunk_chars=6)
+            r = self.server.Refiner(cfg["refiner"], cfg)
+            text, info = r.refine("先这样，然后那样。最后，narr。")
+            self.assertEqual(text, "先这样然后，那样。最后，Narr。")
+            self.assertEqual((info["method"], info["chunks"], info["fallback_chunks"], info["fallback"]),
+                             ("llm", 2, 0, None))
+            req = fake.calls[0]
+            self.assertEqual((req["model"], req["temperature"], req["chat_template_kwargs"]["enable_thinking"]),
+                             ("chat", 0, False))
+            self.assertEqual([m["role"] for m in req["messages"]], ["system", "user", "assistant", "user"])
+            fake.reply = lambda t: t + "呀"                 # changed characters -> that chunk keeps the rules text
+            text, info = r.refine("先这样，然后那样。")
+            self.assertEqual((text, info["fallback_chunks"], info["fallback"]),
+                             ("先这样，然后那样。", 1, "llm changed the text"))
+            fake.reply = lambda t: t.replace("[breath]", "")  # a dropped tag is a change too
+            self.assertEqual(r.refine("好啦[breath]晚安")[1]["fallback"], "llm changed the text")
+            fake.loaded = ()                                   # never loads the model
+            n = len(fake.calls)
+            text, info = r.refine("先这样，然后那样。")
+            self.assertEqual((text, info["method"], info["fallback"], len(fake.calls)),
+                             ("先这样，然后那样。", "rules", "llm not loaded", n))
+        finally:
+            fake.close()
+
+    def test_http_refine_only(self):
+        import http.client
+        import threading
+        s = self.server
+        cfg = self.cfg()
+        cfg["inline_tags"] = "drop"
+        e = engine(s, config=cfg)
+        e.refiner, e.ready, e.sr = s.Refiner(dict(s.REFINER_DEFAULTS), cfg), True, 24000
+        httpd = s.Server(("127.0.0.1", 0), s.Handler)
+        httpd.engine, httpd.model_id = e, "voice-model"
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            def post(body):
+                c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+                c.request("POST", "/v1/audio/speech", json.dumps(body), {"Content-Type": "application/json"})
+                r = c.getresponse()
+                try:
+                    return r.status, json.loads(r.read())
+                finally:
+                    c.close()
+            status, out = post({"model": "voice-model", "input": "narr：好啦[breath]晚安", "refine_only": True})
+            self.assertEqual(status, 200)
+            self.assertEqual((out["object"], out["refined"], out["method"]),
+                             ("audio.speech.refined", "Narr，好啦[breath]晚安", "rules"))
+            self.assertIn("note", out)
+            self.assertEqual(post({"input": "x", "refine_only": True, "refine_method": "gpt"})[0], 400)
+            self.assertEqual(post({"input": " ", "refine_only": True})[0], 400)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class MultiVoiceUnchangedTests(unittest.TestCase):
     def test_custom_voice_and_top_p(self):
         server = load_server()
