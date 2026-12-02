@@ -10,6 +10,11 @@ Text precedence per included clip (first non-empty):
   3. segments.jsonl transcript_normalized (glossary-normalised ASR)
 A clip whose latest review is a reject, or whose reviewed boundaries differ from the exported audio, is skipped.
 When (1) exists and a review exists, the review's characters already went into (1) (prosody stage rule).
+Text overrides (2026-12-02): <dataset-root>/index/text_overrides.jsonl (append-only; ASR fixes the user gave outside a
+segment review) is applied to the picked text: latest record per (clip_id, field, old), status "active" only, field =
+the picked source field (transcript_prosodic / transcript_verified / transcript_normalized) or "*", `old` replaced only
+when it occurs exactly once. A record whose `old` is not found exactly once (the text changed) stops the build unless
+--allow-override-miss. Applied/missed override ids (no text) -> <out>/text_overrides_applied.json.
 
 Usage:
   python3 build_manifest.py --dataset-root DIR --split SPLIT_JSON --out OUTDIR [--limit-train N] [--seed S]
@@ -43,6 +48,36 @@ def latest_reviews(rows):
     return out
 
 
+def load_text_overrides(path):
+    """clip_id -> active override records (latest per (clip_id, field, old)); {} when the file does not exist."""
+    last = {}
+    if path and Path(path).exists():
+        for r in jsonl(path):
+            last[(r["clip_id"], r["field"], r["old"])] = r
+    out = {}
+    for r in last.values():
+        if r.get("status") == "active":
+            out.setdefault(r["clip_id"], []).append(r)
+    return out
+
+
+def apply_text_overrides(ovr, clip_id, field, text):
+    """-> (text, applied ids, missed ids); missed = `old` not found exactly once."""
+    applied, missed = [], []
+    for r in ovr.get(clip_id, []):
+        if r["field"] not in (field, "*"):
+            continue
+        if text.count(r["old"]) == 1:
+            text = text.replace(r["old"], r["new"])
+            applied.append(r["override_id"])
+        else:
+            missed.append(r["override_id"])
+    return text, applied, missed
+
+
+FIELD_OF = {"prosodic": "transcript_prosodic", "verified": "transcript_verified", "normalized": "transcript_normalized"}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset-root", required=True, type=Path)
@@ -52,6 +87,9 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--nick-pattern", default="", help="regex flagging the nickname (has_nick); kept out of the code")
     ap.add_argument("--require-prosodic", action="store_true", help="fail if any clip lacks transcript_prosodic")
+    ap.add_argument("--text-overrides", type=Path, help="default: <dataset-root>/index/text_overrides.jsonl if present")
+    ap.add_argument("--no-text-overrides", action="store_true")
+    ap.add_argument("--allow-override-miss", action="store_true")
     a = ap.parse_args(argv)
 
     root = a.dataset_root
@@ -59,6 +97,8 @@ def main(argv=None):
     split = json.loads(a.split.read_text())
     sess2split = {s: k for k in ("train", "val", "test") for s in split[k]}
     revs = latest_reviews(jsonl(root / "index" / "reviews.jsonl"))
+    ovr = {} if a.no_text_overrides else load_text_overrides(a.text_overrides or root / "index" / "text_overrides.jsonl")
+    ov_applied, ov_missed = {}, {}
     rows = {k: [] for k in ("train", "val", "test")}
     skip = collections.Counter()
     src = collections.Counter()
@@ -92,6 +132,11 @@ def main(argv=None):
             continue
         if a.require_prosodic and ts != "prosodic":
             raise SystemExit(f"clip {r['clip_id']} has no transcript_prosodic")
+        text, ap_ids, miss_ids = apply_text_overrides(ovr, r["clip_id"], FIELD_OF[ts], text)
+        if ap_ids:
+            ov_applied[r["clip_id"]] = ap_ids
+        if miss_ids:
+            ov_missed[r["clip_id"]] = miss_ids
         src[(sp, ts)] += 1
         rows[sp].append({
             "clip_id": r["clip_id"], "session_id": r["session_id"], "split": sp,
@@ -99,6 +144,8 @@ def main(argv=None):
             "language": r.get("language"), "events": r.get("events") or [],
             "has_latin": bool(LATIN.search(text)), "has_nick": bool(nick and nick.search(text)), "reviewed": v is not None,
         })
+    if ov_missed and not a.allow_override_miss:
+        raise SystemExit(f"text overrides not found exactly once (text changed?): {ov_missed}")
     if a.limit_train:
         random.Random(a.seed).shuffle(rows["train"])
         rows["train"] = sorted(rows["train"][: a.limit_train], key=lambda x: x["clip_id"])
@@ -113,6 +160,9 @@ def main(argv=None):
               f"nick {sum(x['has_nick'] for x in rr)}, reviewed {sum(x['reviewed'] for x in rr)}, "
               f"laugh {ev.get('laugh', 0)}")
     print("text sources:", dict(sorted(src.items())))
+    (a.out / "text_overrides_applied.json").write_text(json.dumps({"applied": ov_applied, "missed": ov_missed}, indent=1))
+    print(f"text overrides: {sum(map(len, ov_applied.values()))} applied on {len(ov_applied)} clips, "
+          f"{sum(map(len, ov_missed.values()))} missed")
     print("skipped:", dict(skip))
     return 0
 
