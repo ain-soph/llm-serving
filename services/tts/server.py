@@ -50,7 +50,10 @@ Single-voice mode (--voice-config FILE, 2026-12-01): serves one fine-tuned speak
                                        before a clause connective (但是, 然后, 所以, ...), keeping runs short
      "inline_tags": "keep",            optional: "keep" (default) passes [breath]-style tags to the model; "drop" removes
                                        them first (a pause mark in prosodic mode), for checkpoints never trained on
-                                       tags, which would read the tag word aloud
+                                       tags, which would read the tag word aloud; "canonical" keeps them but moves a
+                                       tag that follows punctuation or a space in front of it ("好啦，[breath]晚安" ->
+                                       "好啦[breath]，晚安"), the one position a checkpoint trained on text-attached
+                                       tags has seen (the tag tokenizes differently after punctuation)
      "duration_guard": {...}}          optional (true = the defaults in GUARD_DEFAULTS): a piece whose audio length is
                                        implausible for its text is generated again with the next seed (request seed
                                        + 1, + 2, ...; unseeded requests just draw again), at most `retries` times.
@@ -270,6 +273,19 @@ def _split_run(run: str, limit: int) -> str:
     return run
 
 
+_TAG_AFTER_MARK = re.compile(r"([\s，。？！、；：,.?!;:…—～~]+)((?:\[[A-Za-z][A-Za-z0-9_ -]{0,31}\])+)")
+
+
+def canonicalize_tags(text: str) -> str:
+    """Move inline tags that follow punctuation or whitespace in front of it: "X，[breath]Y" -> "X[breath]，Y",
+    "X [breath] Y" -> "X[breath] Y". A tag at the very start stays. Other characters and their order are kept."""
+    prev = None
+    while prev != text:
+        prev = text
+        text = _TAG_AFTER_MARK.sub(lambda m: m.group(2) + m.group(1) if m.start() > 0 else m.group(0), text)
+    return re.sub(r"(?<=\])[ \t]{2,}", " ", text)   # "X [tag] Y" -> "X[tag]  Y" -> one space
+
+
 def normalize_punctuation(text: str, clause_max: int | None = None) -> str:
     """Written punctuation -> the prosodic marks (see _PUNCT_*): ， short pause, 。 long pause, ？！ kept.
     Inline tags (_TAG, e.g. [breath]) are kept verbatim."""
@@ -322,8 +338,8 @@ def load_voice_config(path: str) -> dict:
     if punct not in ("raw", "prosodic"):
         raise ValueError("voice config punctuation must be 'raw' or 'prosodic'")
     tags = cfg.get("inline_tags") or "keep"
-    if tags not in ("keep", "drop"):
-        raise ValueError("voice config inline_tags must be 'keep' or 'drop'")
+    if tags not in ("keep", "drop", "canonical"):
+        raise ValueError("voice config inline_tags must be 'keep', 'drop' or 'canonical'")
     clause_max = cfg.get("clause_max_chars")
     if clause_max is not None and (type(clause_max) is not int or clause_max < 8):
         raise ValueError("voice config clause_max_chars must be an integer >= 8")
@@ -763,6 +779,8 @@ class Engine:
             text = _TAG.sub("，" if cfg.get("punctuation") == "prosodic" else "", text)
         if cfg.get("punctuation") == "prosodic":
             text = normalize_punctuation(text, cfg.get("clause_max_chars"))
+        if cfg.get("inline_tags") == "canonical":
+            text = canonicalize_tags(text)
         opts = {"pieces": split_text(text, self.max_chars), "instruct": instruct,
                 "language": cfg["language"], "voice": cfg["speaker"]}
         if cfg.get("duration_guard"):

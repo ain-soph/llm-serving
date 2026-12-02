@@ -224,6 +224,24 @@ class InlineTagTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server.load_voice_config(str(p))
 
+    def test_canonical_moves_tag_before_punctuation(self):
+        server = load_server()
+        c = server.canonicalize_tags
+        self.assertEqual(c("好啦，[breath]晚安"), "好啦[breath]，晚安")
+        self.assertEqual(c("好啦[breath]，晚安"), "好啦[breath]，晚安")
+        self.assertEqual(c("Hi [breath] there"), "Hi[breath] there")
+        self.assertEqual(c("好啦。 [breath][laugh]晚安"), "好啦[breath][laugh]。 晚安")
+        self.assertEqual(c("[breath]好啦"), "[breath]好啦")
+        self.assertEqual(c("好啦，[breath]"), "好啦[breath]，")
+        self.assertEqual(c("没有标签，照旧。"), "没有标签，照旧。")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "v.json"
+            p.write_text(json.dumps({"voice": "V", "speaker": "narrator", "punctuation": "prosodic",
+                                     "inline_tags": "canonical"}))
+            eng = engine(server, config=server.load_voice_config(str(p)))
+            self.assertEqual(eng.options({"input": "好啦：[breath]晚安！"})["pieces"], ["好啦[breath]，晚安！"])
+            self.assertEqual(eng.options({"input": "好啦，[breath]晚安"})["pieces"], ["好啦[breath]，晚安"])
+
 
 class FakeLLM:
     """llama-swap stand-in: GET /running lists `loaded`; chat completions answer with `reply(user text)`;
