@@ -18,6 +18,7 @@ Differences from upstream (each one a flag or a documented choice):
            [--lr 2e-5] [--epochs 3] [--max-steps N] [--speaker-name NAME] [--save-every-epoch] [--save-final]
 """
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -344,11 +345,61 @@ def build_param_groups(model, weight_decay: float) -> list[dict]:
     return groups
 
 
-def compute_loss(model, batch, dev, amp_dtype=None, *, reduction: str = "mean"):
-    """Forward pass and CE loss for talker codebook 0 and sub-talker codebooks 1..15."""
+_NOMASK_ATTN = "sdpa_causal_nomask"
+
+
+@contextlib.contextmanager
+def _talker_causal_no_mask(talker, enabled: bool):
+    """While enabled, run the talker decoder's attention as plain causal SDPA without a mask tensor.
+
+    With attention_mask=None the talker still calls create_causal_mask(position_ids=...), and when no KV cache is
+    passed transformers treats position_ids as a possible packed-sequence layout and builds a 4-D bool mask anyway
+    (no is_causal path, repeat_kv instead of enable_gqa). An attention implementation name that is registered for the
+    attention call but not for mask creation makes create_causal_mask return None; the attention function is
+    transformers' own sdpa_attention_forward. Scoped to this forward call, restored afterwards.
+    """
+    cfgs = []
+    if enabled:
+        dec = getattr(talker, "model", None)
+        for obj in [dec] + [getattr(layer, "self_attn", None) for layer in getattr(dec, "layers", [])]:
+            cfg = getattr(obj, "config", None)
+            if cfg is not None and getattr(cfg, "_attn_implementation", None) == "sdpa" and \
+                    all(cfg is not c for c in cfgs):
+                cfgs.append(cfg)
+    if cfgs:
+        from transformers import AttentionInterface
+        from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+        AttentionInterface.register(_NOMASK_ATTN, sdpa_attention_forward)
+        for cfg in cfgs:
+            cfg._attn_implementation_internal = _NOMASK_ATTN
+    try:
+        yield
+    finally:
+        for cfg in cfgs:
+            cfg._attn_implementation_internal = "sdpa"
+
+
+def compute_loss(model, batch, dev, amp_dtype=None, *, reduction: str = "mean", sync_free: bool = False,
+                 no_kv_cache: bool = False, causal_no_mask: bool = False):
+    """Forward pass and CE loss for talker codebook 0 and sub-talker codebooks 1..15.
+
+    sync_free=True computes token counts, the codec-frame gather indices and the gathered codec ids from the CPU batch
+    tensors instead of device tensors (no host sync inside the forward; same elements in the same order, so the loss and
+    gradients are unchanged up to rounding).
+    no_kv_cache=True passes use_cache=False to the talker and code predictor (config.use_cache is true, so the training
+    forward otherwise fills a DynamicCache: an extra K/V concat per layer; bit-identical results).
+    causal_no_mask=True drops the talker attention_mask: the collate pads on the right only, so under the causal mask
+    no valid query attends to a padded key and the padded rows carry no loss and get zero gradient (SDPA is_causal
+    path with enable_gqa, see _talker_causal_no_mask; rounding-level).
+    """
     if reduction not in ("mean", "sum"):
         raise ValueError(f"Unsupported reduction: {reduction!r}")
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    if causal_no_mask:
+        am = batch["attention_mask"]
+        if bool((am[:, 1:] > am[:, :-1]).any()):  # CPU batch tensor: no device sync
+            raise ValueError("causal_no_mask needs right-padded batches")
     input_ids = batch["input_ids"].to(dev)
     codec_ids = batch["codec_ids"].to(dev)
     text_mask = batch["text_embedding_mask"].to(dev)
@@ -368,25 +419,42 @@ def compute_loss(model, batch, dev, amp_dtype=None, *, reduction: str = "mean"):
         for i in range(1, 16):
             e = t.code_predictor.get_input_embeddings()[i - 1](codec_ids[:, :, i])
             x = x + e * codec_mask.unsqueeze(-1)
-        out = t(inputs_embeds=x, attention_mask=attention_mask, output_hidden_states=True)
+        tkw = {"use_cache": False} if no_kv_cache else {}
+        with _talker_causal_no_mask(t, causal_no_mask):
+            out = t(inputs_embeds=x, attention_mask=None if causal_no_mask else attention_mask,
+                    output_hidden_states=True, **tkw)
         # FIX 2 (upstream #278/#371): shift exactly once: logits at p predict the codebook-0 label at p + 1
         logits = out.logits[:, :-1].float()
         target0 = labels[:, 1:]
-        n0 = int((target0 != -100).sum())
+        if sync_free:
+            n0 = int((batch["codec_0_labels"][:, 1:] != -100).sum())
+        else:
+            n0 = int((target0 != -100).sum())
         if n0 > 0:
             loss0_sum = ce(logits.reshape(-1, logits.shape[-1]), target0.reshape(-1), ignore_index=-100, reduction="sum")
         else:
             loss0_sum = logits.new_zeros(())
         # FIX 3 (#371): the talker hidden that generates frame k sits one position before frame k's input
-        h = out.hidden_states[0][-1][:, :-1]
-        th = h[codec_mask[:, 1:]]
-        cid = codec_ids[codec_mask]
-        n1 = int(codec_mask.sum())
+        if sync_free:
+            cm_cpu = batch["codec_mask"]
+            hid = out.hidden_states[0][-1]
+            seq = hid.shape[1]
+            # rows (b, s) with codec_mask[b, s + 1], in row-major order == boolean-mask order of h[codec_mask[:, 1:]]
+            bs = cm_cpu[:, 1:].nonzero()
+            flat = (bs[:, 0] * seq + bs[:, 1]).to(dev)
+            th = hid.reshape(-1, hid.shape[-1]).index_select(0, flat)
+            cid = batch["codec_ids"][cm_cpu].to(dev)
+            n1 = int(cm_cpu.sum())
+        else:
+            h = out.hidden_states[0][-1][:, :-1]
+            th = h[codec_mask[:, 1:]]
+            cid = codec_ids[codec_mask]
+            n1 = int(codec_mask.sum())
         if n1 > 0:
             # sub-talker (code predictor) input as in forward_sub_talker_finetune: [hidden, c0, c1..c14]
             sub_in = [th.unsqueeze(1), t.get_input_embeddings()(cid[:, :1])]
             sub_in += [t.code_predictor.get_input_embeddings()[i - 1](cid[:, i:i + 1]) for i in range(1, 15)]
-            sub = t.code_predictor.forward_finetune(inputs_embeds=torch.cat(sub_in, dim=1), labels=None)
+            sub = t.code_predictor.forward_finetune(inputs_embeds=torch.cat(sub_in, dim=1), labels=None, **tkw)
             # FIX 4 (#278/#371): position i (1..15) predicts codebook i directly; no extra causal shift of the labels
             sl = sub.logits.float()
             num_sub = max(1, cid.shape[1] - 1)
@@ -398,20 +466,33 @@ def compute_loss(model, batch, dev, amp_dtype=None, *, reduction: str = "mean"):
     return loss0_sum / max(1, n0), loss1_sum / max(1, n1), n0, n1
 
 
-def accumulate_step(model, micro_batches: list[dict], dev, amp_dtype=None) -> tuple[float, float, float, int]:
-    """Accumulate gradients over micro-batches with exact token weighting matching one big batch."""
+def accumulate_step(model, micro_batches: list[dict], dev, amp_dtype=None, sync_free: bool = False,
+                    lazy: bool | None = None, **fwd_opts):
+    """Accumulate gradients over micro-batches with exact token weighting matching one big batch.
+
+    sync_free=True: no host sync inside the forward (CPU-side counts/gather indices in compute_loss).
+    lazy (default = sync_free): also keep the loss terms on the device (no sync per micro-batch); the returned losses
+    are then 0-d device tensors that the caller converts with float() only when it logs.
+    """
+    if lazy is None:
+        lazy = sync_free
     total_n0 = sum(int((mb["codec_0_labels"][:, 1:] != -100).sum()) for mb in micro_batches)
     total_n1 = sum(int(mb["codec_mask"].sum()) for mb in micro_batches)
     acc_l0 = 0.0
     acc_l1 = 0.0
     frames = 0
     for mb in micro_batches:
-        l0_sum, l1_sum, _n0, n1 = compute_loss(model, mb, dev, amp_dtype, reduction="sum")
+        l0_sum, l1_sum, _n0, n1 = compute_loss(model, mb, dev, amp_dtype, reduction="sum", sync_free=sync_free,
+                                               **fwd_opts)
         term0 = l0_sum / max(1, total_n0)
         term1 = l1_sum / max(1, total_n1)
         (term0 + 0.3 * term1).backward()
-        acc_l0 += float(term0.detach())
-        acc_l1 += float(term1.detach())
+        if lazy:
+            acc_l0 = acc_l0 + term0.detach()
+            acc_l1 = acc_l1 + term1.detach()
+        else:
+            acc_l0 += float(term0.detach())
+            acc_l1 += float(term1.detach())
         frames += n1
     return acc_l0 + 0.3 * acc_l1, acc_l0, acc_l1, frames
 
@@ -639,6 +720,16 @@ def main(argv=None):
     ap.add_argument("--save-epochs", default="", help="comma-separated 1-based epochs to save, e.g. 2,4,6,8,10")
     ap.add_argument("--nick-oversample", type=int, default=1, help="repeat train rows with has_nick=true N times per epoch")
     ap.add_argument("--empty-cache-every", type=int, default=50, help="call torch.mps.empty_cache() every N optimizer steps on mps")
+    ap.add_argument("--host-sync", choices=("per-op", "per-micro", "per-step"), default="per-op",
+                    help="per-op = old behaviour (syncs inside the forward); per-micro = CPU-side token counts/gather "
+                         "indices, one sync per micro-batch (bounded run-ahead); per-step = also lazy loss/grad-norm "
+                         "reads, one sync per logged step (more in-flight memory)")
+    ap.add_argument("--no-kv-cache", action="store_true", help="use_cache=False in the training forward (bit-identical)")
+    ap.add_argument("--causal-no-mask", action="store_true",
+                    help="no talker attention_mask (right padding only -> causal SDPA path; rounding-level)")
+    ap.add_argument("--compile-layers", action="store_true",
+                    help="torch.compile(dynamic=True) each talker and code-predictor decoder layer (module.compile())")
+    ap.add_argument("--log-every", type=int, default=1, help="write a step log line every N optimizer steps")
     ap.add_argument("--longest-first", action="store_true", help="put the longest bucket first in epoch 0")
     ap.add_argument("--resume", type=Path, help="single-copy resume state directory")
     ap.add_argument("--deadline-margin-s", type=float, default=300.0, help="seconds before GPU_LOCK_DEADLINE_EPOCH_S to yield")
@@ -647,6 +738,11 @@ def main(argv=None):
 
     if a.batch < 1 or a.accum < 1:
         ap.error("--batch and --accum must be >= 1")
+    if a.log_every < 1:
+        ap.error("--log-every must be >= 1")
+    a.sync_free = a.host_sync != "per-op"
+    fwd_opts = {k: True for k in ("no_kv_cache", "causal_no_mask") if getattr(a, k)}
+    a.lazy = a.host_sync == "per-step"
     save_epochs = parse_save_epochs(a.save_epochs)
     if a.nick_oversample < 1:
         ap.error("--nick-oversample must be >= 1")
@@ -707,6 +803,10 @@ def main(argv=None):
             )
 
         trainable = apply_lora(model, a.lora_r, a.lora_alpha) if a.lora_r else model
+        if a.compile_layers:
+            tk = (trainable.get_base_model() if hasattr(trainable, "get_base_model") else trainable).talker
+            for layer in list(tk.model.layers) + list(tk.code_predictor.model.layers):
+                layer.compile(dynamic=True)
         param_groups = build_param_groups(trainable, a.weight_decay)
         params = [p for g in param_groups for p in g["params"]]
         n_train = sum(p.numel() for p in params)
@@ -769,6 +869,11 @@ def main(argv=None):
             "lr": a.lr,
             "weight_decay": a.weight_decay,
             "lora_r": a.lora_r,
+            "host_sync": a.host_sync,
+            "compile_layers": a.compile_layers,
+            "no_kv_cache": a.no_kv_cache,
+            "causal_no_mask": a.causal_no_mask,
+            "empty_cache_every": a.empty_cache_every,
             "trainable_params": n_train,
             "train_clips": len(rows),
             "train_clips_effective": len(train_rows),
@@ -835,6 +940,7 @@ def main(argv=None):
 
         trainable.train()
         t_prev = _now()
+        steps_since_log = 0
         for ep in range(start_ep, a.epochs):
             epoch_1 = ep + 1
             epoch_batches = sampler.batches_for_epoch(ep)
@@ -847,38 +953,44 @@ def main(argv=None):
             while batch_pos < num_batches and not done:
                 group_indices = epoch_batches[batch_pos:batch_pos + a.accum]
                 micro_batches = [ds.collate_fn([ds[idx] for idx in idxs]) for idxs in group_indices]
-                acc_loss, acc_l0, acc_l1, frames = accumulate_step(trainable, micro_batches, dev, amp)
+                acc_loss, acc_l0, acc_l1, frames = accumulate_step(
+                    trainable, micro_batches, dev, amp, a.sync_free, a.lazy, **fwd_opts)
                 gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
                 step_lr = float(opt.param_groups[0]["lr"])
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
-                if dev.type == "mps":
-                    torch.mps.synchronize()
                 step += 1
+                steps_since_log += 1
+                want_log = (not a.lazy) or step % a.log_every == 0 or (a.max_steps and step >= a.max_steps)
+                if dev.type == "mps" and want_log:
+                    torch.mps.synchronize()
                 if a.empty_cache_every > 0 and step % a.empty_cache_every == 0 and dev.type == "mps":
                     torch.mps.empty_cache()
                 batch_pos += len(group_indices)
 
-                now = _now()
-                step_dt = max(now - t_prev, 1e-9)
-                drv, cur = mem_mb()
-                peak_drv = max(peak_drv, drv or 0)
-                log({
-                    "step": step,
-                    "epoch": epoch_1,
-                    "loss": round(acc_loss, 6),
-                    "loss_c0": round(acc_l0, 6),
-                    "loss_sub": round(acc_l1, 6),
-                    "lr": step_lr,
-                    "grad_norm": round(float(gn), 3),
-                    "step_s": round(step_dt, 3),
-                    "frames": frames,
-                    "frames_per_s": round(frames / step_dt, 1),
-                    "mps_driver_mb": drv,
-                    "mps_alloc_mb": cur,
-                })
-                t_prev = now
+                if want_log:
+                    now = _now()
+                    step_dt = max(now - t_prev, 1e-9) / steps_since_log
+                    drv, cur = mem_mb()
+                    peak_drv = max(peak_drv, drv or 0)
+                    acc_l0, acc_l1 = float(acc_l0), float(acc_l1)
+                    log({
+                        "step": step,
+                        "epoch": epoch_1,
+                        "loss": round(acc_l0 + 0.3 * acc_l1 if a.lazy else acc_loss, 6),
+                        "loss_c0": round(acc_l0, 6),
+                        "loss_sub": round(acc_l1, 6),
+                        "lr": step_lr,
+                        "grad_norm": round(float(gn), 3),
+                        "step_s": round(step_dt, 3),
+                        "frames": frames,
+                        "frames_per_s": round(frames / step_dt, 1),
+                        "mps_driver_mb": drv,
+                        "mps_alloc_mb": cur,
+                    })
+                    t_prev = now
+                    steps_since_log = 0
                 if a.max_steps and step >= a.max_steps:
                     done = True
                     break

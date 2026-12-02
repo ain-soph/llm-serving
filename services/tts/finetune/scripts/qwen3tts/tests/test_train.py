@@ -136,7 +136,7 @@ class MockCodePredictor(nn.Module):
     def get_input_embeddings(self):
         return self.model.codec_embedding
 
-    def forward_finetune(self, inputs_embeds: torch.Tensor, labels=None):
+    def forward_finetune(self, inputs_embeds: torch.Tensor, labels=None, use_cache=None):
         h = self.model(inputs_embeds=inputs_embeds)
         logits = torch.stack([self.lm_head[i - 1](h[:, i]) for i in range(1, 16)], dim=1)
         return types.SimpleNamespace(logits=logits, loss=None)
@@ -162,7 +162,7 @@ class MockTalker(nn.Module):
     def get_input_embeddings(self):
         return self.model.codec_embedding
 
-    def forward(self, inputs_embeds: torch.Tensor, attention_mask=None, output_hidden_states: bool = True):
+    def forward(self, inputs_embeds: torch.Tensor, attention_mask=None, output_hidden_states: bool = True, use_cache=None):
         x = inputs_embeds
         for layer in self.layers_iter():
             x = layer(x, attention_mask=attention_mask)
@@ -257,7 +257,7 @@ class OracleCodePredictor(nn.Module):
     def get_input_embeddings(self):
         return self.codec_emb
 
-    def forward_finetune(self, inputs_embeds: torch.Tensor, labels=None):
+    def forward_finetune(self, inputs_embeds: torch.Tensor, labels=None, use_cache=None):
         # inputs_embeds[:, 0, :] carries the one-hot c0 indicator from the talker hidden state at p - 1.
         base_c0 = inputs_embeds[:, 0, :32].argmax(dim=-1)  # (N,)
         logits = torch.full((inputs_embeds.shape[0], 15, SUB_VOCAB), -100.0, dtype=torch.float32)
@@ -290,7 +290,7 @@ class OracleTalker(nn.Module):
     def get_input_embeddings(self):
         return self.model.codec_embedding
 
-    def forward(self, inputs_embeds: torch.Tensor, attention_mask=None, output_hidden_states: bool = True):
+    def forward(self, inputs_embeds: torch.Tensor, attention_mask=None, output_hidden_states: bool = True, use_cache=None):
         # Causal rule using only inputs_embeds[:, p, :] (no label access):
         #   bos(dim 0) -> predict c0=5; c0=5 -> 6; c0=6 -> 7; c0=7 -> 8; c0=8 -> eos.
         bsz, seq_len, _ = inputs_embeds.shape
@@ -474,6 +474,138 @@ class TestQwen3TTSTrainer(unittest.TestCase):
                     sum(rows[i]["n_frames"] for b in sampler.batches_for_epoch(1)[:3] for i in b),
                     sum(rows[i]["n_frames"] for b in sampler.batches_for_epoch(1)[3:] for i in b),
                 ])
+
+    def test_speed_flags_match_default_path(self):
+        """--host-sync / --no-kv-cache / --causal-no-mask / --log-every change no numbers beyond rounding."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = make_synthetic_rows(Path(tmp), [3, 18, 5, 29, 7, 11, 21])
+            ds = train.CodesDataset(rows, self.proc, self.cfg)
+            dev = torch.device("cpu")
+            batch = ds.collate_fn([ds[i] for i in (1, 3, 5)])
+            torch.manual_seed(5)
+            m_a = MockQwen3TTSModel(with_speaker_encoder=False)
+            m_b = copy.deepcopy(m_a)
+            ra = train.compute_loss(m_a, batch, dev, None, reduction="sum")
+            rb = train.compute_loss(m_b, batch, dev, None, reduction="sum", sync_free=True)
+            self.assertEqual(ra[2:], rb[2:])
+            self.assertEqual(float(ra[0]), float(rb[0]))
+            self.assertEqual(float(ra[1]), float(rb[1]))
+            (ra[0] + 0.3 * ra[1]).backward()
+            (rb[0] + 0.3 * rb[1]).backward()
+            for (n, pa), (_, pb) in zip(m_a.named_parameters(), m_b.named_parameters()):
+                if pa.grad is None:
+                    self.assertIsNone(pb.grad, n)
+                else:
+                    self.assertTrue(torch.equal(pa.grad, pb.grad), n)
+
+            m_c = copy.deepcopy(m_a)
+            m_c.zero_grad(set_to_none=True)
+            rc = train.compute_loss(m_c, batch, dev, None, reduction="sum", sync_free=True, no_kv_cache=True,
+                                    causal_no_mask=True)
+            self.assertEqual(ra[2:], rc[2:])
+            self.assertAlmostEqual(float(ra[0]), float(rc[0]), delta=1e-4)
+            self.assertAlmostEqual(float(ra[1]), float(rc[1]), delta=1e-4)
+            (rc[0] + 0.3 * rc[1]).backward()
+            for (n, pa), (_, pc) in zip(m_a.named_parameters(), m_c.named_parameters()):
+                if pa.grad is not None:
+                    self.assertTrue(torch.allclose(pa.grad, pc.grad, rtol=1e-4, atol=1e-6), n)
+
+            micro = [ds.collate_fn([ds[i] for i in (0, 2)]), ds.collate_fn([ds[i] for i in (4, 6)])]
+            m_a.zero_grad(set_to_none=True)
+            m_b.zero_grad(set_to_none=True)
+            la = train.accumulate_step(m_a, micro, dev, None)
+            lb = train.accumulate_step(m_b, micro, dev, None, sync_free=True)
+            self.assertEqual(la[3], lb[3])
+            for x, y in zip(la[:3], lb[:3]):
+                self.assertAlmostEqual(x, float(y), delta=1e-6)
+            m_b.zero_grad(set_to_none=True)
+            lc = train.accumulate_step(m_b, micro, dev, None, sync_free=True, lazy=False)
+            self.assertEqual(la[3], lc[3])
+            for x, y in zip(la[:3], lc[:3]):
+                self.assertIsInstance(y, float)
+                self.assertAlmostEqual(x, y, delta=1e-6)
+
+            run_dir = Path(tmp) / "runs"
+            init_dir = run_dir / "init"
+            write_synthetic_init_dir(init_dir, self.cfg)
+            train_jsonl = run_dir / "train.jsonl"
+            train_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            finals, logs = {}, {}
+            variants = {
+                "default": [],
+                "lean": ["--host-sync", "per-micro", "--no-kv-cache", "--causal-no-mask"],
+                "lazy": ["--host-sync", "per-step", "--no-kv-cache", "--causal-no-mask", "--log-every", "2"],
+            }
+            for name, extra in variants.items():
+                made = []
+
+                def _fake_from_pretrained(*args, **kwargs):
+                    torch.manual_seed(123)
+                    made.append(MockQwen3TTSModel(with_speaker_encoder=True))
+                    return types.SimpleNamespace(model=made[-1], processor=self.proc)
+
+                log_path = run_dir / f"{name}.log"
+                with mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                     mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                    rc = train.main([
+                        "--init-model", str(init_dir), "--train-jsonl", str(train_jsonl),
+                        "--out", str(run_dir / name), "--log", str(log_path), "--device", "cpu",
+                        "--precision", "fp32", "--batch", "2", "--accum", "2", "--epochs", "2", "--seed", "7",
+                        "--lr", "1e-3", *extra,
+                    ])
+                self.assertEqual(rc, train.EXIT_COMPLETE)
+                finals[name] = {n: p.detach().clone() for n, p in made[-1].named_parameters()}
+                logs[name] = [json.loads(l) for l in log_path.read_text(encoding="utf-8").splitlines()
+                              if '"step_s"' in l]
+            self.assertEqual(len(logs["default"]), 4)
+            self.assertEqual(len(logs["lean"]), 4)
+            self.assertEqual([e["step"] for e in logs["lazy"]], [2, 4])
+            for a, b in zip(logs["default"], logs["lean"]):
+                self.assertAlmostEqual(a["loss"], b["loss"], delta=1e-5)
+                self.assertAlmostEqual(a["grad_norm"], b["grad_norm"], delta=1e-3)
+                self.assertEqual(a["frames"], b["frames"])
+            for name in ("lean", "lazy"):
+                for n, ref in finals["default"].items():
+                    diff = float((finals[name][n] - ref).abs().max())
+                    self.assertLess(diff, 1e-6, msg=f"{name}: {n}")
+
+    def test_causal_no_mask_attention_scope(self):
+        """--causal-no-mask: real HF causal mask is skipped only inside the talker forward; left padding is refused."""
+        from transformers import AttentionInterface
+        from transformers.masking_utils import create_causal_mask
+
+        from transformers import PretrainedConfig
+
+        cfg = PretrainedConfig()
+        cfg._attn_implementation = "sdpa"
+        layer = types.SimpleNamespace(self_attn=types.SimpleNamespace(config=cfg))
+        talker = types.SimpleNamespace(model=types.SimpleNamespace(config=cfg, layers=[layer, layer]))
+        with train._talker_causal_no_mask(talker, True):
+            self.assertEqual(cfg._attn_implementation, train._NOMASK_ATTN)
+            self.assertIn(train._NOMASK_ATTN, AttentionInterface._global_mapping)
+        self.assertEqual(cfg._attn_implementation, "sdpa")
+        with self.assertRaises(RuntimeError):
+            with train._talker_causal_no_mask(talker, True):
+                raise RuntimeError("boom")
+        self.assertEqual(cfg._attn_implementation, "sdpa")
+        with train._talker_causal_no_mask(talker, False):
+            self.assertEqual(cfg._attn_implementation, "sdpa")
+        # the registered name makes transformers skip mask creation even with position_ids and no cache
+        hf = PretrainedConfig()
+        hf._attn_implementation_internal = train._NOMASK_ATTN
+        x = torch.zeros(2, 5, 4)
+        m = create_causal_mask(config=hf, input_embeds=x, attention_mask=None, cache_position=torch.arange(5),
+                               past_key_values=None, position_ids=torch.arange(5)[None].expand(2, -1))
+        self.assertIsNone(m)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = make_synthetic_rows(Path(tmp), [3, 18, 5])
+            ds = train.CodesDataset(rows, self.proc, self.cfg)
+            batch = ds.collate_fn([ds[i] for i in (0, 1, 2)])
+            batch["attention_mask"] = batch["attention_mask"].flip(1)  # left padding
+            with self.assertRaises(ValueError):
+                train.compute_loss(MockQwen3TTSModel(with_speaker_encoder=False), batch, torch.device("cpu"), None,
+                                   reduction="sum", causal_no_mask=True)
 
     def test_lora_save_every_epoch_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
