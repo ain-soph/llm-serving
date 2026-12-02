@@ -31,7 +31,8 @@ class GitignoreTests(unittest.TestCase):
                  "platform/llama-swap/activity.sqlite", "platform/agent-bridge/state/x.json",
                  "platform/agent-bridge/llm-collab.local.env", "services/text/strata/configs/strata-x.json",
                  "services/text/strata/repo/README.md", "services/rerank/rerank_cases.py", "docs/handoff/x.md",
-                 "bin/__pycache__/x.pyc", "clients/mcp/compose.yaml", "upstream/x", ".backup/x"]
+                 "bin/__pycache__/x.pyc", "clients/mcp/compose.yaml", "upstream/x", ".backup/x",
+                 "platform/llama-swap/conf.d/x.private.yaml"]
         r = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "--no-index", *probe], capture_output=True, text=True)
         self.assertEqual(sorted(r.stdout.split()), sorted(probe))
 

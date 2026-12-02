@@ -4,6 +4,8 @@ The checkout is the deployment (~/llm-serving): weights links, venvs, logs, keys
 in the same tree, so everything is ignored and the public paths are re-included one by one: each parent directory is
 re-included and its contents ignored again, then the listed entry is re-included (`dir/**` = the whole directory).
 Later rules win, so the trailing block keeps caches and secrets out even inside public directories.
+`*.private.*` (2026-12-02) keeps machine-private files inside public directories ignored, e.g. a private llama-swap
+fragment platform/llama-swap/conf.d/<name>.private.yaml (llama-swap still loads it: the name ends in .yaml).
 To publish a new file: add it to public-paths.txt, run this tool, commit both (never `git add -f`).
 Usage: gen_gitignore.py [--check]   (--check: exit 1 when .gitignore is not the generated text)
 """
@@ -15,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LIST, OUT = ROOT / "public-paths.txt", ROOT / ".gitignore"
 PRIVATE_IN_PUBLIC = ["__pycache__/", "*.pyc", ".DS_Store", ".venv*/", "*.bak*", "*.log", "*.sqlite*", ".api_key",
                      "api_key", ".env", ".env.*", "serving-values.json", "serving.env", "private-literals",
-                     "*.safetensors", "*.gguf", "/docs/handoff/"]
+                     "*.safetensors", "*.gguf", "/docs/handoff/", "*.private.*"]
 
 
 def entries(text):

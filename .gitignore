@@ -246,3 +246,4 @@ private-literals
 *.safetensors
 *.gguf
 /docs/handoff/
+*.private.*
