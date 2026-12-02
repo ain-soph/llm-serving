@@ -190,6 +190,7 @@
 !/services/tts/finetune/scripts/voxcpm2/
 !/services/tts/save_q8.py
 !/services/tts/server.py
+!/services/tts/textnorm.py
 !/services/video/
 /services/video/*
 !/services/video/h3-video/

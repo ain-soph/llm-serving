@@ -119,7 +119,14 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import textnorm  # noqa: E402  (services/tts/textnorm.py: spoken-form text normalization, single-voice mode)
+
 log = logging.getLogger("tts-server")
+# Local-only debug log of the text clients send (single-voice mode), off by default: set TTS_DEBUG_INPUT_LOG to a file
+# path in the entry's env; lines are appended only while that file exists (touch it to start, delete it to stop, no
+# reload). JSON lines {t, input, model_input}. The text never leaves the machine; do not leave it on.
+DEBUG_INPUT_LOG = os.environ.get("TTS_DEBUG_INPUT_LOG") or ""
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 SR = 24000
 REF_MAX_S = 600.0  # Qwen3-TTS clone reference length, seconds (reason in Engine.options)
@@ -196,7 +203,7 @@ _TAG = re.compile(r"\[[A-Za-z][A-Za-z0-9_ -]{0,31}\]")
 
 def _tag_safe_cut(clause: str, limit: int) -> int:
     """Cut position <= limit that does not fall inside an inline tag (a tag longer than limit is cut after it)."""
-    for m in _TAG.finditer(clause):
+    for m in textnorm.PROTECT.finditer(clause):
         if m.start() < limit < m.end():
             return m.start() if m.start() > 0 else m.end()
     return limit
@@ -357,7 +364,8 @@ def load_voice_config(path: str) -> dict:
         if not isinstance(cfg.get(key), str) or not cfg[key].strip():
             raise ValueError(f"voice config needs a non-empty string {key!r}")
     unknown = set(cfg) - {"voice", "speaker", "language", "instructions", "max_chars", "text_map", "punctuation",
-                          "clause_max_chars", "duration_guard", "inline_tags", "refiner", "voice_aliases"}
+                          "clause_max_chars", "duration_guard", "inline_tags", "refiner", "voice_aliases",
+                          "normalize"}
     if unknown:
         raise ValueError(f"voice config has unknown keys {sorted(unknown)}")
     rules = []
@@ -385,7 +393,8 @@ def load_voice_config(path: str) -> dict:
             "language": str(cfg.get("language") or "auto").lower(), "instructions": bool(cfg.get("instructions")),
             "max_chars": max_chars, "text_map": rules, "punctuation": punct, "clause_max_chars": clause_max,
             "duration_guard": parse_guard(cfg.get("duration_guard")), "inline_tags": tags, "refiner": refiner,
-            "voice_aliases": parse_aliases(cfg.get("voice_aliases"))}
+            "voice_aliases": parse_aliases(cfg.get("voice_aliases")),
+            "normalize": textnorm.parse_options(cfg.get("normalize", True))}
 
 
 def map_text(text: str, rules) -> str:
@@ -410,7 +419,8 @@ REFINER_DEFAULTS = {"default": "rules", "model": "", "url": "http://127.0.0.1:80
                     "chunk_chars": 200, "parallel": 2, "breath": False, "breath_min_units": 20}
 REFINE_SYSTEM = ("你负责给语音合成整理文本的停顿。只能增加、删除或替换标点，不得改动、增加或删除任何文字（包括数字、字母、"
                  "语气词）。，表示短停顿，。表示长停顿，问句用？，感叹用！；不用引号、顿号、分号、冒号、省略号、破折号。"
-                 "方括号标签（如 [breath]）原样保留在原位置。按说话人的停顿习惯断句，只输出整理后的文本。")
+                 "方括号标签（如 [breath]）和花括号读音提示（如 为{wèi}、Qwen{kwen}）原样保留在原位置。"
+                 "按说话人的停顿习惯断句，只输出整理后的文本。")
 
 
 def _removable(c: str) -> bool:
@@ -469,9 +479,10 @@ def insert_breaths(text: str, min_units: int) -> tuple[str, int]:
 
 
 def text_core(text: str) -> list[str]:
-    """What refinement must keep: the inline tags in order and, between them, the _core_segment of each piece (so a
-    tag cannot move to another position either)."""
-    return [_core_segment(s) for s in _TAG.split(text)] + _TAG.findall(text)
+    """What refinement must keep: the inline tags and pronunciation hints (textnorm.PROTECT) in order and, between
+    them, the _core_segment of each piece (so a tag or hint cannot move to another position either)."""
+    spans = [m.group(0) for m in textnorm.PROTECT.finditer(text)]
+    return [_core_segment(s) for s in textnorm.PROTECT.sub("\x00", text).split("\x00")] + spans
 
 
 def refine_chunks(text: str, limit: int) -> list[str]:
@@ -551,16 +562,23 @@ class Refiner:
         return ["rules", "llm"] if self.cfg["model"] else ["rules"]
 
     def rules(self, text: str) -> str:
+        """Prosodic punctuation (TN, if on, has already run in refine)."""
         if self.voice.get("punctuation") == "prosodic":
             return normalize_punctuation(text, self.voice.get("clause_max_chars"))
         return text
 
-    def refine(self, text: str, method: str | None = None, breath: bool | None = None) -> tuple[str, dict]:
+    def refine(self, text: str, method: str | None = None, breath: bool | None = None,
+               normalize: bool = True) -> tuple[str, dict]:
         """`method` rules|llm (default cfg default); `breath` inserts [breath] afterwards (default cfg breath). The
-        LLM never places breaths: its output is checked against the input before insert_breaths runs."""
+        LLM never places breaths: its output is checked against the input before insert_breaths runs. With the
+        voice's `normalize` on (and `normalize` not false), the spoken form (textnorm.normalize, with visible hints)
+        is made first, so the user sees and can edit exactly what synthesis will read."""
         t0 = time.time()
         method = method or self.cfg["default"]
         info = {"method": "rules", "fallback": None}
+        if normalize and self.voice.get("normalize"):
+            text = textnorm.normalize(text, self.voice["normalize"])
+            info["normalized"] = True
         if method == "llm":
             reason = self._llm_unavailable(t0 + self.cfg["deadline_s"])
             if reason:
@@ -853,7 +871,22 @@ class Engine:
         instruct = (req.get("instructions") or "").strip() or None
         if instruct and not cfg["instructions"]:
             raise BadRequest("this model's voice does not take `instructions`")
+        flag = req.get("normalize")
+        if flag is not None and type(flag) is not bool:
+            raise BadRequest("normalize must be true or false")
+        raw = text
+        # text_map first (it unifies spellings of names to the form the checkpoint learned), then TN, so TN never
+        # rewrites a name before the map sees it (e.g. an all-caps name with a doubled letter would be spelled)
         text = map_text(text, cfg["text_map"])
+        if cfg.get("normalize") and flag is not False:
+            text = textnorm.model_text(text, cfg["normalize"])
+        if DEBUG_INPUT_LOG and os.path.exists(DEBUG_INPUT_LOG):
+            try:
+                with open(DEBUG_INPUT_LOG, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"t": round(time.time(), 3), "input": raw, "model_input": text},
+                                       ensure_ascii=False) + "\n")
+            except OSError:
+                pass
         if cfg.get("inline_tags") == "drop":
             text = _TAG.sub("，" if cfg.get("punctuation") == "prosodic" else "", text)
         if cfg.get("punctuation") == "prosodic":
@@ -1118,7 +1151,8 @@ class Handler(BaseHTTPRequestHandler):
             extra = {k: engine.single["voice"] for k in aliases if k not in OPENAI_VOICES}
             self._send(200, "application/json", {"kind": "single", "voices": [engine.single["voice"]],
                                                  "openai_voices": {k: engine.single["voice"] for k in OPENAI_VOICES},
-                                                 **({"aliases": extra} if extra else {}), "refine": {
+                                                 **({"aliases": extra} if extra else {}),
+                                                 "normalize": bool(engine.single.get("normalize")), "refine": {
                                                      "default": engine.refiner.cfg["default"],
                                                      "breath": engine.refiner.cfg["breath"],
                                                      "methods": engine.refiner.methods}})
@@ -1143,7 +1177,7 @@ class Handler(BaseHTTPRequestHandler):
             if fmt not in CTYPES:
                 raise BadRequest(f"response_format must be one of {', '.join(CTYPES)}")
             sse = str(req.get("stream_format") or "audio").lower() == "sse"
-            for flag in ("refine_only", "refine", "refine_breath"):
+            for flag in ("refine_only", "refine", "refine_breath", "normalize"):
                 if req.get(flag) is not None and type(req.get(flag)) is not bool:
                     raise BadRequest(f"{flag} must be true or false")
             if req.get("refine_breath") and not (req.get("refine_only") or req.get("refine")):
@@ -1178,7 +1212,7 @@ class Handler(BaseHTTPRequestHandler):
         breath = req.get("refine_breath")
         if breath and self.server.engine.single.get("inline_tags") == "drop":
             raise BadRequest("refine_breath: this voice drops inline [tags] (inline_tags 'drop')")
-        refined, info = refiner.refine(text, method or None, breath)
+        refined, info = refiner.refine(text, method or None, breath, req.get("normalize") is not False)
         out = {"object": "audio.speech.refined", "model": self.server.model_id, "input": text, "refined": refined,
                **info}
         if self.server.engine.single.get("inline_tags") == "drop" and _TAG.search(refined):

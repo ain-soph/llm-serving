@@ -642,3 +642,89 @@ class MultiVoiceUnchangedTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NormalizeIntegrationTests(unittest.TestCase):
+    """textnorm in single-voice mode: default on, `normalize: false` per request / in the config, refine shows the
+    spoken form with hints, synthesis never passes hint markup to the model."""
+
+    def setUp(self):
+        self.server = load_server()
+        self.dir = tempfile.TemporaryDirectory()
+        self.voice = Path(self.dir.name) / "v.json"
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def cfg(self, **extra):
+        self.voice.write_text(json.dumps({"voice": "V", "speaker": "narrator", "punctuation": "prosodic",
+                                          "inline_tags": "canonical", "max_chars": 80, **extra}, ensure_ascii=False))
+        return self.server.load_voice_config(str(self.voice))
+
+    def pieces(self, cfg, **req):
+        return engine(self.server, config=cfg).options({"input": "x", **req})["pieces"]
+
+    def test_default_on_and_request_off(self):
+        cfg = self.cfg()
+        self.assertTrue(cfg["normalize"])
+        text = "别为了凑数，共 8 个文件，用 LoRA 跑 12–20 条，见 /a/b_c.txt。"
+        joined = "".join(self.pieces(cfg, input=text))
+        self.assertIn("位了", joined)
+        self.assertIn("八个文件", joined)
+        self.assertIn("十二到二十条", joined)
+        self.assertIn("斜杠a斜杠b下划线c点T X T", joined)
+        self.assertNotIn("{", joined)
+        raw = "".join(self.pieces(cfg, input=text, normalize=False))
+        self.assertIn("为了", raw)
+        self.assertIn("8 个", raw)
+        with self.assertRaises(self.server.BadRequest):
+            self.pieces(cfg, input=text, normalize="no")
+
+    def test_config_off(self):
+        cfg = self.cfg(normalize=False)
+        self.assertIsNone(cfg["normalize"])
+        self.assertIn("8 个", "".join(self.pieces(cfg, input="共 8 个文件。")))
+        with self.assertRaises(ValueError):
+            self.cfg(normalize={"urls": "bogus"})
+
+    def test_hints_never_spoken_and_tags_kept(self):
+        cfg = self.cfg()
+        joined = "".join(self.pieces(cfg, input="好啦，[breath]为{wéi}了 Qwen{kwen} 和 zh{Z H}，行{háng}。"))
+        self.assertNotIn("{", joined)
+        self.assertNotIn("wéi", joined)
+        self.assertIn("维了", joined)
+        self.assertIn("[breath]", joined)
+
+    def test_refine_shows_spoken_form_and_is_stable(self):
+        cfg = self.cfg()
+        r = self.server.Refiner(self.server.parse_refiner(True), cfg)
+        refined, info = r.refine("别为了凑数，共 8 个文件：1 段原声。")
+        self.assertEqual(refined, "别为{wèi}了凑数，共八个文件，一段原声。")
+        self.assertTrue(info.get("normalized"))
+        again, _ = r.refine(refined)                           # refined (and edited) text passes through unchanged
+        self.assertEqual(again, refined)
+        edited = refined.replace("为{wèi}", "为{wéi}")          # a user edit of the hint is kept
+        self.assertEqual(r.refine(edited)[0], edited)
+        plain, info = r.refine("共 8 个文件", normalize=False)
+        self.assertEqual(plain, "共 8 个文件")
+        self.assertNotIn("normalized", info)
+        # synthesis of the refined text = synthesis of the raw text
+        self.assertEqual(self.pieces(cfg, input=refined), self.pieces(cfg, input="别为了凑数，共 8 个文件：1 段原声。"))
+
+    def test_text_core_protects_hints(self):
+        core = self.server.text_core
+        self.assertEqual(core("为{wèi}了，好"), core("为{wèi}了好。"))
+        self.assertNotEqual(core("为{wèi}了"), core("为wèi了"))
+        self.assertNotEqual(core("为{wèi}了"), core("为了"))
+
+    def test_debug_input_log(self):
+        cfg = self.cfg()
+        log = Path(self.dir.name) / "in.log"
+        self.server.DEBUG_INPUT_LOG = str(log)
+        self.pieces(cfg, input="共 8 个")                        # file absent: nothing written
+        self.assertFalse(log.exists())
+        log.touch()
+        self.pieces(cfg, input="共 8 个")
+        row = json.loads(log.read_text().splitlines()[0])
+        self.assertEqual((row["input"], row["model_input"]), ("共 8 个", "共八个"))
+        self.server.DEBUG_INPUT_LOG = ""
