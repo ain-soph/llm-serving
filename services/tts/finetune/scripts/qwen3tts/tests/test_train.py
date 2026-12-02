@@ -1234,6 +1234,15 @@ class TestInstructPath(unittest.TestCase):
         with self.assertRaises(ValueError):
             bad.instruct_for(0)
 
+    def test_instruct_choices_nick_copies_independent(self):
+        row = {"text": "hello", "audio_codes": self.codes, "has_nick": True,
+               "instruct_choices": [f"variant {k}" for k in range(8)]}
+        rows = train.expand_nick_oversample([row] * 10, 4)               # 40 references to ONE dict
+        ds = train.CodesDataset(rows, self.proc, self.cfg, instruct_dropout=0.25, instruct_seed=2)
+        picks = [ds.instruct_for(i) for i in range(len(rows))]
+        self.assertGreater(len(set(picks)), 5)                           # copies draw independently
+        self.assertEqual(row["instruct_choices"], [f"variant {k}" for k in range(8)])   # never mutated
+
     def test_bucket_lengths_ignore_instruct_choices(self):
         base = [{"text": "hello", "audio_codes": self.codes}, {"text": "hello there", "audio_codes": self.codes}]
         with_ch = [dict(r, instruct_choices=["slowly", "a much longer instruction"]) for r in base]
