@@ -135,6 +135,8 @@ def parse_args(argv):
     parser.add_argument("--lease-min", type=positive, default=30, help="time limit per slice (default 30, maximum 60)")
     parser.add_argument("--slices", type=positive, default=1, help="number of times to run COMMAND")
     parser.add_argument("--from-slice", type=positive, default=1, help="resume at a slice number")
+    parser.add_argument("--via-swap", action="store_true",
+                        help="the share is for models llama-swap serves (:8080): no placeholder for it")
     separator = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:separator])
     args.command = argv[separator + 1:]
@@ -155,6 +157,8 @@ def run(args):
     request = [args.name, args.mb, "--priority", args.priority]
     if args.eta_min:
         request.extend(("--eta-min", str(args.eta_min)))
+    if args.via_swap:
+        request.append("--via-swap")
     env = dict(os.environ, GPU_LOCK_RUN_TOKEN=token, GPU_LOCK_RUN_PID=str(os.getpid()),
                GPU_LOCK_RUN_LEASE_S=str(lease_s), GPU_LOCK_RUN_SLICES=str(args.slices))
     held = queued = False

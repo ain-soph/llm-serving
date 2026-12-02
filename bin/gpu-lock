@@ -10,8 +10,8 @@
 #   gpu-lock release NAME       give your share back
 #   gpu-lock status             show holders, reserved/free MB, the queue and llama-swap's placeholders
 #   gpu-lock sync               repair the llama-swap placeholders of the shared reservations (also done by every call)
-#   --via-swap (acquire/try)    the share is for models llama-swap serves (e.g. local-worker): no placeholder for it
-#   gpu-lock run NAME [MB] [--lease-min N] [--slices N] -- COMMAND
+#   --via-swap (acquire/try/run) the share is for models llama-swap serves (e.g. local-worker): no placeholder for it
+#   gpu-lock run NAME [MB] [--lease-min N] [--slices N] [--via-swap] -- COMMAND
 #     supervise one process group per slice and yield to waiting work between slices
 #   Add --eta-min MINUTES to acquire/try to publish an estimated GPU session length, or to heartbeat
 #   to update the estimated minutes remaining. gpu-top displays the estimates.

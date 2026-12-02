@@ -24,8 +24,8 @@ llama-swap 配置改动。调研、下载、编译、写文件和只用 CPU 的�
   先按有效优先级，再按原始入队顺序。任务靠等待升档并获得份额后，从排在它后面的票据扣掉它已用掉的等待加成，最低扣到零。
   原始入队时间和回填保护时钟照常走。前面的请求显存不足时，后面的任务可以回填，直到前面的请求等超过 20 分钟。
   轮到后有 5 分钟来取走份额，过时让出这轮。旧式 `acquire` 或 `try` 票据超过 15 分钟未轮询会被清理。
-- **单片时限与轮转**。新 GPU 任务使用 `gpu-lock run NAME [MB|all] [options] -- COMMAND`。默认每片最多 30 分钟，
-  可用 `--lease-min` 设置为 1 到 60 分钟。运行器按预约显存监测进程组，临近时限发 TERM，到期仍运行则发 KILL，
+- **单片时限与轮转**。新 GPU 任务使用 `gpu-lock run NAME [MB|all] [options] -- COMMAND`（经 :8080 用 llama-swap 模型的共享份额加 `--via-swap`，见下文）。
+  默认每片最多 30 分钟，可用 `--lease-min` 设置为 1 到 60 分钟。运行器按预约显存监测进程组，临近时限发 TERM，到期仍运行则发 KILL，
   等进程组退出才释放份额。让工作留在托管进程组内，命令可读取 `GPU_LOCK_DEADLINE_EPOCH_S` 提前保存进度。
   `--slices N` 提前提交 N 片，同一任务一次只参与一个排队位置。每片运行相同的命令，它可用 `GPU_LOCK_SLICE` 和
   `GPU_LOCK_SLICES` 取到片号和总片数。一片完成后，下一片重新入队。有其它任务能运行时先让它拿到一轮。
@@ -63,6 +63,8 @@ llama-swap 配置改动。调研、下载、编译、写文件和只用 CPU 的�
   - **`--via-swap`**：份额给 llama-swap 自己加载的模型用时（如 local-worker 经 llama-swap 用 Flash-Next）加这个选项，
     gpu-lock 不为它放占位。**经 llama-swap（:8080）用模型的共享份额必须加它**：不加的话占位和你的模型抢同一块池，
     份额较大时你的请求会排在自己的占位后面一直等到释放。份额仍按模型的 capacities 申报。
+    `acquire`、`try`、`run` 都接受它，例如 `gpu-lock run NAME 26000 --via-swap -- python eval.py`。训练、指标计算等
+    自己加载模型（不经 :8080）的份额不要加。
   - **独占份额（不写 MB / `all`）照旧暂停 llama-swap**：先最多等 120 s 让来自本机之外的用户请求（`bin/lsw-inflight`
     统计）结束，再暂停（卸载全部模型，切断仍在输出的回答）。本机发出的请求（agent、regress）不等待。最后一个持有者
     离开时恢复（不预加载）；队首是独占请求时保持暂停。`lsw-apply` 重启后 llama-swap 处于未暂停状态，会话期间用户
