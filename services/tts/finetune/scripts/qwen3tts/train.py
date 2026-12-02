@@ -23,6 +23,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -90,6 +91,9 @@ def _pad_seq_dim(tensor: torch.Tensor, pad: int, value) -> torch.Tensor:
     return torch.cat([tensor, tail], dim=1)
 
 
+INLINE_TAG = re.compile(r"\[[A-Za-z][A-Za-z0-9_ -]{0,31}\]")
+
+
 class CodesDataset(TTSDataset):
     """Upstream TTSDataset with fixed speaker row 3000 and sequence padding to a multiple of 32."""
 
@@ -107,12 +111,15 @@ class CodesDataset(TTSDataset):
             "ref_mel": torch.zeros(1, 1, 128),
         }
 
-    def sample_lengths(self) -> list[int]:
-        """Exact collated sequence length (before padding to multiple) for each dataset row."""
+    def sample_lengths(self, strip_tags: bool = False) -> list[int]:
+        """Exact collated sequence length (before padding to multiple) for each dataset row.
+
+        strip_tags: measure the text with inline [tag]s removed (bucketing only), so a tagged ablation gets the same
+        batches as the untagged run it is paired with."""
         text_len_cache: dict[str, int] = {}
         lengths: list[int] = []
         for item in self.data_list:
-            text = item["text"]
+            text = INLINE_TAG.sub("", item["text"]) if strip_tags else item["text"]
             tlen = text_len_cache.get(text)
             if tlen is None:
                 tids = self._tokenize_texts(self._build_assistant_text(text))
@@ -730,6 +737,8 @@ def main(argv=None):
     ap.add_argument("--compile-layers", action="store_true",
                     help="torch.compile(dynamic=True) each talker and code-predictor decoder layer (module.compile())")
     ap.add_argument("--log-every", type=int, default=1, help="write a step log line every N optimizer steps")
+    ap.add_argument("--bucket-strip-tags", action="store_true",
+                    help="bucket by tag-stripped text length (tagged ablation keeps the untagged run's batches)")
     ap.add_argument("--longest-first", action="store_true", help="put the longest bucket first in epoch 0")
     ap.add_argument("--resume", type=Path, help="single-copy resume state directory")
     ap.add_argument("--deadline-margin-s", type=float, default=300.0, help="seconds before GPU_LOCK_DEADLINE_EPOCH_S to yield")
@@ -814,7 +823,7 @@ def main(argv=None):
 
         train_rows = expand_nick_oversample(rows, a.nick_oversample)
         ds = CodesDataset(train_rows, q.processor, config)
-        sampler = LengthBucketBatchSampler(ds.sample_lengths(), a.batch, seed=a.seed, longest_first=a.longest_first)
+        sampler = LengthBucketBatchSampler(ds.sample_lengths(strip_tags=a.bucket_strip_tags), a.batch, seed=a.seed, longest_first=a.longest_first)
         vds = CodesDataset(val, q.processor, config) if val else None
 
         steps_per_epoch = math.ceil(sampler.num_batches_per_epoch / a.accum) if sampler.num_batches_per_epoch else 0
