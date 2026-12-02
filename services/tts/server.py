@@ -42,6 +42,12 @@ Single-voice mode (--voice-config FILE, 2026-12-01): serves one fine-tuned speak
      "text_map": [{"pattern": "<regex>", "replace": "<text>", "ignore_case": true}, ...]}
                                        optional: applied to `input` in order before splitting (spelling
                                        normalisation of names the model learned in one written form)
+     "punctuation": "prosodic",        optional: map written punctuation to the marks a model trained on pause-placed
+                                       text knows (normalize_punctuation: ，= short pause, 。= long pause; 、；：——
+                                       -> ，, ……/… -> ，, quotes and book-title marks dropped, ？！。， kept); default
+                                       "raw" (unchanged)
+     "clause_max_chars": 30}           optional, with "prosodic": a run of more characters without a mark gets ，
+                                       before a clause connective (但是, 然后, 所以, ...), keeping runs short
   Any other `voice`, ref_audio / ref_text / ref_speaker (cloning) and `instructions` (unless enabled) are a 400.
 
 Output formats (user principle 2026-11-29: the default keeps the model's output unchanged; lossy formats are options).
@@ -182,6 +188,71 @@ def split_text(text: str, limit: int) -> list[str]:
     return pieces
 
 
+# Written -> prosodic punctuation (single-voice mode, "punctuation": "prosodic"). Models fine-tuned on transcripts
+# punctuated from measured pauses only know ，(short pause) 。(long pause) ？！ and ～; other marks are rare in that
+# training text, so they are mapped to the nearest pause mark or dropped (quotes, book-title marks).
+_PUNCT_TO_COMMA = re.compile(r"……|…|\.{3,}|——|—|–|[、；;：（）()【】\[\]]|(?<!\d):|:(?!\d)")
+_PUNCT_DROP = re.compile(r"[《》“”「」『』〈〉‘’\"]|(?<![A-Za-z])'|'(?![A-Za-z])")
+_PUNCT_ASCII = {",": "，", "?": "？", "!": "！"}
+_PUNCT_RUN = re.compile(r"[，。？！]{2,}")
+_CONNECTIVES = ("但是", "可是", "然后", "所以", "因为", "如果", "虽然", "而且", "不过", "于是", "并且", "否则", "只要",
+                "要是", "其实")
+_CONNECTIVE = re.compile("|".join(_CONNECTIVES))
+_MARKS = "，。？！～~\n"
+
+
+def _collapse(run: str) -> str:
+    """A run of marks -> one: the strongest (？！ over 。 over ，), so "，。" -> "。" and "？，" -> "？"."""
+    for m in "？！。":
+        if m in run:
+            return m
+    return "，"
+
+
+def _split_long(text: str, limit: int) -> str:
+    """，before a clause connective inside runs of more than `limit` characters without a mark (never within the
+    first or last 4 characters of a run)."""
+    out, start = [], 0
+    for m in re.finditer(f"[{_MARKS}]", text + "\n"):
+        run, start = text[start:m.start()], m.end()
+        out.append(_split_run(run, limit))
+        out.append(text[m.start():m.end()] if m.start() < len(text) else "")
+    return "".join(out)
+
+
+def _split_run(run: str, limit: int) -> str:
+    if len(run) <= limit:
+        return run
+    cands = [m.start() for m in _CONNECTIVE.finditer(run) if 4 <= m.start() <= len(run) - 4]
+    cuts, last = [], 0
+    while len(run) - last > limit:
+        inside = [c for c in cands if last + 4 <= c <= last + limit]
+        after = [c for c in cands if c > last + limit]
+        c = inside[-1] if inside else (after[0] if after else None)
+        if c is None:
+            break
+        cuts.append(c)
+        last = c
+    for c in reversed(cuts):
+        run = run[:c] + "，" + run[c:]
+    return run
+
+
+def normalize_punctuation(text: str, clause_max: int | None = None) -> str:
+    """Written punctuation -> the prosodic marks (see _PUNCT_*): ， short pause, 。 long pause, ？！ kept."""
+    text = _PUNCT_DROP.sub("", text)
+    text = _PUNCT_TO_COMMA.sub("，", text)
+    text = re.sub(r"[,?!]", lambda m: _PUNCT_ASCII[m.group(0)], text)
+    text = re.sub(r"(?<![A-Za-z0-9])\.|\.(?![A-Za-z0-9])", "。", text)
+    text = _PUNCT_RUN.sub(lambda m: _collapse(m.group(0)), text)
+    text = re.sub(r"[ \t]*([，。？！])[ \t]*", r"\1", text)
+    text = re.sub(r"(?m)^[\s，。]+", "", text)
+    text = re.sub(r"(?m)，$", "。", text)        # a trailing ……/：/—— ends the sentence
+    if clause_max:
+        text = _split_long(text, clause_max)
+    return text
+
+
 def load_voice_config(path: str) -> dict:
     """Single-voice mode settings (module docstring); errors name the key, never the values."""
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -190,7 +261,8 @@ def load_voice_config(path: str) -> dict:
     for key in ("voice", "speaker"):
         if not isinstance(cfg.get(key), str) or not cfg[key].strip():
             raise ValueError(f"voice config needs a non-empty string {key!r}")
-    unknown = set(cfg) - {"voice", "speaker", "language", "instructions", "max_chars", "text_map"}
+    unknown = set(cfg) - {"voice", "speaker", "language", "instructions", "max_chars", "text_map", "punctuation",
+                          "clause_max_chars"}
     if unknown:
         raise ValueError(f"voice config has unknown keys {sorted(unknown)}")
     rules = []
@@ -202,9 +274,15 @@ def load_voice_config(path: str) -> dict:
     max_chars = cfg.get("max_chars")
     if max_chars is not None and (type(max_chars) is not int or max_chars < 1):
         raise ValueError("voice config max_chars must be a positive integer")
+    punct = cfg.get("punctuation") or "raw"
+    if punct not in ("raw", "prosodic"):
+        raise ValueError("voice config punctuation must be 'raw' or 'prosodic'")
+    clause_max = cfg.get("clause_max_chars")
+    if clause_max is not None and (type(clause_max) is not int or clause_max < 8):
+        raise ValueError("voice config clause_max_chars must be an integer >= 8")
     return {"voice": cfg["voice"].strip(), "speaker": cfg["speaker"].strip().lower(),
             "language": str(cfg.get("language") or "auto").lower(), "instructions": bool(cfg.get("instructions")),
-            "max_chars": max_chars, "text_map": rules}
+            "max_chars": max_chars, "text_map": rules, "punctuation": punct, "clause_max_chars": clause_max}
 
 
 def map_text(text: str, rules) -> str:
@@ -369,7 +447,10 @@ class Engine:
         instruct = (req.get("instructions") or "").strip() or None
         if instruct and not cfg["instructions"]:
             raise BadRequest("this model's voice does not take `instructions`")
-        opts = {"pieces": split_text(map_text(text, cfg["text_map"]), self.max_chars), "instruct": instruct,
+        text = map_text(text, cfg["text_map"])
+        if cfg.get("punctuation") == "prosodic":
+            text = normalize_punctuation(text, cfg.get("clause_max_chars"))
+        opts = {"pieces": split_text(text, self.max_chars), "instruct": instruct,
                 "language": cfg["language"], "voice": cfg["speaker"]}
         return self._sampling(req, opts)
 

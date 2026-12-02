@@ -85,6 +85,44 @@ class SingleVoiceTests(unittest.TestCase):
             self.server.load_voice_config(str(self.path))
 
 
+class PunctuationTests(unittest.TestCase):
+    def setUp(self):
+        self.server = load_server()
+
+    def test_written_to_prosodic(self):
+        n = self.server.normalize_punctuation
+        self.assertEqual(n("他说——好的、行；可以：真的……对吧？"), "他说，好的，行，可以，真的，对吧？")
+        self.assertEqual(n("《书名》和“引号”「括号」"), "书名和引号括号")
+        self.assertEqual(n("你好，，。真的！？"), "你好。真的？")
+        self.assertEqual(n("等一下……"), "等一下。")
+        self.assertEqual(n("Hello, world! It's 10:30, 3.5 yuan."), "Hello，world！It's 10:30，3.5 yuan。")
+        self.assertEqual(n("……开头"), "开头")
+        self.assertEqual(n("没有标点的句子"), "没有标点的句子")
+
+    def test_clause_split(self):
+        n = self.server.normalize_punctuation
+        long = "今天天气很好我们一起去公园散步然后去吃饭但是下雨了所以我们就回家看电视了其实也挺好的"
+        out = n(long, 12)
+        self.assertEqual(out.replace("，", ""), long)
+        self.assertGreaterEqual(out.count("，"), 2)
+        self.assertEqual(n(long), long)                        # off by default
+        self.assertEqual(n("短句然后结束", 12), "短句然后结束")   # short runs untouched
+
+    def test_config_and_options(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "v.json"
+            p.write_text(json.dumps({"voice": "V", "speaker": "s", "punctuation": "prosodic", "clause_max_chars": 30}))
+            cfg = self.server.load_voice_config(str(p))
+            self.assertEqual((cfg["punctuation"], cfg["clause_max_chars"]), ("prosodic", 30))
+            opts = engine(self.server, config=cfg).options({"input": "他说：“好的”……"})
+            self.assertEqual(opts["pieces"], ["他说，好的。"])
+            raw = engine(self.server, config=dict(cfg, punctuation="raw")).options({"input": "他说：“好的”"})
+            self.assertEqual(raw["pieces"], ["他说：“好的”"])
+            p.write_text(json.dumps({"voice": "V", "speaker": "s", "punctuation": "written"}))
+            with self.assertRaises(ValueError):
+                self.server.load_voice_config(str(p))
+
+
 class MultiVoiceUnchangedTests(unittest.TestCase):
     def test_custom_voice_and_top_p(self):
         server = load_server()
