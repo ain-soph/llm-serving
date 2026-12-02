@@ -34,7 +34,7 @@ Fish Audio Drama 3 (config.json model_type fish_drama3, mlx-audio fish_drama3, 2
 
 Single-voice mode (--voice-config FILE, 2026-12-01): serves one fine-tuned speaker of a custom_voice checkpoint under
   a public voice name. The file is JSON (kept outside the repository with the checkpoint):
-    {"voice": "<public voice name>",   the only accepted `voice` (also: absent, "" or "default")
+    {"voice": "<public voice name>",   the voice's name (`voice` may also be absent, "", "default" or an alias)
      "speaker": "<speaker id>",        the checkpoint's spk_id key (config.json talker_config.spk_id)
      "language": "auto",               used for every request (the request's `language` is ignored)
      "instructions": false,            true only if the checkpoint was trained to follow `instructions`
@@ -71,6 +71,12 @@ Single-voice mode (--voice-config FILE, 2026-12-01): serves one fine-tuned speak
                                        asked: the default request synthesizes the raw input. "refine_breath": true
                                        (default refiner.breath, false) also inserts [breath] (insert_breaths) into the
                                        refined text, for a tag-trained checkpoint (not with inline_tags "drop").
+     "voice_aliases": {"<name>": {}}   optional: more `voice` names (case-insensitive) for the one voice. Every OpenAI
+                                       name (OPENAI_VOICES) is always an alias (2026-12-02: clients such as the
+                                       llama-swap Playground always send one); GET /v1/audio/voices maps them in
+                                       `openai_voices`. Each value holds per-alias settings (ALIAS_KEYS: none yet), so
+                                       an alias's default seed or style can be added later without changing requests;
+                                       today every alias is exactly the plain voice.
   Any other `voice`, ref_audio / ref_text / ref_speaker (cloning) and `instructions` (unless enabled) are a 400.
 
 Output formats (user principle 2026-11-29: the default keeps the model's output unchanged; lossy formats are options).
@@ -315,6 +321,33 @@ def normalize_punctuation(text: str, clause_max: int | None = None) -> str:
     return text
 
 
+# Per-alias settings a voice_aliases entry may hold. None yet (the user has not decided on per-alias seeds or styles).
+# A key added here becomes a default for requests using that alias: Engine._single_options merges it under the
+# request, so a value the request sends still wins and an alias without settings stays the plain voice.
+ALIAS_KEYS = frozenset()
+
+
+def parse_aliases(raw) -> dict:
+    """voice_aliases -> {lower-case name: settings}; always contains every OpenAI voice name."""
+    aliases = {name: {} for name in OPENAI_VOICES}
+    if raw is None:
+        return aliases
+    if not isinstance(raw, dict):
+        raise ValueError("voice config voice_aliases must be an object {name: {settings}}")
+    for name, settings in raw.items():
+        key = name.strip().lower()
+        if not key or key == "default":
+            raise ValueError("voice config voice_aliases names must be non-empty and not 'default'")
+        settings = {} if settings is None else settings
+        if not isinstance(settings, dict):
+            raise ValueError("voice config voice_aliases values must be objects")
+        unknown = set(settings) - ALIAS_KEYS
+        if unknown:
+            raise ValueError(f"voice config voice_aliases entry has unknown keys {sorted(unknown)}")
+        aliases[key] = dict(settings)
+    return aliases
+
+
 def load_voice_config(path: str) -> dict:
     """Single-voice mode settings (module docstring); errors name the key, never the values."""
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -324,7 +357,7 @@ def load_voice_config(path: str) -> dict:
         if not isinstance(cfg.get(key), str) or not cfg[key].strip():
             raise ValueError(f"voice config needs a non-empty string {key!r}")
     unknown = set(cfg) - {"voice", "speaker", "language", "instructions", "max_chars", "text_map", "punctuation",
-                          "clause_max_chars", "duration_guard", "inline_tags", "refiner"}
+                          "clause_max_chars", "duration_guard", "inline_tags", "refiner", "voice_aliases"}
     if unknown:
         raise ValueError(f"voice config has unknown keys {sorted(unknown)}")
     rules = []
@@ -351,7 +384,8 @@ def load_voice_config(path: str) -> dict:
     return {"voice": cfg["voice"].strip(), "speaker": cfg["speaker"].strip().lower(),
             "language": str(cfg.get("language") or "auto").lower(), "instructions": bool(cfg.get("instructions")),
             "max_chars": max_chars, "text_map": rules, "punctuation": punct, "clause_max_chars": clause_max,
-            "duration_guard": parse_guard(cfg.get("duration_guard")), "inline_tags": tags, "refiner": refiner}
+            "duration_guard": parse_guard(cfg.get("duration_guard")), "inline_tags": tags, "refiner": refiner,
+            "voice_aliases": parse_aliases(cfg.get("voice_aliases"))}
 
 
 def map_text(text: str, rules) -> str:
@@ -807,8 +841,15 @@ class Engine:
         voice = req.get("voice")
         if isinstance(voice, dict):
             voice = voice.get("id") or voice.get("name")
-        if voice not in (None, "") and str(voice).strip() not in (cfg["voice"], "default"):
-            raise BadRequest(f"this model has one voice: {cfg['voice']!r} (or leave `voice` out)")
+        name = "" if voice is None else str(voice).strip()
+        if name not in ("", "default", cfg["voice"]):
+            aliases = cfg.get("voice_aliases") or parse_aliases(None)
+            if name.lower() not in aliases:
+                raise BadRequest(f"this model has one voice: {cfg['voice']!r} (or leave `voice` out; "
+                                 "OpenAI voice names are aliases of it)")
+            defaults = aliases[name.lower()]
+            if defaults:   # per-alias defaults (ALIAS_KEYS; none yet): the request's own values win
+                req = dict(defaults, **{k: v for k, v in req.items() if v is not None})
         instruct = (req.get("instructions") or "").strip() or None
         if instruct and not cfg["instructions"]:
             raise BadRequest("this model's voice does not take `instructions`")
@@ -1073,8 +1114,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "application/json", {"object": "list", "data": [
                 {"id": self.server.model_id, "object": "model", "owned_by": "local"}]})
         elif path == "/v1/audio/voices" and engine.single:
+            aliases = engine.single.get("voice_aliases") or parse_aliases(None)
+            extra = {k: engine.single["voice"] for k in aliases if k not in OPENAI_VOICES}
             self._send(200, "application/json", {"kind": "single", "voices": [engine.single["voice"]],
-                                                 "openai_voices": {}, "refine": {
+                                                 "openai_voices": {k: engine.single["voice"] for k in OPENAI_VOICES},
+                                                 **({"aliases": extra} if extra else {}), "refine": {
                                                      "default": engine.refiner.cfg["default"],
                                                      "breath": engine.refiner.cfg["breath"],
                                                      "methods": engine.refiner.methods}})

@@ -20,7 +20,7 @@
 `instructions`（检查点训练过指令才设 true）、可选的 `max_chars`（覆盖 `--max-chars`）和 `text_map`（`[{pattern, replace, ignore_case}]`，
 按顺序对 `input` 做正则替换，用来把名字的各种写法统一成模型学过的写法）。
 可选的 `punctuation: "prosodic"` 把书面标点换成按停顿训练的模型认识的标记（，短停顿、。长停顿，？！保留），`clause_max_chars` 在过长无标点的片段里于连词前补，。`[breath]` 这类行内标签（`[字母开头的英文/数字/_- ]`，最长 32 字符）原样保留，不会被当成括号换成停顿，分段时也不会被切开。
-请求里 `voice` 可以不填、填 `default` 或配置的音色名，其他值返回 400；`ref_audio`／`ref_text`／`ref_speaker`（克隆参数）返回 400；
+请求里 `voice` 可以不填、填 `default`、配置的音色名或别名，其他值返回 400。别名：所有 OpenAI 音色名（`alloy`、`coral` 等，大小写不限；2026-12-02 起，因为 llama-swap Playground 这类客户端总会发一个），加上可选的 `voice_aliases`（`{名字: {}}`）；别名就是这一个音色，输出与不填 `voice` 完全相同，`GET /v1/audio/voices` 的 `openai_voices` 列出映射。每个别名的值留给以后的按别名默认设置（如固定 seed、风格；现在还不接受任何键），请求里自己给的值优先。`ref_audio`／`ref_text`／`ref_speaker`（克隆参数）返回 400；
 `instructions` 在配置未开启时返回 400；`response_format`、`speed`、`seed`、`temperature`、`top_p` 照常生效。
 可选的 `inline_tags`：`keep`（默认，行内标签原样交给模型）、`drop`（先去掉标签，prosodic 模式下换成，），给没用标签训练过的检查点用——它们会把标签里的英文词读出来；或 `canonical`（保留标签，但把跟在标点或空格后面的标签挪到标点前：`好啦，[breath]晚安` → `好啦[breath]，晚安`），给用贴着文字的标签训练过的检查点用——训练时标签只出现在这个位置，标点后的标签分词不同。
 可选的 `duration_guard`（`true` 用默认值，或给出部分键）：某一段生成的音频长度和它的文字明显对不上时，用下一个 seed

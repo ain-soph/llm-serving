@@ -48,9 +48,65 @@ class SingleVoiceTests(unittest.TestCase):
             self.assertEqual((opts["voice"], opts["language"]), ("narrator", "auto"))
 
     def test_other_voice_rejected(self):
-        for voice in ("alloy", "vivian", "narrator", "Narrator one"):
+        for voice in ("bogus", "vivian", "narrator", "Narrator one", "serena"):
             with self.assertRaises(self.server.BadRequest):
                 self.engine.options({"input": "hello", "voice": voice})
+
+    def test_openai_names_are_aliases(self):
+        plain = self.engine.options({"input": "hello", "seed": 5})
+        for voice in list(self.server.OPENAI_VOICES) + ["Alloy", " CORAL ", {"id": "coral"}]:
+            opts = self.engine.options({"input": "hello", "voice": voice, "seed": 5})
+            self.assertEqual(opts, plain)                       # exactly the plain voice: same speaker, no extras
+        unseeded = self.engine.options({"input": "hello", "voice": "alloy"})
+        self.assertNotIn("seed", unseeded)                      # no seed stays random
+        self.assertEqual(self.cfg["voice_aliases"], {k: {} for k in self.server.OPENAI_VOICES})
+        for key in ("ref_audio", "ref_text"):                   # an alias does not open cloning
+            with self.assertRaises(self.server.BadRequest):
+                self.engine.options({"input": "hello", "voice": "alloy", key: "x"})
+        with self.assertRaises(self.server.BadRequest):         # nor instructions
+            self.engine.options({"input": "hello", "voice": "alloy", "instructions": "happy"})
+
+    def test_voice_aliases_config(self):
+        self.path.write_text(json.dumps({"voice": "Narrator One", "speaker": "Narrator",
+                                         "voice_aliases": {"Story": {}, "alloy": None}}))
+        cfg = self.server.load_voice_config(str(self.path))
+        self.assertEqual(set(cfg["voice_aliases"]), set(self.server.OPENAI_VOICES) | {"story"})
+        e = engine(self.server, config=cfg)
+        self.assertEqual(e.options({"input": "hi", "voice": "STORY"})["voice"], "narrator")
+        for bad in ({"x": {"seed": 1}}, {"default": {}}, {" ": {}}, ["alloy"], {"x": 1}):
+            self.path.write_text(json.dumps({"voice": "v", "speaker": "s", "voice_aliases": bad}))
+            with self.assertRaises(ValueError):
+                self.server.load_voice_config(str(self.path))
+
+    def test_alias_defaults_hook(self):
+        # per-alias defaults (none allowed in voice.json yet): request values win, absent ones take the default
+        cfg = dict(self.cfg, voice_aliases=dict(self.cfg["voice_aliases"], story={"seed": 7, "temperature": 0.5}))
+        e = engine(self.server, config=cfg)
+        self.assertEqual(e.options({"input": "hi", "voice": "story"})["seed"], 7)
+        opts = e.options({"input": "hi", "voice": "story", "seed": 9, "temperature": None})
+        self.assertEqual((opts["seed"], opts["temperature"]), (9, 0.5))
+        self.assertNotIn("seed", e.options({"input": "hi"}))
+        self.assertNotIn("seed", e.options({"input": "hi", "voice": "alloy"}))
+
+    def test_voices_endpoint(self):
+        import http.client
+        import threading
+        e = engine(self.server, config=self.cfg)
+        e.refiner, e.ready, e.sr = self.server.Refiner(self.server.parse_refiner(True), self.cfg), True, 24000
+        httpd = self.server.Server(("127.0.0.1", 0), self.server.Handler)
+        httpd.engine, httpd.model_id = e, "voice-model"
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+            c.request("GET", "/v1/audio/voices")
+            out = json.loads(c.getresponse().read())
+            c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual((out["kind"], out["voices"]), ("single", ["Narrator One"]))
+        self.assertEqual(out["openai_voices"], {k: "Narrator One" for k in self.server.OPENAI_VOICES})
+        self.assertNotIn("aliases", out)
 
     def test_clone_params_rejected(self):
         for key in ("ref_audio", "ref_text", "ref_speaker"):
@@ -565,6 +621,23 @@ class MultiVoiceUnchangedTests(unittest.TestCase):
         self.assertEqual((opts["voice"], opts["top_p"], opts["language"]), ("vivian", 0.8, "auto"))
         with self.assertRaises(server.BadRequest):
             server.Engine.options(e, {"input": "hello", "voice": "nobody"})
+
+    def test_openai_names_other_kinds(self):
+        server = load_server()
+        self.assertEqual(server.OPENAI_VOICES["coral"], "vivian")
+        e = engine(server)                                          # custom_voice: mapped onto presets
+        self.assertEqual(e.options({"input": "hi", "voice": "coral"})["voice"], "vivian")
+        with self.assertRaises(server.BadRequest):                  # "onyx" -> uncle_fu, not a speaker here
+            e.options({"input": "hi", "voice": "onyx"})
+        d = engine(server, kind="fish_drama3")                      # Drama 3: OpenAI names = model's choice
+        d.prompts = {}
+        opts = d.options({"input": "hi", "voice": "alloy"})
+        self.assertIsNone(opts["ref_audio"])
+        with self.assertRaises(server.BadRequest):
+            d.options({"input": "hi", "voice": "bogus"})
+        c = engine(server, kind="cosyvoice3")                       # CosyVoice3: OpenAI names = first voice
+        c.speakers, c.prompts = ["zh"], {"zh": ("audio", "text")}
+        self.assertEqual(c.options({"input": "hi", "voice": "alloy"})["ref_audio"], "audio")
 
 
 if __name__ == "__main__":
