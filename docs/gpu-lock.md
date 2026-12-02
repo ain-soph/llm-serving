@@ -50,18 +50,39 @@ llama-swap 配置改动。调研、下载、编译、写文件和只用 CPU 的�
   编排者确认后停掉它。
 - 把 GPU 工作集中在一个会话里（最长约 90 分钟；每 ≤20 分钟 `gpu-lock heartbeat NAME`；60 分钟没有心跳的份额会被丢弃），
   安排测试顺序以减少模型重复加载。
-- 第一个持有者进入时脚本暂停 llama-swap（其模型不属于任何人的预约），最后一个持有者离开且无人排队时恢复（不预加载）。
-  `gpu-lock release NAME` 归还份额；`gpu-lock cancel NAME` 撤销不再需要的排队票据（先停掉还在等待的 `acquire` 循环，
-  否则它会再次排队；不要手工删除 `.locks/queue` 里的文件）。需要第二个会话就重新排队。暂停会一次卸载所有模型并切断
-  仍在流式输出的回答，所以第一个持有者最多等待 120 s（`GPU_LOCK_DRAIN_S`），让来自本机之外的用户请求
-  （由 `bin/lsw-inflight` 统计）结束；等待期间 acquire/try 报告 "waiting for N user request(s)"。本机发出的请求（agent、
-  regress）不等待。`lsw-apply` 重启后 llama-swap 处于未暂停状态，会话期间用户请求会恢复，可能被你下一次重启或测试引起的
-  模型换出打断。
+- **llama-swap 怎么配合（2026-12-02 起，用户批准；设计见 `reports/gpu-lock-budget-admission.md`）**：
+  - **共享份额（MB < 池）不再暂停 llama-swap。** gpu-lock 在 llama-swap 里加载"占位模型" `gpu-reserve-<MB>`
+    （`platform/llama-swap/conf.d/gpu-reserve.yaml`，大小 1000/2000/…/64000 MB），合计 = 所有共享份额之和向上取整到
+    1000 MB 的二进制分解（例如 34000 = 32000 + 2000），并给每个占位挂一个一直不结束的请求（`bin/lsw-ballast` 的
+    hold 进程）。llama-swap 不会逐出有在途请求的模型，所以它自己的容量路由器替你守住这块内存：放得下的模型照常
+    服务，放不下的请求**排队等待**，份额释放后立即加载。占位只是约 20 MB 的 HTTP stub，不占 GPU 内存。
+  - 新的共享份额要等 llama-swap 腾出地方：它等被逐出模型的在途请求结束后才逐出（不切断回答）；
+    acquire/try 期间报告 "making room in llama-swap …"（这时 acquire 每 5 s 轮询）。超过 120 s
+    （`GPU_LOCK_DRAIN_S`）gpu-lock 自己卸载模型（按 evict_cost 最便宜的组合），只切断这些模型的请求；再过 60 s
+    还不行，或 llama-swap API 出错，回退为暂停 llama-swap，直到持有者走光（有 `--via-swap` 持有者时不暂停，继续等）。
+  - **`--via-swap`**：份额给 llama-swap 自己加载的模型用时（如 local-worker 经 llama-swap 用 Flash-Next）加这个选项，
+    gpu-lock 不为它放占位。**经 llama-swap（:8080）用模型的共享份额必须加它**：不加的话占位和你的模型抢同一块池，
+    份额较大时你的请求会排在自己的占位后面一直等到释放。份额仍按模型的 capacities 申报。
+  - **独占份额（不写 MB / `all`）照旧暂停 llama-swap**：先最多等 120 s 让来自本机之外的用户请求（`bin/lsw-inflight`
+    统计）结束，再暂停（卸载全部模型，切断仍在输出的回答）。本机发出的请求（agent、regress）不等待。最后一个持有者
+    离开时恢复（不预加载）；队首是独占请求时保持暂停。`lsw-apply` 重启后 llama-swap 处于未暂停状态，会话期间用户
+    请求会恢复，可能被你下一次重启或测试引起的模型换出打断。
+  - 释放时 gpu-lock 停掉 hold 并显式卸载多余的占位（空闲占位留在 llama-swap 里会被规划器错选，排队请求就一直等）。
+    份额变化时先加载新占位再卸载旧的；只有接近池上限、新旧合计放不下时才先卸旧的（短暂少占，通常不到 1 s）。
+  - **自愈**：每次调用 gpu-lock（包括 heartbeat、status）都检查占位，hold 死了就重挂，llama-swap 重启后 hold 自己
+    重连（约 2–4 s；重启时 Flash-Next 的预加载可能先开始，它加载完、请求结束后才会被占位逐出）。
+    `gpu-lock sync` 只做这一步；`bin/health-check`（LaunchAgent `com.local.health`）每次运行时也调用它。
+  - 内存检查（发放份额前）：暂停模式 wired ≤ 6000 + 已预约；占位模式 wired ≤ 6000 + 占位份额 + llama-swap 已加载
+    模型的 capacities 之和（`bin/lsw-capacities` 从配置读取）+ 常驻嵌入模型 3160。
+  - 不要自己 `POST /api/models/pause`：共享份额已由占位保护。有人在持有者存在时暂停了 llama-swap，gpu-lock 会把它
+    当作暂停模式，直到持有者走光才恢复。
+  - `gpu-lock release NAME` 归还份额；`gpu-lock cancel NAME` 撤销不再需要的排队票据（先停掉还在等待的 `acquire`
+    循环，否则它会再次排队；不要手工删除 `.locks/queue` 里的文件）。需要第二个会话就重新排队。
 - **每次 try/acquire 都做死锁检查**：永远无法满足的请求（持有者互相等待对方扩容，或脚本在持有一个份额的同时申请第二个、
   两者加起来放不下）以 **exit 4** 拒绝且不排队。exit 4 不要循环重试：先释放或缩小份额。只对 exit 1 重试。stderr 上的
   警告表示你的 agent 进程还持有别的份额且这次请求现在放不下：不要一边持有那个份额一边在前台等待。排队前自己确认你持有
   或等待的东西不依赖这个请求。
-- `gpu-lock status` 显示持有者及其 MB、空闲 MB 和队列。共享运行时在 benchmark 日志里记下同时持有者。
+- `gpu-lock status` 显示持有者及其 MB、空闲 MB、队列和 llama-swap 的占位。共享运行时在 benchmark 日志里记下同时持有者。
 
 ### 模板：脱离启动的长任务
 
@@ -130,9 +151,11 @@ gpu-top --json     # 一次快照的 JSON，给 agent 用；--no-swap 不问 lla
   PRI 是有效优先级，BOOST 是离下次升档的时长。托管任务也会显示片号和持锁时限。
 - JSON 中，持有者的 `estimated_release_epoch_s` 和 `estimated_remaining_s` 分别是预计释放时间和剩余秒数。
   排队任务的 `estimated_duration_s` 是申报时长。`backfill_protect_in_s` 是离回填保护生效的秒数，`0` 表示已生效。
-- llama-swap：是否暂停、已加载的模型、在途请求数（其中来自本机之外、gpu-lock 暂停前会等的有几个，规则同 `lsw-inflight`）。
+- llama-swap：是否暂停、已加载的模型（不含占位）、在途请求数（其中来自本机之外、gpu-lock 暂停前会等的有几个，规则同
+  `lsw-inflight`），以及 gpu-lock 的占位（`gpu-lock placeholders: 34000 MB [32000 2000]`；`(no hold)` = hold 进程已死，
+  `(waiting)` = hold 还在排队等 llama-swap 腾地方）或 "llama-swap paused for the holders"。
 - **系统实测**（不是记账）：`vm_stat` 的 wired、`sysctl` 的内存压力 / 可用百分比 / 压缩 / swap，以及 gpu-lock 发放份额前的
-  内存检查（wired ≤ 6000 + 已预约）此刻是否通过。
+  内存检查此刻是否通过（暂停模式 wired ≤ 6000 + 已预约；占位模式按上面的公式，capacities 读 `.locks/lsw-capacities.json`）。
 
 读状态的方式：gpu-lock 每次改状态都在 `.locks/mutex` 目录互斥锁里进行。gpu-top 不拿这个锁，而是像 seqlock 一样读：读前读后都
 没有 mutex、目录列表和各文件 mtime/大小前后一致，才算一致快照；否则隔 50 ms 重读，最多 6 次。互斥锁一直被占（第一个持有者
@@ -167,6 +190,7 @@ QUEUE (6)
 
 ## 相关规则
 
-- 规则 2：只有持有份额时才能为直接测试（在 llama-swap 之外起服务）腾内存。脚本已替你暂停 llama-swap，再暂停一次无害；
-  别人持有份额时不要自己 resume llama-swap。自测服务用 18100–18199 端口，释放份额前先停掉。
+- 规则 2：只有持有份额时才能在 llama-swap 之外起服务做直接测试。共享份额由占位模型保护（llama-swap 不会把模型加载进
+  你的份额），不要自己暂停 llama-swap；独占份额时脚本已暂停它。别人持有份额时不要自己 resume llama-swap。
+  自测服务用 18100–18199 端口，释放份额前先停掉。
 - 大内存任务用 `bin/memguard` 包一层（见 [operations.md](operations.md)）：gpu-lock 只记账，不限制实际占用。

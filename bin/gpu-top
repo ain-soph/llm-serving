@@ -12,6 +12,9 @@ What it reads (see bin/gpu-lock for the format; docs/gpu-lock.md for the rules):
   .locks/queue/T-NAME    the requested MB; T = arrival time, mtime = last poll; optional "estimate_s: SECONDS"
   .locks/turns/NAME      when NAME's turn came; .locks/forced/NAME: watchdog notices; .locks/drain-since
   bin/gpu-pool           the pool (MB), as gpu-lock computes it
+  .locks/ballast/        gpu-lock's llama-swap placeholders: slot-<MB> (hold pid), slot-<MB>.live (hold in flight),
+                         mode ("paused" while llama-swap is paused for the holders); .locks/lsw-capacities.json (model
+                         capacities cached by bin/lsw-capacities) for the memory check in placeholder mode
   llama-swap /api/events (127.0.0.1:8081, the first messages only): models not stopped, paused or not, requests in
                          flight (from outside this machine = what gpu-lock waits for, same rule as bin/lsw-inflight)
   vm_stat, sysctl        measured wired memory and memory pressure (not reservations)
@@ -24,7 +27,7 @@ for tens of seconds while it pauses llama-swap) or files keep changing for ~0.3 
 counts it (no number = the whole pool).
 Queue status mirrors gpu-lock's rules (may_take, backfill, turns, deadlock refusal) on that snapshot; it is a
 prediction for each waiter's next poll, which also needs gpu-lock's wired-memory check to pass.
-Test hooks: GPU_LOCK_DIR (as in gpu-lock), GPU_LOCK_FAKE_WIRED (MB, as in gpu-lock).
+Test hooks: GPU_LOCK_DIR, GPU_LOCK_FAKE_WIRED (MB), GPU_LOCK_SWAP_URL, GPU_LOCK_KEY_FILE (as in gpu-lock).
 """
 import argparse
 import json
@@ -40,8 +43,9 @@ from pathlib import Path
 HOME = Path.home()
 LOCKS = Path(os.environ.get("GPU_LOCK_DIR") or HOME / "llm-serving/.locks")
 GPU_POOL = HOME / "llm-serving/bin/gpu-pool"
-KEY_FILE = HOME / "llm-serving/platform/llama-swap/.api_key"
-LSW = ("127.0.0.1", 8081)
+KEY_FILE = Path(os.environ.get("GPU_LOCK_KEY_FILE") or HOME / "llm-serving/platform/llama-swap/.api_key")
+_URL = re.match(r"^http://([^:/]+):(\d+)", os.environ.get("GPU_LOCK_SWAP_URL") or "http://127.0.0.1:8081")
+LSW = (_URL[1], int(_URL[2])) if _URL else ("127.0.0.1", 8081)
 # Same values as bin/gpu-lock (tests/test_gpu_top.py checks they stay in step)
 DEFAULT_POOL = 77000
 BASE_TOL = 6000
@@ -341,7 +345,7 @@ def parse_holder(name, text, mtime, pool, now, procs):
             except PermissionError:
                 stale = False
     return {
-        "name": name, "mb": mb, "exclusive": mb >= pool,
+        "name": name, "mb": mb, "exclusive": mb >= pool, "via_swap": kv.get("ballast") == "no",
         "since": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since)) if since else None,
         "held_s": int(now - since) if since else None,
         "estimated_release_epoch_s": release,
@@ -421,8 +425,55 @@ def build(locks=LOCKS, swap=True, now=None, procs=None, clock=time.time):
         "drain_since_s": int(now - raw["drain_since"]) if raw["drain_since"] else None,
         "system": system_memory(reserved),
         "llama_swap": llama_swap() if swap else None,
+        "placeholders": placeholders(locks, procs),
     }
+    lock_allowance(snap, locks, pool)
     return snap
+
+
+PREFIX = "gpu-reserve-"
+RESIDENT_MB = 3160        # bin/gpu-pool RESIDENT_MB: the always-loaded embedding model (no capacities)
+
+
+def placeholders(locks, procs):
+    """gpu-lock's llama-swap placeholders from .locks/ballast (read-only): mode, held slots, holds in flight."""
+    d = locks / "ballast"
+    out = {"mode": "ballast", "slots": {}}
+    try:
+        if (d / "mode").read_text().strip() == "paused":
+            out["mode"] = "paused"
+    except OSError:
+        pass
+    for f in sorted(d.glob("slot-*")) if d.is_dir() else []:
+        m = re.fullmatch(r"slot-(\d+)", f.name)
+        if not m:
+            continue
+        try:
+            pid = int(f.read_text().split()[0])
+        except (OSError, ValueError, IndexError):
+            continue
+        out["slots"][int(m[1])] = {"pid": pid, "alive": alive(pid, procs), "live": (d / f"slot-{m[1]}.live").exists()}
+    out["held_mb"] = sum(k for k, v in out["slots"].items() if v["alive"])
+    return out
+
+
+def lock_allowance(snap, locks, pool):
+    """gpu-lock's memory check as phys_ok computes it: paused mode BASE_TOL + reserved; placeholder mode BASE_TOL +
+    placeholder shares + capacities of the other loaded llama-swap models (+ resident embedding)."""
+    sy, sw, ph = snap["system"], snap["llama_swap"], snap["placeholders"]
+    if ph["mode"] == "paused" or not sw or not sw.get("reachable") or sw.get("paused"):
+        return
+    try:
+        caps = json.loads((locks / "lsw-capacities.json").read_text())["models"]
+    except (OSError, ValueError, KeyError):
+        return
+    shares = sum(h["mb"] for h in snap["holders"] if not h["stale"] and not h["exclusive"] and not h["via_swap"])
+    others = [m["id"] for m in sw.get("models", []) if not str(m["id"]).startswith(PREFIX)]
+    other_cap = sum((caps.get(m) or {}).get("gpu") or 0 for m in others)
+    resident = any((caps.get(m) or {}).get("gpu") is None for m in others)
+    allowance = BASE_TOL + shares + other_cap + (RESIDENT_MB if resident else 0)
+    sy.update(lock_wired_allowance_mb=allowance, lock_allowance_rule="placeholders",
+              lock_memory_check_ok=sy["wired_mb"] <= allowance if sy.get("wired_mb") is not None else None)
 
 
 # ---------------------------------------------------------------- measured memory (not reservations)
@@ -577,12 +628,18 @@ def render(snap, width=100):
         if not sw.get("reachable"):
             L.append((f"llama-swap: unreachable ({sw.get('error')})", "dim"))
         else:
-            models = ", ".join(f"{m['id']}" + ("" if m["state"] == "ready" else f" ({m['state']})")
-                               for m in sw.get("models", [])) or "none"
             inf = sw.get("inflight", [])
             remote = sum(r["remote"] for r in inf)
             paused = {True: "PAUSED", False: "running"}.get(sw.get("paused"), "?")
+            ph = snap.get("placeholders") or {"slots": {}, "held_mb": 0, "mode": "ballast"}
+            models = ", ".join(f"{m['id']}" + ("" if m["state"] == "ready" else f" ({m['state']})")
+                               for m in sw.get("models", []) if not str(m["id"]).startswith(PREFIX)) or "none"
             L.append((f"llama-swap: {paused}   loaded: {models}   in flight: {len(inf)} ({remote} from outside)", ""))
+            if ph["slots"] or ph["mode"] == "paused":
+                slots = " ".join(f"{k}" + ("" if v["alive"] and v["live"] else " (no hold)" if not v["alive"]
+                                           else " (waiting)") for k, v in sorted(ph["slots"].items(), reverse=True))
+                L.append((f"gpu-lock placeholders: {ph['held_mb']} MB [{slots}]" if ph["mode"] != "paused"
+                          else "gpu-lock mode: llama-swap paused for the holders", ""))
             for r in inf[:5]:
                 L.append((f"    {r['model']} {r['path']}  {fmt_dur(r['elapsed_s'])}  from "
                           f"{'outside' if r['remote'] else 'this machine'}", "dim"))
@@ -599,7 +656,8 @@ def render(snap, width=100):
                   + (f"; compressed {gb(sy['compressed_mb'])}" if sy.get("compressed_mb") is not None else "")
                   + (f"; swap used {gb(sy['swap_used_mb'])}" if sy.get("swap_used_mb") is not None else ""),
                   "" if sy.get("pressure") in (None, "normal") else "warn"))
-        L.append((f"gpu-lock memory check (wired <= {BASE_TOL} + reserved = {sy['lock_wired_allowance_mb']} MB): "
+        rule = "placeholder shares + loaded models" if sy.get("lock_allowance_rule") else "reserved"
+        L.append((f"gpu-lock memory check (wired <= {BASE_TOL} + {rule} = {sy['lock_wired_allowance_mb']} MB): "
                   + ("ok" if chk else "FAILS: wired memory no reservation explains; new shares wait"),
                   "" if chk else "warn"))
     for n, why in snap["forced"].items():

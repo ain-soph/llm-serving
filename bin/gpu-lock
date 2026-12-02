@@ -8,7 +8,9 @@
 #   gpu-lock try NAME [MB]      join/keep your place in the queue; take a share only if MB fits now
 #   gpu-lock heartbeat NAME     refresh your share during long sessions (stale after 60 min without one)
 #   gpu-lock release NAME       give your share back
-#   gpu-lock status             show holders, reserved/free MB and the queue
+#   gpu-lock status             show holders, reserved/free MB, the queue and llama-swap's placeholders
+#   gpu-lock sync               repair the llama-swap placeholders of the shared reservations (also done by every call)
+#   --via-swap (acquire/try)    the share is for models llama-swap serves (e.g. local-worker): no placeholder for it
 #   gpu-lock run NAME [MB] [--lease-min N] [--slices N] -- COMMAND
 #     supervise one process group per slice and yield to waiting work between slices
 #   Add --eta-min MINUTES to acquire/try to publish an estimated GPU session length, or to heartbeat
@@ -33,8 +35,19 @@
 #     the two together exceed POOL (the script waits for itself).
 #   A request from the same agent process as another holder that does not fit now only gets a warning on stderr.
 # Each share records the caller's shell chain and agent process (holders/NAME, lines 2-3) for these checks.
-# llama-swap is paused when the first holder comes in (its models are not part of any reservation) and resumed,
-# with nothing preloaded, when the last holder leaves and nobody is queued.
+#
+# llama-swap (2026-12-02, reports/gpu-lock-budget-admission.md):
+#   - shared shares (MB < pool) do NOT pause llama-swap. gpu-lock loads placeholder models gpu-reserve-<MB>
+#     (conf.d/gpu-reserve.yaml, bin/lsw-ballast) adding up to the shared reservations, rounded up to 1000 MB, and keeps a
+#     request open on each, so llama-swap's own capacity router keeps that room free: models that fit beside the
+#     reservations keep serving, requests that do not fit queue until the placeholders go. A new share waits until
+#     llama-swap has made room (it waits for requests on the models it evicts); after GPU_LOCK_DRAIN_S (120 s) gpu-lock
+#     unloads models itself, cheapest evict_cost first, and 60 s later (or when the llama-swap API fails) it falls back
+#     to pausing llama-swap until the holders have left. Release kills the hold and unloads the placeholder.
+#     --via-swap: the share is for models served by llama-swap itself (local-worker): no placeholder for it.
+#   - exclusive shares (no MB / all) pause llama-swap as before; it is resumed, with nothing preloaded, when the last
+#     holder leaves, unless the next queued request is exclusive.
+#   - every call repairs the placeholders (dead hold, llama-swap restart); `gpu-lock sync` does only that.
 set -u
 DIR=${GPU_LOCK_DIR:-$HOME/llm-serving/.locks}   # override only for tests
 HOLDERS=$DIR/holders
@@ -44,6 +57,12 @@ GRANTS=$DIR/grant-seq     # successful new grants, used to yield a turn between 
 LEGACY=$DIR/gpu.lock      # the old single-holder lock: kept as a "busy" sentinel for old copies of this script
 POOL=$($HOME/llm-serving/bin/gpu-pool 2>/dev/null)   # MB, the llama-swap capacity pool: iogpu.wired_limit_mb minus the
 [[ $POOL == <-> ]] || POOL=77000                     # system baseline and the always-loaded models (bin/gpu-pool)
+[[ ${GPU_LOCK_POOL:-} == <-> ]] && POOL=$GPU_LOCK_POOL   # tests only
+RESIDENT_MB=$(sed -n 's/^RESIDENT_MB=\([0-9]*\).*/\1/p' $HOME/llm-serving/bin/gpu-pool 2>/dev/null)
+[[ $RESIDENT_MB == <-> ]] || RESIDENT_MB=3160        # wired by the always-loaded embedding model (no capacities)
+HERE=${0:A:h}
+BALLAST=$DIR/ballast      # lsw-ballast state (slot-<MB> = hold pid) and mode (= "paused" while llama-swap is paused for holders)
+SWAP_URL=${GPU_LOCK_SWAP_URL:-http://127.0.0.1:8081}   # llama-swap itself (tests point it at a scratch instance)
 BASE_TOL=6000             # MB: a grant also needs (wired now) <= BASE_TOL + MB reserved by current holders, i.e. no wired
                           # memory beyond the system baseline (~2.5-4.5 GB) that no reservation explains (e.g. servers of
                           # a share the watchdog force-released, or a test server started without the lock)
@@ -54,8 +73,8 @@ PRIORITY_AGE=1800
 MAX_LEASE=3600
 TURN_MAX=300              # a waiter whose turn has come (it fits, nobody ahead) and that does not take it within
                           # this many seconds stops holding the room: the next ones may go first (user rule)
-KEY_FILE=$HOME/llm-serving/platform/llama-swap/.api_key
-cmd=${1:-status}; name=${2:-}; want=all; explicit=
+KEY_FILE=${GPU_LOCK_KEY_FILE:-$HOME/llm-serving/platform/llama-swap/.api_key}
+cmd=${1:-status}; name=${2:-}; want=all; explicit=; via_swap=
 estimate_s=; ticket_estimate_s=; wait_reason=
 priority=; run_token=${GPU_LOCK_RUN_TOKEN:-}; run_pid=${GPU_LOCK_RUN_PID:-}
 slice=${GPU_LOCK_RUN_SLICE:-}; slices=${GPU_LOCK_RUN_SLICES:-}; lease_s=${GPU_LOCK_RUN_LEASE_S:-}
@@ -255,7 +274,7 @@ queue_order() {
 }
 
 join_queue() {  # keeps the original arrival time (in the name); refreshes the poll time and the requested MB
-  local t tmp=$QUEUE/.$1.tmp eta=$estimate_s base=$priority mark=${3:-} order= age= stamp
+  local t tmp=$QUEUE/.$1.tmp eta=$estimate_s base=$priority mark=${3:-} order= age= stamp room=
   t=$(ticket_of $1)
   if [[ -z $t ]]; then
     stamp=$(date '+%s %N')
@@ -267,6 +286,7 @@ join_queue() {  # keeps the original arrival time (in the name); refreshes the p
     [[ -n $mark ]] || mark=$(field "$t" yield_after)
     age=$(field "$t" age_since)
     order=$(field "$t" order_ns)
+    room=$(field "$t" making_room_since)
   fi
   ticket_estimate_s=
   [[ $eta == <1-59999940> ]] && ticket_estimate_s=$eta
@@ -277,6 +297,8 @@ join_queue() {  # keeps the original arrival time (in the name); refreshes the p
     if [[ $order == <-> ]]; then echo "order_ns: $order"; fi
     if [[ $age == <-> ]]; then echo "age_since: $age"; fi
     if [[ $mark == <-> ]]; then echo "yield_after: $mark"; fi
+    echo "ballast: $(ballast_flag)"
+    if [[ $room == <-> ]]; then echo "making_room_since: $room"; fi
     if [[ -n $run_token ]]; then
       printf 'run_token: %s\nrun_pid: %s\nslice: %s\nslices: %s\nlease_s: %s\n' "$run_token" "$run_pid" "$slice" "$slices" "$lease_s"
     fi
@@ -353,14 +375,74 @@ may_take() {
 }
 
 key() { <$KEY_FILE; }
+# ---- llama-swap side of a grant
+# Exclusive requests (MB = pool) pause llama-swap; shared ones get placeholders in it (see the header). phys_ok then
+# checks that no wired memory is unexplained by the baseline, the reservations and the models llama-swap has loaded.
+PAUSED=0; MAKING_ROOM=0
+noswap() { [[ -n ${GPU_LOCK_NOSWAP:-} ]]; }
+ballast_flag() { [[ -n $via_swap ]] && echo no || echo yes; }
+paused_mode() { [[ -f $BALLAST/mode && $(<$BALLAST/mode) == paused ]]; }
+set_paused_mode() { mkdir -p $BALLAST && echo paused > $BALLAST/mode; }
+clear_paused_mode() { rm -f $BALLAST/mode; }
+via_swap_holders() { local t; for t in $HOLDERS/*(N); do [[ $(field $t ballast) == no ]] && echo -n "${t:t} "; done; }
+ballast_mb_of() {   # FILE: the MB this holder/ticket keeps in placeholders (0 for exclusive and --via-swap)
+  local mb=$(mb_of $1)
+  (( mb >= POOL )) || [[ $(field $1 ballast) == no ]] && { echo 0; return; }
+  echo $mb
+}
+ballast_held_mb() { local s=0 t; for t in $HOLDERS/*(N); do (( s += $(ballast_mb_of $t) )); done; echo $s; }
+# Placeholders wanted now: the shares of holders plus requests being admitted (making_room_since, polled in the last
+# 120 s; a holder growing counts its growth only).
+ballast_target() {
+  local s=$(ballast_held_mb) t n mb cur stamp=$(now)
+  for t in $QUEUE/*(N); do
+    [[ $(field $t making_room_since) == <-> ]] && (( stamp - $(mtime $t) <= 120 )) || continue
+    n=${${t:t}#*-}; mb=$(ballast_mb_of $t)
+    cur=0; [[ -e $HOLDERS/$n ]] && cur=$(ballast_mb_of $HOLDERS/$n)
+    (( mb > cur )) && (( s += mb - cur ))
+  done
+  (( s > POOL )) && s=$POOL
+  echo $s
+}
+# bsync TARGET [WAIT_S]: move the placeholders to TARGET MB (bin/lsw-ballast) and read llama-swap's state into b_*
+# (b_ok b_ready b_paused b_other_cap b_resident b_held b_ready_mb b_want b_actions b_error b_models b_slots b_unloaded).
+bsync() {
+  b_ok=0 b_ready=0 b_paused=-1 b_other_cap=0 b_resident=0 b_held=0 b_ready_mb=0 b_want=0 b_actions= b_error= b_models= b_slots= b_unloaded=
+  if noswap; then b_ok=1 b_ready=1 b_paused=0; return 0; fi
+  local out helper=$HERE/lsw-ballast
+  [[ -x $helper ]] || helper=$HOME/llm-serving/bin/lsw-ballast
+  out=$(GPU_LOCK_DIR=$DIR GPU_LOCK_SWAP_URL=$SWAP_URL GPU_LOCK_KEY_FILE=$KEY_FILE $helper ${3:-sync} --target $1 \
+        --wait ${2:-0} --pool $POOL --sh 2>&1)
+  if [[ $out == b_ok=* ]]; then eval "$out"; else b_error="lsw-ballast: ${out[1,300]}"; fi
+  (( b_ok ))
+}
+# ballast_repair: on every call, keep the placeholders at what the shares need (restart a dead hold, reload after a
+# llama-swap restart, drop the room of shares that are gone). A pause by someone else while shares are held is kept
+# (paused mode) until they have left, as before.
+ballast_repair() {
+  noswap && return 0
+  local target=0
+  paused_mode || target=$(ballast_target)
+  if ! bsync $target 0; then echo "WARNING: could not sync the gpu-lock placeholders in llama-swap: $b_error" >&2; return 1; fi
+  if (( b_paused == 1 )) && ! paused_mode && (( $(nholders) )); then
+    set_paused_mode; bsync 0 0
+    echo "llama-swap was paused under the holders: keeping it paused until they leave" >&2
+  fi
+  [[ -n $b_actions ]] && echo "gpu-lock placeholders: $b_actions (now $b_held MB held)" >&2
+  return 0
+}
+swap_line() {   # one status line about llama-swap from the last bsync
+  if noswap; then echo "llama-swap: (test) not asked"; return; fi
+  if (( ! b_ok )); then echo "llama-swap: state unknown ($b_error)"; return; fi
+  if paused_mode; then echo "llama-swap: paused for the holders$( (( b_paused == 0 )) && echo ' (resumed by a holder)')"; return; fi
+  echo "llama-swap: $( (( b_paused == 1 )) && echo 'PAUSED, ')placeholders $b_held MB held${b_slots:+ [$b_slots]}; other models ${b_other_cap} MB${b_models:+ [$b_models]}"
+}
+
 wired_mb() { [[ -n ${GPU_LOCK_FAKE_WIRED:-} ]] && { echo $GPU_LOCK_FAKE_WIRED; return; }
   vm_stat | awk '/Pages wired down/ {gsub(/\./,"",$4); print int($4*16384/1048576)}'; }
-# phys_ok: 0 if no wired memory is unexplained by the baseline and the current reservations. The first holder pauses
-# llama-swap first (its models are no one's reservation) and gives the unload up to 20 s.
-PAUSED=0
 # A pause unloads every model at once and cuts off answers still streaming (2026-11-18 02:07: a user's chat ended in
-# "I/O operation on closed file."). So the first holder waits, up to GPU_LOCK_DRAIN_S (default 120 s, counted from the
-# first time it saw them), for requests from outside this machine (the Mac mini's users) to finish. It returns 1
+# "I/O operation on closed file."). So before pausing, gpu-lock waits, up to GPU_LOCK_DRAIN_S (default 120 s, counted
+# from the first time it saw them), for requests from outside this machine (the Mac mini's users) to finish. It returns 1
 # meanwhile like any other wait, so acquire keeps polling and try says "still waiting".
 DRAIN_S=${GPU_LOCK_DRAIN_S:-120}
 users_done() {
@@ -378,27 +460,96 @@ users_done() {
   echo "waiting for $n user request(s) on llama-swap to finish before pausing it ($(( now - since )) of ${DRAIN_S} s)"
   return 1
 }
-phys_ok() {
-  local w i limit=$(( BASE_TOL + $(used) ))
-  if (( $(nholders) == 0 )); then
-    users_done || return 1
-    swap_pause; PAUSED=1
-    for i in $(seq 1 10); do (( $(wired_mb) <= limit )) && return 0; sleep 2; done
-  fi
+wired_check() {   # LIMIT WHAT [SETTLE]: 0 if wired <= LIMIT (with SETTLE, give it up to 20 s to drop)
+  local w i
+  if [[ -n ${3:-} ]]; then for i in $(seq 1 10); do (( $(wired_mb) <= $1 )) && return 0; sleep 2; done; fi
   w=$(wired_mb)
-  (( w <= limit )) && return 0
-  echo "memory check: $w MB wired now > $limit MB (baseline allowance $BASE_TOL + $(used) MB reserved): memory outside"
-  echo "  the reservations is still wired (a force-released holder's servers? see $DIR/watchdog.log); waiting"
+  (( w <= $1 )) && return 0
+  echo "memory check: $w MB wired now > $1 MB ($2): memory outside the reservations is still wired"
+  echo "  (a force-released holder's servers? see $DIR/watchdog.log); waiting"
   return 1
+}
+# phys_ok NAME MB: 0 when llama-swap has made room for the request (placeholders or pause) and the memory check passes.
+phys_ok() {
+  if (( $2 >= POOL )); then phys_ok_paused; return; fi
+  if paused_mode; then
+    if (( $(nholders) )); then phys_ok_paused; return; fi
+    clear_paused_mode          # left over: nobody holds a share any more
+  fi
+  phys_ok_ballast "$@"
+}
+# Paused mode (exclusive shares; fallback): the first holder drains outside users' requests and pauses llama-swap,
+# which then holds nothing; wired must stay <= BASE_TOL + reserved. $1 = skip the drain (fallback after making room).
+phys_ok_paused() {
+  local limit=$(( BASE_TOL + $(used) ))
+  if (( $(nholders) == 0 )) || ! paused_mode; then
+    [[ -n ${1:-} ]] || users_done || return 1
+    bsync 0 0 >/dev/null 2>&1   # placeholders go (the pause unloads them anyway)
+    swap_pause; PAUSED=1; set_paused_mode
+    wired_check $limit "baseline allowance $BASE_TOL + $(used) MB reserved" settle; return
+  fi
+  wired_check $limit "baseline allowance $BASE_TOL + $(used) MB reserved"
+}
+# Placeholder mode: load the placeholders for the reservations including this request and wait (by returning 1, so
+# acquire keeps polling) until llama-swap has loaded them; it evicts other models once their requests have finished.
+phys_ok_ballast() {
+  local me=$1 mb=$2 t since elapsed target limit vs
+  noswap && { wired_check $(( BASE_TOL + $(used) )) "baseline allowance $BASE_TOL + $(used) MB reserved"; return; }
+  t=$(ticket_of $me)
+  since=$(field "$t" making_room_since)
+  if [[ $since != <-> ]]; then
+    since=$(now); echo "making_room_since: $since" >> $t
+  fi
+  target=$(ballast_target)
+  bsync $target 3 || { phys_fallback "llama-swap API error ($b_error)"; return; }
+  if (( b_paused == 1 )); then
+    if (( $(nholders) )); then          # paused by someone else under the holders: join them (paused mode)
+      set_paused_mode; phys_ok_paused skip; return
+    fi
+    swap_resume                         # left over (an old gpu-lock copy, a pause by hand): nobody holds a share
+    bsync $target 3 || { phys_fallback "llama-swap API error ($b_error)"; return; }
+  fi
+  elapsed=$(( $(now) - since ))
+  if (( ! b_ready && elapsed >= DRAIN_S && elapsed < DRAIN_S + 60 )); then
+    bsync $target 0 make-room || { phys_fallback "llama-swap API error ($b_error)"; return; }
+    echo "llama-swap did not make room within ${DRAIN_S} s: unloaded ${b_unloaded:-nothing} (their requests were cut off)"
+    bsync $target 5 || { phys_fallback "llama-swap API error ($b_error)"; return; }
+  fi
+  if (( ! b_ready )); then
+    if (( elapsed < DRAIN_S + 60 )); then
+      MAKING_ROOM=1
+      wait_reason="making room in llama-swap: placeholders ${b_ready_mb} of $b_want MB loaded; waiting for requests on [${b_models:-nothing}] to finish ($elapsed of ${DRAIN_S} s, then gpu-lock unloads models itself)"
+      return 1
+    fi
+    phys_fallback "llama-swap has not made room after $elapsed s"; return
+  fi
+  limit=$(( BASE_TOL + $(ballast_held_mb) + b_other_cap + (b_resident ? RESIDENT_MB : 0) ))
+  wired_check $limit "allowance $BASE_TOL + $(ballast_held_mb) MB placeholder shares + $b_other_cap MB llama-swap models$( (( b_resident )) && echo " + $RESIDENT_MB resident")" \
+    $( (( elapsed > 3 )) || [[ -n $b_actions ]] && echo settle )
+}
+clear_room() {   # NAME: a request that is not next any more stops keeping placeholders
+  local t=$(ticket_of $1)
+  [[ -n $t && -n $(field "$t" making_room_since) ]] || return 0
+  grep -v '^making_room_since: ' "$t" > $QUEUE/.$1.room && mv $QUEUE/.$1.room "$t"
+}
+phys_fallback() {   # REASON: pause llama-swap instead (paused mode until the holders have left)
+  local vs=$(via_swap_holders)
+  if [[ -n $vs ]]; then
+    MAKING_ROOM=1
+    wait_reason="$1; not pausing llama-swap while --via-swap holder(s) ${vs% } use it"
+    return 1
+  fi
+  echo "$1: falling back to pausing llama-swap until the holders have left"
+  phys_ok_paused skip
 }
 swap_pause() {
   [[ -n ${GPU_LOCK_NOSWAP:-} ]] && { echo "(test) would pause llama-swap"; return; }
-  curl -s -m 30 -X POST -H "Authorization: Bearer $(key)" http://127.0.0.1:8080/api/models/pause >/dev/null \
-    && echo "llama-swap paused (first holder)" || echo "WARNING: could not pause llama-swap"
+  curl -s -m 30 -X POST -H "Authorization: Bearer $(key)" $SWAP_URL/api/models/pause >/dev/null \
+    && echo "llama-swap paused" || echo "WARNING: could not pause llama-swap"
 }
 swap_resume() {
   [[ -n ${GPU_LOCK_NOSWAP:-} ]] && { echo "(test) would resume llama-swap"; return; }
-  curl -s -m 30 -X POST -H "Authorization: Bearer $(key)" http://127.0.0.1:8080/api/models/resume >/dev/null \
+  curl -s -m 30 -X POST -H "Authorization: Bearer $(key)" $SWAP_URL/api/models/resume >/dev/null \
     && echo "llama-swap resumed (no model preloaded)" \
     || echo "WARNING: could not resume llama-swap; check ~/llm-serving/platform/llama-swap/logs/server.log"
 }
@@ -417,7 +568,6 @@ update_holder() {  # NAME [new MB] [remaining seconds]; preserve the original ac
 }
 
 take() {  # take NAME MB: 0 and a share if possible
-  local first=0
   local cur duration=$estimate_s tmp=$HOLDERS/.$1.tmp stamp seq base
   wait_reason=
   if [[ -e $HOLDERS/$1 ]]; then
@@ -426,10 +576,11 @@ take() {  # take NAME MB: 0 and a share if possible
     # (growing queues like a new request, keeping the current share meanwhile; exit 1 until it is granted)
     if [[ -n $explicit ]] && (( $2 != cur )); then
       if (( $2 > cur )); then
+        [[ $(field $HOLDERS/$1 ballast) == no ]] && via_swap=1 || via_swap=   # a share keeps its kind
         deadlock_check $1 $2
         join_queue $1 $2
-        may_take $1 || { echo "cannot grow $1 from $cur to $2 MB yet: free $(( POOL - $(used) )) MB; queued, you keep $cur MB meanwhile"; return 1; }
-        phys_ok || return 1
+        may_take $1 || { clear_room $1; echo "cannot grow $1 from $cur to $2 MB yet: free $(( POOL - $(used) )) MB; queued, you keep $cur MB meanwhile"; return 1; }
+        phys_ok $1 $2 || return 1
         duration=$ticket_estimate_s
       fi
       update_holder "$1" "$2" "$duration"
@@ -442,9 +593,8 @@ take() {  # take NAME MB: 0 and a share if possible
   deadlock_check $1 $2
   join_queue $1 $2
   rm -f $TURNS/$1                                       # polling shows it is here: its turn clock restarts
-  may_take $1 || return 1
-  (( $(nholders) == 0 )) && first=1
-  phys_ok || return 1
+  may_take $1 || { clear_room $1; return 1; }
+  phys_ok $1 $2 || return 1
   stamp=$(now)
   seq=$(grant_seq)
   base=$(field "$(ticket_of "$1")" priority)
@@ -453,6 +603,7 @@ take() {  # take NAME MB: 0 and a share if possible
     printf '%s\nchain: %s\nagent: %s\n' "$2 since $(date '+%F %T')" "${CHAIN[*]}" "$AGENT"
     if [[ -n $ticket_estimate_s ]]; then estimated_release "$ticket_estimate_s"; fi
     printf 'priority: %s\n' "${base:-normal}"
+    printf 'ballast: %s\n' "$(ballast_flag)"
     if [[ -n $run_token ]]; then
       printf 'run_token: %s\nrun_pid: %s\nslice: %s\nslices: %s\nlease_deadline: %s\n' \
         "$run_token" "$run_pid" "$slice" "$slices" "$(( stamp + lease_s ))"
@@ -462,8 +613,7 @@ take() {  # take NAME MB: 0 and a share if possible
   printf '%s\n' "$(( seq + 1 ))" > "$DIR/.grant-seq.tmp" && mv "$DIR/.grant-seq.tmp" "$GRANTS" ||
     echo "could not record successful GPU grant" >&2
   rm -f $(ticket_of $1)
-  echo "gpu share acquired by $1: $2 MB (reserved $(used) of $POOL MB)"
-  (( first && ! PAUSED )) && swap_pause
+  echo "gpu share acquired by $1: $2 MB (reserved $(used) of $POOL MB)$( (( $2 < POOL )) && { [[ -n $via_swap ]] && echo "; --via-swap: no placeholder, llama-swap serves its models" || echo "; llama-swap keeps $b_held MB of placeholders"; })"
   return 0
 }
 
@@ -504,6 +654,7 @@ parse_request() {
       --priority)
         if [[ ${2:-} != (low|normal|high) ]]; then echo "use --priority low|normal|high" >&2; exit 2; fi
         priority=$2 ;;
+      --via-swap) via_swap=1; shift; continue ;;
       *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift 2
@@ -522,13 +673,28 @@ release_holder() {
     join_queue "$name" "$want" "$(grant_seq)"
   fi
   rm -f "$HOLDERS/$name" || exit 3
-  if (( $(nholders) > 0 )); then
-    echo "gpu share released by $name; still held by: $(holder_list)(llama-swap left paused)"
-  elif [[ -n "$(queue_list)" ]]; then
-    echo "gpu share released by $name; queue: $(queue_list)(llama-swap left as is)"
-  else
+  local head
+  if paused_mode; then
+    if (( $(nholders) > 0 )); then
+      echo "gpu share released by $name; still held by: $(holder_list)(llama-swap left paused)"; return
+    fi
+    head=${${(f)"$(queue_order "$(now)" "$(grant_seq)")"}[1]:-}
+    if [[ -n $head ]] && (( $(mb_of $QUEUE/$head) >= POOL )); then
+      echo "gpu share released by $name; llama-swap left paused for the exclusive request ${head#*-}"; return
+    fi
+    clear_paused_mode
+    bsync $(ballast_target) 0 >/dev/null 2>&1
     swap_resume
-    echo "gpu share released by $name; no holders, queue empty"
+    echo "gpu share released by $name; no holders${head:+, queue: $(queue_list)}"; return
+  fi
+  # kill the holds and unload the placeholders that are no longer needed (an idle placeholder could stay loaded and
+  # be picked over another one by llama-swap's planner: reports/gpu-lock-budget-admission.md T2/T2b)
+  bsync $(ballast_target) 0 || echo "WARNING: could not update the placeholders in llama-swap: $b_error (next gpu-lock call retries)"
+  if (( b_paused == 1 && $(nholders) == 0 )); then swap_resume; fi
+  if (( $(nholders) > 0 )); then
+    echo "gpu share released by $name; still held by: $(holder_list)(placeholders now $b_held MB)"
+  else
+    echo "gpu share released by $name; no holders${$(queue_list):+, queue: $(queue_list)}; placeholders now $b_held MB"
   fi
 }
 
@@ -536,22 +702,25 @@ release_holder() {
 case $cmd in
   try)
     need 1; parse_request "${@:3}"
-    lock_state; migrate; sentinel; prune; check_owner
-    take $name $want && exit 0
+    lock_state; migrate; sentinel; prune; check_owner; ballast_repair
+    take $name $want && { ballast_repair; exit 0; }
     busy_msg $name $want; exit 1 ;;
   acquire)
     need 1; parse_request "${@:3}"
-    for i in $(seq 1 18); do
-      lock_state; migrate; sentinel; prune; check_owner
-      take $name $want && exit 0
+    started=$(now)
+    while true; do
+      lock_state; migrate; sentinel; prune; check_owner; ballast_repair
+      MAKING_ROOM=0
+      take $name $want && { ballast_repair; exit 0; }
       echo -n "$(date '+%H:%M:%S') "; busy_msg $name $want
       unlock_state; trap - EXIT
-      sleep 30
+      (( $(now) - started >= 530 )) && break
+      (( MAKING_ROOM )) && sleep 5 || sleep 30        # poll faster while llama-swap makes room
     done
     echo "still waiting (your place in the queue is kept for 15 min): call try/acquire again"; exit 1 ;;
   heartbeat)
     need; parse_estimate "${@:3}"
-    lock_state; migrate; sentinel; check_owner
+    lock_state; migrate; sentinel; check_owner; ballast_repair
     [[ -e $HOLDERS/$name ]] || { echo "not a holder: $name (holders: $(holder_list))"; exit 1; }
     if [[ -n $estimate_s ]]; then
       update_holder "$name" "" "$estimate_s"
@@ -577,14 +746,20 @@ case $cmd in
     need
     lock_state; migrate; sentinel; check_owner
     t=$(ticket_of $name)
-    [[ -n $t ]] || { echo "not queued: $name (queue: $(queue_list))"; exit 1; }
-    rm -f $t; echo "queue ticket removed: $name" ;;
-  status)
+    [[ -n $t ]] || { echo "not queued: $name (queue: $(queue_list))"; ballast_repair; exit 1; }
+    rm -f $t; echo "queue ticket removed: $name"; ballast_repair ;;
+  sync)
+    # repair the placeholders only (dead hold, llama-swap restart, leftovers); run by bin/health-check too
     lock_state; migrate; sentinel; prune
+    ballast_repair; rc=$?
+    swap_line; exit $rc ;;
+  status)
+    lock_state; migrate; sentinel; prune; ballast_repair
     if (( $(nholders) == 0 )); then echo "free (0 of $POOL MB reserved)"; else
       echo "reserved $(used) of $POOL MB; holders:"
-      for t in $HOLDERS/*(N); do echo "  ${t:t}: $(mb_of $t) MB, $(sed -n '1s/^[0-9]* //p' $t), agent $(agent_of $t || true) (idle $(( $(now) - $(mtime $t) ))s)"; done
+      for t in $HOLDERS/*(N); do echo "  ${t:t}: $(mb_of $t) MB$([[ $(field $t ballast) == no ]] && echo ' (via llama-swap)'), $(sed -n '1s/^[0-9]* //p' $t), agent $(agent_of $t || true) (idle $(( $(now) - $(mtime $t) ))s)"; done
     fi
-    echo -n "queue:"; for t in ${(f)"$(queue_order "$(now)" "$(grant_seq)")"}; do echo -n " ${t#*-}=$(mb_of "$QUEUE/$t")MB(waiting $(( $(now) - ${t%%-*} ))s)"; done; echo ;;
-  *) echo "usage: gpu-lock run NAME [MB|all] [options] -- COMMAND | try|acquire NAME [MB|all] [--priority LEVEL] [--eta-min MINUTES] | heartbeat NAME [--eta-min MINUTES] | release|cancel NAME | status"; exit 2 ;;
+    echo -n "queue:"; for t in ${(f)"$(queue_order "$(now)" "$(grant_seq)")"}; do echo -n " ${t#*-}=$(mb_of "$QUEUE/$t")MB(waiting $(( $(now) - ${t%%-*} ))s)"; done; echo
+    swap_line ;;
+  *) echo "usage: gpu-lock run NAME [MB|all] [options] -- COMMAND | try|acquire NAME [MB|all] [--via-swap] [--priority LEVEL] [--eta-min MINUTES] | heartbeat NAME [--eta-min MINUTES] | release|cancel NAME | status | sync"; exit 2 ;;
 esac

@@ -15,7 +15,10 @@ bin/gpu-pool
 bin/gpu-top
 bin/health-check
 bin/lsw-apply
+bin/lsw-ballast
+bin/lsw-capacities
 bin/lsw-inflight
+bin/lsw-reserve-stub
 bin/memguard
 bin/model-archive
 bin/regress

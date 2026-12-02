@@ -1,0 +1,120 @@
+# gpu-lock reservation placeholders ("ballast", 2026-12-02; design reports/gpu-lock-budget-admission.md).
+# A shared gpu-lock reservation of R MB no longer pauses llama-swap: bin/gpu-lock loads the placeholders whose sizes add
+# up to ceil(R/1000) x 1000 (binary decomposition of 1000..64000) and keeps one GET /upstream/gpu-reserve-<MB>/hold
+# request open on each. A placeholder with a request in flight is never evicted, so llama-swap's own capacity router
+# keeps that room free and counts everything else as usual: models that fit next to the reservation keep serving,
+# requests that do not fit queue until gpu-lock releases the placeholders. Exclusive holders still pause llama-swap.
+# The upstream is bin/lsw-reserve-stub (stdlib HTTP stub, ~20 MB RSS, no GPU memory). Unlisted; evict_cost far above
+# every real model so the planner never picks a placeholder while real models could make room; scheduler priority 100 so
+# a placeholder load is served before queued user requests. Owner: gpu-lock. Do not request these models by hand.
+models:
+  "gpu-reserve-1000":
+    name: "gpu-lock reservation 1000 MB"
+    description: "Placeholder held by bin/gpu-lock for a shared GPU reservation; not a model"
+    cmd: /usr/bin/python3 -I ${env.LLM_SERVING}/bin/lsw-reserve-stub --port ${PORT}
+    checkEndpoint: /health
+    unlisted: true
+    ttl: 0
+    concurrencyLimit: 1
+    sendLoadingState: false
+    capabilities:
+      disableAuto: true
+    capacities:
+      gpu: 1000
+    evict_cost: 1000000
+  "gpu-reserve-2000":
+    name: "gpu-lock reservation 2000 MB"
+    description: "Placeholder held by bin/gpu-lock for a shared GPU reservation; not a model"
+    cmd: /usr/bin/python3 -I ${env.LLM_SERVING}/bin/lsw-reserve-stub --port ${PORT}
+    checkEndpoint: /health
+    unlisted: true
+    ttl: 0
+    concurrencyLimit: 1
+    sendLoadingState: false
+    capabilities:
+      disableAuto: true
+    capacities:
+      gpu: 2000
+    evict_cost: 1000000
+  "gpu-reserve-4000":
+    name: "gpu-lock reservation 4000 MB"
+    description: "Placeholder held by bin/gpu-lock for a shared GPU reservation; not a model"
+    cmd: /usr/bin/python3 -I ${env.LLM_SERVING}/bin/lsw-reserve-stub --port ${PORT}
+    checkEndpoint: /health
+    unlisted: true
+    ttl: 0
+    concurrencyLimit: 1
+    sendLoadingState: false
+    capabilities:
+      disableAuto: true
+    capacities:
+      gpu: 4000
+    evict_cost: 1000000
+  "gpu-reserve-8000":
+    name: "gpu-lock reservation 8000 MB"
+    description: "Placeholder held by bin/gpu-lock for a shared GPU reservation; not a model"
+    cmd: /usr/bin/python3 -I ${env.LLM_SERVING}/bin/lsw-reserve-stub --port ${PORT}
+    checkEndpoint: /health
+    unlisted: true
+    ttl: 0
+    concurrencyLimit: 1
+    sendLoadingState: false
+    capabilities:
+      disableAuto: true
+    capacities:
+      gpu: 8000
+    evict_cost: 1000000
+  "gpu-reserve-16000":
+    name: "gpu-lock reservation 16000 MB"
+    description: "Placeholder held by bin/gpu-lock for a shared GPU reservation; not a model"
+    cmd: /usr/bin/python3 -I ${env.LLM_SERVING}/bin/lsw-reserve-stub --port ${PORT}
+    checkEndpoint: /health
+    unlisted: true
+    ttl: 0
+    concurrencyLimit: 1
+    sendLoadingState: false
+    capabilities:
+      disableAuto: true
+    capacities:
+      gpu: 16000
+    evict_cost: 1000000
+  "gpu-reserve-32000":
+    name: "gpu-lock reservation 32000 MB"
+    description: "Placeholder held by bin/gpu-lock for a shared GPU reservation; not a model"
+    cmd: /usr/bin/python3 -I ${env.LLM_SERVING}/bin/lsw-reserve-stub --port ${PORT}
+    checkEndpoint: /health
+    unlisted: true
+    ttl: 0
+    concurrencyLimit: 1
+    sendLoadingState: false
+    capabilities:
+      disableAuto: true
+    capacities:
+      gpu: 32000
+    evict_cost: 1000000
+  "gpu-reserve-64000":
+    name: "gpu-lock reservation 64000 MB"
+    description: "Placeholder held by bin/gpu-lock for a shared GPU reservation; not a model"
+    cmd: /usr/bin/python3 -I ${env.LLM_SERVING}/bin/lsw-reserve-stub --port ${PORT}
+    checkEndpoint: /health
+    unlisted: true
+    ttl: 0
+    concurrencyLimit: 1
+    sendLoadingState: false
+    capabilities:
+      disableAuto: true
+    capacities:
+      gpu: 64000
+    evict_cost: 1000000
+routing:
+  scheduler:
+    settings:
+      fifo:
+        priority:
+          "gpu-reserve-1000": 100
+          "gpu-reserve-2000": 100
+          "gpu-reserve-4000": 100
+          "gpu-reserve-8000": 100
+          "gpu-reserve-16000": 100
+          "gpu-reserve-32000": 100
+          "gpu-reserve-64000": 100

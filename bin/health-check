@@ -7,12 +7,13 @@ round: first line "OK|WARN|FAIL <time>", then one line per problem. Agents check
 
 Checks (none of them loads a model that would unload Flash-Next):
   gateway   :8080 /health, and /v1/models with the API key
-  embedding the always-loaded embeddinggemma-2 returns a vector (skipped while a gpu-lock holder has llama-swap paused)
+  embedding the always-loaded embeddinggemma-2 returns a vector (skipped while llama-swap is paused for gpu-lock holders)
   procs     llama-swap and the Caddy gateway are running
   disk      free space on the data volume (WARN < 60 GiB, FAIL < 20 GiB)
   memory    kern.memorystatus_level, the % of memory macOS considers available, best of 3 readings (WARN < 15, FAIL < 8)
   boot      a reboot since the previous round (WARN, with the newest panic report if one was written after the last round)
-  gpu-lock  a share held > 90 min, or without a heartbeat for > 30 min (WARN)
+  gpu-lock  a share held > 90 min, or without a heartbeat for > 30 min (WARN); first runs `gpu-lock sync`, which repairs
+            the llama-swap placeholders of shared reservations (a hold that died, a llama-swap restart)
 Standard library only, system Python, so it keeps working while venvs change.
 """
 import datetime
@@ -31,6 +32,8 @@ LOG_DIR = ROOT / "logs" / "health"
 STATE = LOG_DIR / "state.json"
 KEY_FILE = ROOT / "platform" / "llama-swap" / ".api_key"
 HOLDERS = ROOT / ".locks" / "holders"
+BALLAST_MODE = ROOT / ".locks" / "ballast" / "mode"
+GPU_LOCK = ROOT / "bin" / "gpu-lock"
 GATEWAY = os.environ.get("LLM_GATEWAY", "http://127.0.0.1:8080")
 KEEP_DAYS = 30
 RANK = {"OK": 0, "INFO": 0, "WARN": 1, "FAIL": 2}
@@ -85,10 +88,21 @@ def check():
         n = 0
     put("gateway_models", "OK" if code == 200 and n else "FAIL", f"http {code}, {n} models")
 
-    # embedding (llama-swap is paused while a gpu-lock holder works: requests then fail by design)
+    # gpu-lock placeholders: repair them first (2026-12-02: shared shares keep placeholder models loaded in llama-swap)
+    try:
+        r = subprocess.run([str(GPU_LOCK), "sync"], capture_output=True, text=True, timeout=120)
+        last = (r.stdout.strip().splitlines() or [""])[-1]
+        fixed = [ln for ln in r.stderr.splitlines() if ln.startswith("gpu-lock placeholders:")]
+        put("gpu_lock_sync", "OK" if r.returncode == 0 and not fixed else "WARN",
+            ("; ".join(fixed) + "; " if fixed else "") + (last or f"exit {r.returncode}"))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        put("gpu_lock_sync", "WARN", f"gpu-lock sync failed: {type(e).__name__}")
+
+    # embedding (llama-swap is paused while an exclusive gpu-lock holder works: requests then fail by design)
     held = holders()
-    if held:
-        put("embedding", "INFO", "skipped: gpu-lock held by " + ", ".join(h["name"] for h in held))
+    paused = BALLAST_MODE.exists() and BALLAST_MODE.read_text().strip() == "paused"
+    if held and paused:
+        put("embedding", "INFO", "skipped: llama-swap paused for gpu-lock holders " + ", ".join(h["name"] for h in held))
     else:
         code, body, dt = http("/v1/embeddings", {"model": "embeddinggemma-2", "input": "health check"}, key, 30)
         try:

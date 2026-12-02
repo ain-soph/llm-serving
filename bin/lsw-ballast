@@ -1,0 +1,471 @@
+#!/usr/bin/python3 -I
+"""gpu-lock's placeholder ("ballast") manager for llama-swap (2026-12-02, reports/gpu-lock-budget-admission.md).
+
+A shared gpu-lock reservation of R MB is kept free in llama-swap's capacity pool by loading the placeholder models
+gpu-reserve-<MB> (platform/llama-swap/conf.d/gpu-reserve.yaml) whose sizes add up to ceil(R/1000) x 1000 (binary
+decomposition over 1000, 2000, ..., 64000; capped at the pool), each with one GET .../hold request kept open by a
+detached `lsw-ballast hold MB` process. A placeholder with a request in flight is never evicted, so llama-swap keeps
+serving whatever fits beside the reservation and queues the rest. Only bin/gpu-lock calls this, inside its state mutex.
+
+  lsw-ballast state                      JSON: paused, running models, placeholder slots, cap of the other models
+  lsw-ballast sync --target MB [--wait S]  move the placeholders to the set for MB (0 = none), repair dead holds;
+                                         JSON as state plus "ready" (every wanted slot loaded and held)
+  lsw-ballast make-room --target MB      unload non-placeholder models, cheapest evict_cost first (then largest),
+                                         until their capacities + MB fit the pool; cuts their requests off
+  lsw-ballast hold MB                    (internal) the detached hold loop for one slot
+Options/env: --pool MB (default bin/gpu-pool), GPU_LOCK_DIR (state: $GPU_LOCK_DIR/ballast/slot-<MB> = hold pid),
+GPU_LOCK_SWAP_URL (default http://127.0.0.1:8081), GPU_LOCK_KEY_FILE, LSW_CONFIG / LSW_CONFIG_DIR (for lsw-capacities).
+Exit 0 ok, 2 llama-swap unreachable or an API call failed (gpu-lock then falls back to pausing).
+Standard library only, system Python.
+"""
+import http.client
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.environ.get("LLM_SERVING") or os.path.expanduser("~/llm-serving")
+STATE_DIR = os.path.join(os.environ.get("GPU_LOCK_DIR") or os.path.join(ROOT, ".locks"), "ballast")
+URL = urllib.parse.urlsplit(os.environ.get("GPU_LOCK_SWAP_URL") or "http://127.0.0.1:8081")
+KEY_FILE = os.environ.get("GPU_LOCK_KEY_FILE") or os.path.join(ROOT, "platform", "llama-swap", ".api_key")
+SIZES = (64000, 32000, 16000, 8000, 4000, 2000, 1000)
+UNIT = 1000
+PREFIX = "gpu-reserve-"
+CHECK_S = 2           # a hold checks this often that the llama-swap now listening has its slot loaded
+
+
+class SwapError(Exception):
+    pass
+
+
+def helper(name):
+    p = os.path.join(HERE, name)
+    return p if os.access(p, os.X_OK) else os.path.join(ROOT, "bin", name)
+
+
+def auth():
+    try:
+        with open(KEY_FILE) as fh:
+            return {"Authorization": "Bearer " + fh.read().strip()}
+    except OSError:
+        return {}
+
+
+def request(method, path, timeout=10.0):
+    conn = http.client.HTTPConnection(URL.hostname, URL.port or 80, timeout=timeout)
+    try:
+        conn.request(method, path, headers=auth())
+        resp = conn.getresponse()
+        body = resp.read()
+    except OSError as e:
+        raise SwapError(f"{method} {path}: {type(e).__name__}: {e}") from None
+    finally:
+        conn.close()
+    if resp.status >= 300:
+        raise SwapError(f"{method} {path}: http {resp.status} {body[:120]!r}")
+    return body
+
+
+def running():
+    """{model: state} of every llama-swap process that is not stopped."""
+    data = json.loads(request("GET", "/running", timeout=5))
+    return {m["model"]: m.get("state", "") for m in data.get("running") or []}
+
+
+def paused():
+    """True/False from the first pauseChanged message of /api/events; None if it cannot be read."""
+    conn = http.client.HTTPConnection(URL.hostname, URL.port or 80, timeout=3)
+    try:
+        conn.request("GET", "/api/events", headers=dict(auth(), Accept="text/event-stream"))
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            line = resp.readline()
+            if not line:
+                return None
+            if line.startswith(b"data:") and b"paused" in line:
+                try:
+                    msg = json.loads(line[5:])
+                    data = json.loads(msg["data"]) if isinstance(msg.get("data"), str) else msg.get("data")
+                    if isinstance(data, dict) and "paused" in data:
+                        return bool(data["paused"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        return None
+    finally:
+        conn.close()
+    return None
+
+
+def capacities():
+    cmd = [helper("lsw-capacities")]
+    if os.environ.get("LSW_CONFIG"):
+        cmd += ["--config", os.environ["LSW_CONFIG"]]
+    if os.environ.get("LSW_CONFIG_DIR"):
+        cmd += ["--config-dir", os.environ["LSW_CONFIG_DIR"]]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return json.loads(out.stdout)["models"]
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return None
+
+
+def default_pool():
+    try:
+        return int(subprocess.run([helper("gpu-pool")], capture_output=True, text=True, timeout=10).stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 77000
+
+
+def decompose(mb, pool):
+    """The slot sizes for a reservation of mb: binary decomposition of ceil(mb/1000), at most floor(pool/1000)."""
+    n = min(-(-max(mb, 0) // UNIT), pool // UNIT)
+    out = []
+    for size in SIZES:
+        if n * UNIT >= size:
+            out.append(size)
+            n -= size // UNIT
+    return out
+
+
+# ---- hold processes: STATE_DIR/slot-<MB> holds "pid" of `lsw-ballast hold MB`
+def slot_file(size):
+    return os.path.join(STATE_DIR, f"slot-{size}")
+
+
+def live_file(size):
+    return os.path.join(STATE_DIR, f"slot-{size}.live")
+
+
+def live(size):
+    return os.path.exists(live_file(size))
+
+
+def hold_pid(size):
+    """pid of the live hold process of this slot, else None (and a stale slot file is removed)."""
+    try:
+        with open(slot_file(size)) as fh:
+            pid = int(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    try:
+        cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    except OSError:
+        cmd = ""
+    if cmd.strip().endswith(f"lsw-ballast hold {size}"):
+        return pid
+    for f in (slot_file(size), live_file(size)):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    return None
+
+
+def held():
+    return {size: pid for size in SIZES if (pid := hold_pid(size))}
+
+
+def start_hold(size):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    env = dict(os.environ)
+    p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "hold", str(size)], env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    tmp = slot_file(size) + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write(f"{p.pid}\n")
+    os.replace(tmp, slot_file(size))
+    return p.pid
+
+
+def stop_hold(size, pid):
+    for f in (slot_file(size), live_file(size)):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return
+            time.sleep(0.05)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def unload(model):
+    request("POST", "/api/models/unload/" + urllib.parse.quote(model), timeout=15)
+
+
+def follow(resp, sock, size):
+    """Read the hold stream until it ends. After a restart the old llama-swap keeps this connection open (and may keep
+    it alive) while the new one already serves and could preload Flash-Next into the reserved room: so every CHECK_S
+    ask the llama-swap that is listening now whether this slot is loaded; two answers without it = stale, reconnect."""
+    import select
+    misses, last = 0, time.time()
+    while True:
+        readable, _, _ = select.select([sock], [], [], CHECK_S)
+        if readable and not resp.readline():
+            return
+        if time.time() - last < CHECK_S:
+            continue
+        last = time.time()
+        try:
+            state = running().get(PREFIX + str(size))
+        except (SwapError, ValueError, KeyError):
+            continue                     # no answer is not evidence
+        misses = 0 if state == "ready" else misses + 1
+        if misses >= 2:
+            return
+
+
+def hold_loop(size):
+    """Keep one GET /upstream/gpu-reserve-<size>/hold open while the slot file names this process. Reconnects at once
+    after a dropped stream and every 0.5 s while llama-swap is down (a restart preloads Flash-Next: be there first);
+    backs off up to 30 s on HTTP errors (503 while paused)."""
+    me = os.getpid()
+    path = f"/upstream/{PREFIX}{size}/hold"
+    backoff = 1.0
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+
+    def mine():
+        for _ in range(40):              # start_hold writes the file right after starting us
+            try:
+                with open(slot_file(size)) as fh:
+                    return int(fh.read().split()[0]) == me
+            except (OSError, ValueError, IndexError):
+                time.sleep(0.05)
+        return False
+
+    while mine():
+        pause = 0.5
+        try:
+            conn = http.client.HTTPConnection(URL.hostname, URL.port or 80, timeout=10)
+            conn.connect()
+            conn.sock.settimeout(None)   # a queued hold waits as long as llama-swap needs to make room
+            conn.request("GET", path, headers=auth())
+            resp = conn.getresponse()
+            if resp.status == 200:
+                open(live_file(size), "w").close()      # the hold is in flight: llama-swap will not evict the slot
+                try:
+                    follow(resp, conn.sock, size)
+                finally:
+                    try:
+                        os.remove(live_file(size))
+                    except OSError:
+                        pass
+                pause, backoff = 0.1, 1.0
+            else:
+                resp.read()
+                pause, backoff = backoff, min(backoff * 2, 30.0)
+            conn.close()
+        except OSError:
+            pass
+        time.sleep(pause)
+
+
+def snapshot(pool, caps=None, need_caps=True):
+    run = running()
+    if caps is None and need_caps:
+        caps = capacities()
+    slots = {}
+    for size in SIZES:
+        slots[size] = {"loaded": run.get(PREFIX + str(size), ""), "hold": hold_pid(size), "live": live(size)}
+    other = {m: s for m, s in run.items() if not m.startswith(PREFIX)}
+    other_cap, resident = 0, []
+    for m in other:
+        c = (caps or {}).get(m, {}).get("gpu")
+        if c is None:
+            resident.append(m)
+        else:
+            other_cap += c
+    return {"ok": True, "paused": paused(), "pool": pool, "running": run, "other_cap": other_cap,
+            "resident": sorted(resident), "caps_known": caps is not None,
+            "slots": {str(k): v for k, v in slots.items() if v["loaded"] or v["hold"]},
+            "held_mb": sum(k for k, v in slots.items() if v["hold"]),
+            "ready_mb": sum(k for k, v in slots.items() if v["hold"] and v["live"] and v["loaded"] == "ready")}
+
+
+def sync(target, pool, wait):
+    want = set(decompose(target, pool))
+    have = held()
+    log = []
+    run = running()
+    if paused():
+        # a paused llama-swap refuses every request: holds would only retry; gpu-lock resumes it or keeps it paused
+        for size, pid in have.items():
+            stop_hold(size, pid)
+            log.append(f"-{size}")
+        snap = snapshot(pool)
+        snap.update(target=target, want=sorted(want), want_mb=sum(want), ready=not want, actions=log)
+        return snap
+    add = sorted(set(want) - set(have), reverse=True)
+    drop = sorted(set(have) - set(want), reverse=True)
+    total = sum(have)
+    floor = sum(want)            # never go below the new target while dropping, if it can be helped
+    added = []
+
+    def drop_one(size):
+        nonlocal total
+        stop_hold(size, have.get(size))
+        total -= size
+        drop.remove(size)
+        if run.get(PREFIX + str(size)):
+            unload(PREFIX + str(size))
+        log.append(f"-{size}")
+
+    # 1. drops that keep at least the new target reserved
+    for size in sorted(drop):
+        if total - size >= floor:
+            drop_one(size)
+    # 2. adds that fit the pool beside what is still held (load before unload)
+    for size in list(add):
+        if total + size <= pool:
+            start_hold(size)
+            added.append(size)
+            add.remove(size)
+            total += size
+            log.append(f"+{size}")
+    # 3. let the new hold requests reach llama-swap's scheduler before anything is unloaded or anyone else asks
+    if added:
+        deadline = time.time() + 2
+        while time.time() < deadline and not all(live(s) for s in added):
+            time.sleep(0.05)
+    # 4. still missing: free old slots first (brief under-reservation near the pool limit), then add
+    while add:
+        size = add[0]
+        while total + size > pool and drop:
+            drop_one(drop[0])
+        start_hold(size)
+        added.append(size)
+        add.pop(0)
+        total += size
+        log.append(f"+{size}!")
+    for size in list(drop):
+        drop_one(size)
+    # 5. placeholders loaded without a wanted hold (killed hold, old state): unload so they stop taking room
+    for m, state in running().items():
+        if m.startswith(PREFIX) and int(m[len(PREFIX):] or 0) not in want and state in ("ready", "starting"):
+            unload(m)
+            log.append(f"unload {m}")
+    # 6. wait for the wanted slots to be loaded and held
+    deadline = time.time() + wait
+    while True:
+        run, have = running(), held()
+        ready = all(run.get(PREFIX + str(s)) == "ready" and s in have and live(s) for s in want)
+        if ready or time.time() >= deadline:
+            break
+        time.sleep(0.2)
+    snap = snapshot(pool)
+    snap.update(target=target, want=sorted(want), want_mb=sum(want), ready=ready, actions=log)
+    return snap
+
+
+def make_room(target, pool):
+    """Unload the cheapest set of non-placeholder models (llama-swap's own order: least total evict_cost, then fewest,
+    then by ID) whose capacities leave room for the placeholders of target. Cuts off their requests."""
+    caps = capacities()
+    if caps is None:
+        raise SwapError("cannot read model capacities (bin/lsw-capacities)")
+    run = running()
+    cands = sorted((m, caps[m]["gpu"], caps[m].get("evict_cost", 0)) for m in run
+                   if not m.startswith(PREFIX) and (caps.get(m) or {}).get("gpu"))
+    budget = pool - sum(decompose(target, pool))
+    load = sum(c for _, c, _ in cands)
+    need = load - budget
+    best = None
+    if need > 0:
+        if len(cands) <= 14:
+            from itertools import combinations
+            for k in range(1, len(cands) + 1):
+                for combo in combinations(cands, k):
+                    if sum(c for _, c, _ in combo) >= need:
+                        key = (sum(e for *_, e in combo), k, [m for m, *_ in combo])
+                        best = key if best is None or key < best else best
+        else:   # greedy: cheapest first, larger first at equal cost
+            best, freed = (0, 0, []), 0
+            for m, c, e in sorted(cands, key=lambda x: (x[2], -x[1], x[0])):
+                if freed >= need:
+                    break
+                best[2].append(m)
+                freed += c
+    gone = best[2] if best else []
+    for m in gone:
+        unload(m)
+    return {"ok": True, "unloaded": gone, "other_cap": load - sum(c for m, c, _ in cands if m in gone),
+            "budget": budget}
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "hold":
+        hold_loop(int(argv[1]))
+        return 0
+    cmd, target, wait, pool, sh = (argv[0] if argv else "state"), 0, 0.0, None, False
+    i = 1
+    while i < len(argv):
+        if argv[i] == "--sh":
+            sh = True; i += 1
+        elif argv[i] == "--target":
+            target = int(argv[i + 1]); i += 2
+        elif argv[i] == "--wait":
+            wait = float(argv[i + 1]); i += 2
+        elif argv[i] == "--pool":
+            pool = int(argv[i + 1]); i += 2
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    pool = pool or default_pool()
+    try:
+        if cmd == "state":
+            out = snapshot(pool)
+        elif cmd == "sync":
+            out = sync(target, pool, wait)
+        elif cmd == "make-room":
+            out = make_room(target, pool)
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except (SwapError, ValueError, KeyError) as e:
+        out = {"ok": False, "error": str(e)}
+        print(shell(out) if sh else json.dumps(out))
+        return 2
+    print(shell(out) if sh else json.dumps(out))
+    return 0
+
+
+def shell(out):
+    """--sh: b_NAME=value lines for gpu-lock (zsh eval), values quoted."""
+    import shlex
+    run = out.get("running") or {}
+    vals = {
+        "ok": int(bool(out.get("ok"))), "ready": int(bool(out.get("ready"))),
+        "paused": {True: 1, False: 0}.get(out.get("paused"), -1),
+        "other_cap": out.get("other_cap", 0), "resident": len(out.get("resident") or []),
+        "held": out.get("held_mb", 0), "ready_mb": out.get("ready_mb", 0), "want": out.get("want_mb", 0),
+        "actions": " ".join(out.get("actions") or []), "error": out.get("error", ""),
+        "unloaded": " ".join(out.get("unloaded") or []),
+        "models": " ".join(f"{m}:{st}" for m, st in sorted(run.items()) if not m.startswith(PREFIX)),
+        "slots": " ".join(f"{k}:{v['loaded'] or '-'}{'' if v['hold'] else '(no hold)'}{'' if v.get('live') or not v['hold'] else '(hold waiting)'}"
+                          for k, v in sorted((out.get("slots") or {}).items(), key=lambda kv: -int(kv[0]))),
+    }
+    return "\n".join(f"b_{k}={shlex.quote(str(v))}" for k, v in vals.items())
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

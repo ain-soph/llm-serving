@@ -43,16 +43,18 @@ worker 只能写这里）、`--timeout 90s|45m|1h`（30 s–60 min，默认 60m�
 ## 每次运行做了什么
 
 1. `gpu-lock status`：有持锁者或排队者且没有 `--wait` → 打印 `{"status":"busy",...}`，exit 75。
-2. `gpu-lock try local_worker_<pid> 70000`（Strata 入口 69500 + 余量）。gpu-lock 给第一个持锁者暂停 llama-swap
-   并等外部用户请求（最多 120 s）结束，这段总是等。拿到后若发现还有别的持锁者，则立即释放（不在别人持锁时
-   resume llama-swap，AGENTS.md 规则 2）。拿到后每 10 分钟 heartbeat。
-3. `POST /api/models/resume`，再用 `/upstream/<模型>/health` 把模型加载好（约 30–60 s）。
+2. `gpu-lock try local_worker_<pid> 70000 --via-swap`（Strata 入口 69500 + 余量）。`--via-swap` 表示这份额度给
+   llama-swap 自己加载的模型用：gpu-lock 不为它放占位模型，也不暂停 llama-swap（2026-12-02 起共享份额都不暂停）。
+   gpu-lock 报 "making room"（llama-swap 在腾地方，最多约 180 s）或 "user request" 时总是等。拿到后若发现还有别的
+   持锁者，则立即释放（AGENTS.md 规则 2）。拿到后每 10 分钟 heartbeat。
+3. `POST /api/models/resume`（只撤销别人留下的暂停，平时是空操作），再用 `/upstream/<模型>/health` 把模型加载好
+   （约 30–60 s）。
 4. 在 macOS `sandbox-exec`（`lib/sandbox.sb`）里启动 harness：出站网络只允许 `localhost:8080`（网关）和本次的
    拒绝代理端口；文件写入只允许 `--cwd`、harness 自己的配置目录、本次日志目录（含 TMPDIR）、`/dev`。环境变量
    `env -i` 清空后只给必要的；`HTTP(S)_PROXY` 指向 `lib/deny_proxy.py`，它对所有请求回 403 并记录目标，
    因此 `external_network_attempts` 能看到谁想上网（沙箱本身已在内核层拒绝）。
 5. EXIT/INT/TERM trap：杀掉 harness 进程组、停 heartbeat 和代理；uncensored 变体先卸载；`gpu-lock release`
-   （最后一个持锁者离开时 llama-swap 自动 resume）；写摘要。模型默认常驻 normal 版，normal 运行结束后它保持已加载。
+   ；写摘要。模型默认常驻 normal 版，normal 运行结束后它保持已加载。
 
 ## 两种 harness 的配置与差异
 
@@ -93,8 +95,8 @@ Strata 从上游 d35353903 起，对不带任何采样字段的请求按贪心�
 ## 限制与注意
 
 - 运行期间占 70000 MB gpu-lock：其他 agent 的 benchmark 会排队（用户已接受）。默认遇忙即退，不抢队。
-- gpu-lock 进入时会暂停 llama-swap，因此 worker 先拿锁再 resume；任何别的 agent 在 worker 运行中 pause llama-swap
-  都会让本次请求中断（harness 会报错退出，trap 照常释放锁）。
+- worker 的份额是 `--via-swap`，llama-swap 照常服务；任何别的 agent 在 worker 运行中 pause llama-swap（独占持锁者）
+  都会让本次请求中断（harness 会报错退出，trap 照常释放锁）。gpu-lock 不会在有 `--via-swap` 持锁者时回退为暂停。
 - Bash 子进程能访问 `localhost:8080`（harness 本身要用），理论上能调用网关 API；靠权限规则和任务约束，不是硬隔离。
 - 沙箱只限制写，不限制读；不要把 worker 指向含机密的目录。`--cwd` 拒绝 `~`、`~/llm-serving` 根目录及
   `platform/`、`services/`、`bin/`、`~/models`、`~/.claude`、`~/.codex`。

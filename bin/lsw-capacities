@@ -1,0 +1,61 @@
+#!/bin/zsh
+# lsw-capacities: capacities.gpu and evict_cost of every llama-swap model, as JSON on stdout:
+#   {"pool": MB, "models": {"<id>": {"gpu": MB or null, "evict_cost": N}, ...}}
+# llama-swap's API does not report capacities, so gpu-lock reads them from the config itself (config.yaml + conf.d/*.yaml,
+# ${env.NAME} macros filled from env.sh as llama-swap does). Cached in $GPU_LOCK_DIR/lsw-capacities.json until a config
+# file changes (path, size and mtime of every source).
+#   lsw-capacities [--config FILE] [--config-dir DIR]   (defaults: the live platform/llama-swap config; tests pass others)
+# Needs PyYAML: runs the repository's .venv Python.
+set -u
+ROOT=${LLM_SERVING:-$HOME/llm-serving}
+cfg=$ROOT/platform/llama-swap/config.yaml; cdir=$ROOT/platform/llama-swap/conf.d
+while (( $# )); do
+  case $1 in
+    --config) cfg=$2; shift 2 ;;
+    --config-dir) cdir=$2; shift 2 ;;
+    *) echo "usage: lsw-capacities [--config FILE] [--config-dir DIR]" >&2; exit 2 ;;
+  esac
+done
+cache=${GPU_LOCK_DIR:-$ROOT/.locks}/lsw-capacities.json
+(
+  export LLM_SERVING=$ROOT
+  source $ROOT/platform/llama-swap/env.sh >/dev/null 2>&1
+  exec $ROOT/.venv/bin/python -I - "$cfg" "$cdir" "$cache" <<'PY'
+import json, os, re, sys, tempfile
+cfg, cdir, cache = sys.argv[1:4]
+files = ([cfg] if cfg and os.path.isfile(cfg) else []) + (
+    sorted(os.path.join(cdir, f) for f in os.listdir(cdir) if f.endswith((".yaml", ".yml"))) if cdir and os.path.isdir(cdir) else [])
+sig = [[f, os.stat(f).st_size, os.stat(f).st_mtime_ns] for f in files] + [os.environ.get("LSW_GPU_POOL", "")]
+try:
+    with open(cache) as fh:
+        old = json.load(fh)
+    if old.get("signature") == sig:
+        print(json.dumps({"pool": old["pool"], "models": old["models"]}))
+        sys.exit(0)
+except (OSError, ValueError, KeyError):
+    pass
+import yaml
+env = re.compile(r"\$\{env\.([A-Za-z_][A-Za-z0-9_]*)\}")
+models, pool = {}, None
+for f in files:
+    with open(f) as fh:
+        doc = yaml.safe_load(env.sub(lambda m: os.environ.get(m.group(1), ""), fh.read())) or {}
+    for mid, mc in (doc.get("models") or {}).items():
+        mc = mc or {}
+        gpu = (mc.get("capacities") or {}).get("gpu")
+        models[str(mid)] = {"gpu": int(gpu) if gpu not in (None, "") else None, "evict_cost": int(mc.get("evict_cost") or 0)}
+    pools = (((((doc.get("routing") or {}).get("router") or {}).get("settings") or {}).get("capacity") or {}).get("pools") or {})
+    if pools.get("gpu") not in (None, ""):
+        pool = int(pools["gpu"])
+out = {"pool": pool, "models": models}
+try:
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cache), prefix=".lsw-capacities.")
+    with os.fdopen(fd, "w") as fh:
+        json.dump(dict(out, signature=sig), fh)
+    os.replace(tmp, cache)
+except OSError:
+    pass
+print(json.dumps(out))
+PY
+)

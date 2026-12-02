@@ -127,7 +127,8 @@ else
     finish 75 busy "GPU busy (holders: ${st_h:-none}; queue:${st_q:- empty}); not waiting"
   fi
   while true; do
-    out=$($GPU_LOCK try $LOCK_NAME $LOCK_MB 2>&1); rc=$?
+    # --via-swap: the share is for a model llama-swap serves, so gpu-lock keeps no placeholder for it (2026-12-02)
+    out=$($GPU_LOCK try $LOCK_NAME $LOCK_MB --via-swap 2>&1); rc=$?
     if (( rc == 0 )); then
       held=1
       others=$(holders_of | grep -vx $LOCK_NAME | tr '\n' ' ')
@@ -138,7 +139,7 @@ else
       log "other holders ($others); waiting"; sleep 30; continue
     fi
     (( rc == 4 )) && finish 75 busy "gpu-lock refused (deadlock check): $out"
-    if [[ $out == *"user request"* ]]; then      # first holder drains outside users' chats (<= 120 s): always wait
+    if [[ $out == *"user request"* || $out == *"making room"* ]]; then   # llama-swap drains users' requests (<= 180 s): always wait
       log "gpu-lock: ${out%%$'\n'*}"; sleep 10; continue
     fi
     if (( ! wait )); then
@@ -157,10 +158,11 @@ fi
 
 KEY=$(<$KEY_FILE)
 if (( ! offline )); then
-  # gpu-lock paused llama-swap for its first holder; this run is the only holder and needs llama-swap to serve.
+  # A --via-swap share does not pause llama-swap; the resume only undoes a pause left by someone else (this run is the
+  # only holder), and is a no-op otherwise.
   curl -s -m 30 -X POST -H "Authorization: Bearer $KEY" $API_URL/api/models/resume >/dev/null \
     || finish 3 model-error "could not resume llama-swap"
-  log "llama-swap resumed; loading $MODEL"
+  log "llama-swap running; loading $MODEL"
   code=$(curl -s -m 600 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" $API_URL/upstream/$MODEL/health)
   [[ $code == 200 ]] || finish 3 model-error "$MODEL did not come up (HTTP $code)"
 fi
