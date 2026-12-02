@@ -94,8 +94,42 @@ def _pad_seq_dim(tensor: torch.Tensor, pad: int, value) -> torch.Tensor:
 INLINE_TAG = re.compile(r"\[[A-Za-z][A-Za-z0-9_ -]{0,31}\]")
 
 
+def build_instruct_text(instruct: str) -> str:
+    """The instruction prompt exactly as upstream inference builds it (Qwen3TTSModel._build_instruct_text)."""
+    return f"<|im_start|>user\n{instruct}<|im_end|>\n"
+
+
+INSTRUCT_KEYS = ("input_ids", "codec_ids", "attention_mask", "codec_0_labels", "text_embedding_mask",
+                 "codec_embedding_mask", "codec_mask")
+
+
+def prepend_instruct(out: dict, instruct_ids: list, lens: list[int]) -> dict:
+    """Shift sample i right by lens[i] and put its instruction tokens in front, as upstream inference does
+    (talker_input_embeds = [text_projection(text_embedding(instruct_ids))] + the usual prefill): text channel only
+    (text mask on, codec embedding/codec mask off, no codec label), attention on. Right padding is kept (valid
+    positions stay contiguous from 0), so causal_no_mask stays valid."""
+    b = out["input_ids"].shape[0]
+    valid = [int(x) for x in out["attention_mask"].sum(1)]          # right padded: valid = [0, v_i)
+    new_t = max(v + n for v, n in zip(valid, lens))
+    for k in INSTRUCT_KEYS:
+        v = out[k]
+        n = torch.full((b, new_t) + tuple(v.shape[2:]), -100 if k == "codec_0_labels" else 0, dtype=v.dtype)
+        for i, n_ins in enumerate(lens):
+            n[i, n_ins:n_ins + valid[i]] = v[i, :valid[i]]
+        out[k] = n
+    for i, (ids, n_ins) in enumerate(zip(instruct_ids, lens)):
+        if n_ins:
+            out["input_ids"][i, :n_ins, 0] = ids[0]
+            out["text_embedding_mask"][i, :n_ins] = True
+            out["attention_mask"][i, :n_ins] = 1
+    return out
+
+
 class CodesDataset(TTSDataset):
-    """Upstream TTSDataset with fixed speaker row 3000 and sequence padding to a multiple of 32."""
+    """Upstream TTSDataset with fixed speaker row 3000 and sequence padding to a multiple of 32.
+
+    Optional row field `instruct` (CustomVoice instruction, lead 14): its tokens are prepended as at inference
+    (prepend_instruct); rows without it are laid out exactly as before."""
 
     def __init__(self, data_list, processor, config, lag_num=-1, pad_multiple=PAD_MULTIPLE, spk_row=SPK_ROW):
         super().__init__(data_list, processor, config, lag_num=lag_num)
@@ -109,7 +143,16 @@ class CodesDataset(TTSDataset):
             "text_ids": text_ids[:, :-5],
             "audio_codes": torch.tensor(item["audio_codes"], dtype=torch.long),
             "ref_mel": torch.zeros(1, 1, 128),
+            "instruct_ids": self._instruct_ids(item.get("instruct")),
+            "spk_row": int(item.get("spk_row", self.spk_row)),   # replay rows of a preset speaker (instruct arm I2)
         }
+
+    def _instruct_ids(self, instruct):
+        if instruct is None or instruct == "":
+            return None
+        if not isinstance(instruct, str):
+            raise ValueError("row field `instruct` must be a string")
+        return self._tokenize_texts(build_instruct_text(instruct))
 
     def sample_lengths(self, strip_tags: bool = False) -> list[int]:
         """Exact collated sequence length (before padding to multiple) for each dataset row.
@@ -125,13 +168,19 @@ class CodesDataset(TTSDataset):
                 tids = self._tokenize_texts(self._build_assistant_text(text))
                 tlen = int(tids.shape[1] - 5)
                 text_len_cache[text] = tlen
-            lengths.append(tlen + len(item["audio_codes"]) + 8)
+            ins = self._instruct_ids(item.get("instruct"))
+            lengths.append(tlen + len(item["audio_codes"]) + 8 + (0 if ins is None else int(ins.shape[1])))
         return lengths
 
     def collate_fn(self, batch):
         out = super().collate_fn(batch)
-        out["input_ids"][:, 6, 1] = self.spk_row
-        out["codec_embedding_mask"][:, 6] = True
+        ins = [b.get("instruct_ids") for b in batch]
+        lens = [0 if x is None else int(x.shape[1]) for x in ins]
+        if any(lens):
+            out = prepend_instruct(out, ins, lens)
+        rows, spk_pos = torch.arange(len(batch)), torch.tensor(lens, dtype=torch.long) + 6
+        out["input_ids"][rows, spk_pos, 1] = torch.tensor([b["spk_row"] for b in batch], dtype=torch.long)
+        out["codec_embedding_mask"][rows, spk_pos] = True
         seq_len = int(out["input_ids"].shape[1])
         if self.pad_multiple > 1 and seq_len % self.pad_multiple != 0:
             pad = self.pad_multiple - (seq_len % self.pad_multiple)
@@ -420,7 +469,7 @@ def compute_loss(model, batch, dev, amp_dtype=None, *, reduction: str = "mean", 
         t = base.talker
         # FIX 1 (upstream #120/#188/#384): inference always runs text embeddings through text_projection
         x = t.text_projection(t.model.text_embedding(input_ids[:, :, 0])) * text_mask
-        # Position 6 uses input_ids[:, 6, 1] == SPK_ROW and codec_emb_mask[:, 6] == True so row 3000 trains end-to-end.
+        # Position 6 (6 + instruction length) uses input_ids[:, 6, 1] == SPK_ROW and codec_emb_mask[:, 6] == True so row 3000 trains end-to-end.
         c = t.model.codec_embedding(input_ids[:, :, 1]) * codec_emb_mask
         x = x + c
         for i in range(1, 16):
@@ -537,8 +586,10 @@ def extract_merged_state_dict(model, lora: bool, dtype=torch.bfloat16) -> dict[s
         model.unmerge_adapter()
 
 
-def save_checkpoint(init_dir: Path, out_dir: Path, model, speaker_name: str, lora: bool, dtype=torch.bfloat16):
-    """Write a custom_voice checkpoint with trained row 3000 preserved and non-destructive LoRA merge."""
+def save_checkpoint(init_dir: Path, out_dir: Path, model, speaker_name: str, lora: bool, dtype=torch.bfloat16,
+                    keep_preset_speakers: bool = False):
+    """Write a custom_voice checkpoint with trained row 3000 preserved and non-destructive LoRA merge.
+    keep_preset_speakers: keep the init's spk_id / spk_is_dialect (CustomVoice presets) next to the new speaker."""
     from safetensors.torch import save_file
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -553,8 +604,15 @@ def save_checkpoint(init_dir: Path, out_dir: Path, model, speaker_name: str, lor
     cfg = json.loads((init_dir / "config.json").read_text(encoding="utf-8"))
     cfg["tts_model_type"] = "custom_voice"
     tc = cfg.setdefault("talker_config", {})
-    tc["spk_id"] = {speaker_name: SPK_ROW}
-    tc["spk_is_dialect"] = {speaker_name: False}
+    old_ids = dict(tc.get("spk_id") or {}) if keep_preset_speakers else {}
+    old_dialect = dict(tc.get("spk_is_dialect") or {}) if keep_preset_speakers else {}
+    if keep_preset_speakers and speaker_name != speaker_name.lower():
+        raise ValueError("speaker name must be lower case (upstream looks speakers up with .lower())")
+    clash = [k for k, v in old_ids.items() if v == SPK_ROW or k == speaker_name]
+    if clash:
+        raise ValueError(f"preset speaker(s) {clash} clash with {speaker_name!r} / row {SPK_ROW}")
+    tc["spk_id"] = {**old_ids, speaker_name: SPK_ROW}
+    tc["spk_is_dialect"] = {**old_dialect, speaker_name: False}
     (out_dir / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
     sd = extract_merged_state_dict(model, lora=lora, dtype=dtype)
@@ -720,6 +778,8 @@ def main(argv=None):
     ap.add_argument("--spk-embed-path", type=Path, help="1-D speaker vector (.npy/.pt/.safetensors) when speaker_encoder is None")
     ap.add_argument("--spk-init-row", type=int, help="copy existing codec_embedding row K into row 3000 when speaker_encoder is None")
     ap.add_argument("--speaker-name", default="ft_speaker")
+    ap.add_argument("--keep-preset-speakers", action="store_true",
+                    help="keep the init model's preset speakers in spk_id (CustomVoice init; instruct arms)")
     ap.add_argument("--lora-r", type=int, default=0)
     ap.add_argument("--lora-alpha", type=int, default=0)
     ap.add_argument("--save-every-epoch", action="store_true")
@@ -1053,6 +1113,7 @@ def main(argv=None):
                     trainable,
                     a.speaker_name,
                     bool(a.lora_r),
+                    keep_preset_speakers=a.keep_preset_speakers,
                 )
                 last_save_s = _now() - t0
                 ep_save_done = True

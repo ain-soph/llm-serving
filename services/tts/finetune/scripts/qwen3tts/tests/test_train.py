@@ -1087,5 +1087,108 @@ class TestQwen3TTSTrainer(unittest.TestCase):
             self.assertTrue((out_dir / "checkpoint-epoch-4" / "model.safetensors").is_file())
 
 
+
+class TestInstructPath(unittest.TestCase):
+    """Lead 14: optional per-row `instruct` prepended as upstream inference places it (prepend_instruct)."""
+
+    def setUp(self):
+        torch.manual_seed(0)
+        self.cfg = make_mock_config()
+        self.proc = MockProcessor()
+        self.codes = [[c0] + [(c0 + j) % 32 for j in range(1, 16)] for c0 in (5, 6, 7, 8)]
+
+    def ds(self, rows):
+        return train.CodesDataset(rows, self.proc, self.cfg, pad_multiple=1)
+
+    def test_build_instruct_text_matches_upstream(self):
+        from qwen_tts.inference.qwen3_tts_model import Qwen3TTSModel
+        for x in ("快一点", "用温柔的语气说"):
+            self.assertEqual(train.build_instruct_text(x), Qwen3TTSModel._build_instruct_text(None, x))
+
+    def test_empty_instruct_is_bit_identical(self):
+        a = self.ds([{"text": "hello", "audio_codes": self.codes}])
+        b = self.ds([{"text": "hello", "audio_codes": self.codes, "instruct": ""}])
+        ba, bb = a.collate_fn([a[0]]), b.collate_fn([b[0]])
+        for k in train.INSTRUCT_KEYS:
+            self.assertTrue(torch.equal(ba[k], bb[k]), k)
+
+    def test_shifted_layout_and_mixed_batch(self):
+        rows = [{"text": "hello", "audio_codes": self.codes},
+                {"text": "hello there", "audio_codes": self.codes, "instruct": "slowly"}]
+        ds = self.ds(rows)
+        plain = self.ds([dict(rows[1], instruct="")])
+        ref1 = plain.collate_fn([plain[0]])                       # row 1 without its instruction
+        ref0 = ds.collate_fn([ds[0]])                             # row 0 alone
+        out = ds.collate_fn([ds[0], ds[1]])
+        ins = ds[1]["instruct_ids"]
+        n = int(ins.shape[1])
+        t1 = int(ref1["attention_mask"][0].sum())
+        t0 = int(ref0["attention_mask"][0].sum())
+        # row 1: instruction tokens on the text channel only, then the old layout shifted by n
+        self.assertTrue(torch.equal(out["input_ids"][1, :n, 0], ins[0]))
+        self.assertTrue(bool(out["text_embedding_mask"][1, :n].all()))
+        self.assertFalse(bool(out["codec_embedding_mask"][1, :n].any()))
+        self.assertFalse(bool(out["codec_mask"][1, :n].any()))
+        self.assertTrue(bool((out["codec_0_labels"][1, :n] == -100).all()))
+        self.assertTrue(bool((out["input_ids"][1, :n, 1] == 0).all()))
+        for k in train.INSTRUCT_KEYS:
+            self.assertTrue(torch.equal(out[k][1, n:n + t1], ref1[k][0, :t1]), k)
+            self.assertTrue(torch.equal(out[k][0, :t0], ref0[k][0, :t0]), k)   # the plain row is unchanged
+        self.assertEqual(int(out["input_ids"][1, 6 + n, 1]), train.SPK_ROW)
+        self.assertTrue(bool(out["codec_embedding_mask"][1, 6 + n]))
+        # right padding: valid positions contiguous from 0; labels count unchanged
+        for i, length in ((0, t0), (1, n + t1)):
+            am = out["attention_mask"][i]
+            self.assertEqual(int(am.sum()), length)
+            self.assertTrue(bool(am[:length].all()))
+        self.assertEqual(int((out["codec_0_labels"][1] != -100).sum()), int((ref1["codec_0_labels"][0] != -100).sum()))
+        # bucketing length == collated valid length; the buffer is no longer than the longest sample
+        self.assertEqual(ds.sample_lengths(), [t0, n + t1])
+        self.assertEqual(out["input_ids"].shape[1], max(t0, n + t1))
+
+    def test_per_row_speaker(self):
+        ds = self.ds([{"text": "hello", "audio_codes": self.codes, "instruct": "softly", "spk_row": 2985},
+                      {"text": "hello", "audio_codes": self.codes}])
+        out = ds.collate_fn([ds[0], ds[1]])
+        n = int(ds[0]["instruct_ids"].shape[1])
+        self.assertEqual((int(out["input_ids"][0, 6 + n, 1]), int(out["input_ids"][1, 6, 1])), (2985, train.SPK_ROW))
+
+    def test_oracle_loss_with_instruct(self):
+        model = OracleAlignmentModel(self.cfg)
+        ds = self.ds([{"text": "hello", "audio_codes": self.codes, "instruct": "softly"},
+                      {"text": "hello", "audio_codes": self.codes}])
+        batch = ds.collate_fn([ds[0], ds[1]])
+        l0, l1, n0, n1 = train.compute_loss(model, batch, torch.device("cpu"), None, reduction="mean")
+        self.assertEqual((n0, n1), (10, 8))
+        self.assertLess(float(l0), 1e-6)
+        self.assertLess(float(l1), 1e-6)
+        for no_mask in (False, True):          # the sync-free / causal-no-mask paths see the same targets
+            r = train.compute_loss(model, batch, torch.device("cpu"), None, reduction="mean", sync_free=True,
+                                   causal_no_mask=no_mask)
+            self.assertEqual((r[2], r[3]), (10, 8))
+
+    def test_keep_preset_speakers_on_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            init_dir = Path(tmp) / "init"
+            write_synthetic_init_dir(init_dir, self.cfg)
+            cfg = json.loads((init_dir / "config.json").read_text())
+            cfg["talker_config"]["spk_id"] = {"vivian": 2990 - 5, "serena": 2990 - 4}
+            cfg["talker_config"]["spk_is_dialect"] = {"vivian": False, "serena": False}
+            (init_dir / "config.json").write_text(json.dumps(cfg))
+            model = MockQwen3TTSModel(with_speaker_encoder=False)
+            d = train.save_checkpoint(init_dir, Path(tmp) / "a", model, "ft_speaker", False, keep_preset_speakers=True)
+            tc = json.loads((d / "config.json").read_text())["talker_config"]
+            self.assertEqual(tc["spk_id"], {"vivian": 2985, "serena": 2986, "ft_speaker": train.SPK_ROW})
+            d = train.save_checkpoint(init_dir, Path(tmp) / "b", model, "ft_speaker", False)
+            self.assertEqual(json.loads((d / "config.json").read_text())["talker_config"]["spk_id"],
+                             {"ft_speaker": train.SPK_ROW})
+            cfg["talker_config"]["spk_id"]["bad"] = train.SPK_ROW
+            (init_dir / "config.json").write_text(json.dumps(cfg))
+            with self.assertRaises(ValueError):
+                train.save_checkpoint(init_dir, Path(tmp) / "c", model, "ft_speaker", False, keep_preset_speakers=True)
+            with self.assertRaises(ValueError):
+                train.save_checkpoint(init_dir, Path(tmp) / "d", model, "FT_Speaker", False, keep_preset_speakers=True)
+
+
 if __name__ == "__main__":
     unittest.main()
