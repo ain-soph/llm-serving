@@ -136,8 +136,8 @@ class LatinTests(unittest.TestCase):
         self.assertEqual(N("QWEN 和 qwen"), "QWEN{kwen}和qwen{kwen}")
         self.assertEqual(N("Qwen-Image"), "Qwen{kwen} Image")
         self.assertEqual(N("用 CUDA 跑"), "用CUDA{kuda}跑")
-        # measured respellings: the model gets 昆 / 酷达 (hints never spoken)
-        self.assertEqual(tn.model_text("Qwen3-TTS 用 CUDA", tn.parse_options(True)), "昆三T T S用酷达")
+        # chosen respellings: the model gets 困 / 酷达 (hints never spoken)
+        self.assertEqual(tn.model_text("Qwen3-TTS 用 CUDA", tn.parse_options(True)), "困三T T S用酷达")
 
     def test_model_names_and_sizes(self):
         self.assertEqual(N("Qwen3-TTS 1.7B、Fish Audio Drama 3、IndexTTS 2.5"),
@@ -182,7 +182,7 @@ class PolyphoneTests(unittest.TestCase):
     def test_context_hints(self):
         self.assertEqual(N("别为了凑多样性"), "别为{wèi}了凑多样性")
         self.assertEqual(N("为什么"), "为{wèi}什么")
-        # default: only the measured set (为 wèi, 耶 yē); the model reads the rest right and a homophone swap costs
+        # default: only the measured set (为 wèi); the model reads the rest right and a homophone swap costs
         for text in ("我以为", "银行行业", "孩子长大了", "请重新启动", "下载模型"):
             self.assertEqual(N(text), text)
         all_ = {"polyphones": "all"}
@@ -191,8 +191,9 @@ class PolyphoneTests(unittest.TestCase):
         self.assertEqual(N("孩子长大了", **all_), "孩子长{zhǎng}大了")
         self.assertEqual(N("请重新启动", **all_), "请重{chóng}新启动")
         self.assertEqual(N("这一点非常重要"), "这一点非常重要")       # default reading: no hint
-        self.assertEqual(N("谢谢关注！耶！"), "谢谢关注！耶{yē}！")
-        self.assertEqual(N("耶稣"), "耶稣")
+        self.assertEqual(N("谢谢关注！耶！"), "谢谢关注！耶！")             # default: 耶 as written (user 12-02)
+        self.assertEqual(N("谢谢关注！耶！", **all_), "谢谢关注！耶{yē}！")
+        self.assertEqual(N("耶稣", **all_), "耶稣")
 
     def test_user_hint_kept(self):
         self.assertEqual(N("为{wéi}了"), "为{wéi}了")          # user's edit wins

@@ -114,11 +114,11 @@ _PER = {"s": "秒", "秒": "秒", "h": "小时", "小时": "小时", "min": "分
 # Latin words -> hint (what to say). Only words a measurement showed the model misreads, plus forms that need a rule
 # (services/tts/finetune/runs/l17-tn, phase A: carrier sentence x 3 seeds, two ASR models). Matched
 # case-insensitively on whole words. Measured: "LoRA" / "LORA" / "L O R A" misread, lower-case "lora" read right
-# (3/3); every Latin spelling of Qwen garbles inside "Qwen3-TTS", 昆 (kūn = [kʰuən], the closest Mandarin syllable
-# to "kwen") reads right; CUDA / cuda misread, 酷达 read right 3/3.
+# (3/3); every Latin spelling of Qwen garbles inside "Qwen3-TTS"; CUDA / cuda misread, 酷达 read right 3/3. Qwen -> 困
+# (kùn): user's choice by ear (2026-12-02, l19-pron listening set: 困 / 昆 / 群 / raw; 昆 kūn sounded too flat).
 LEXICON = {"lora": "lora", "qlora": "Q lora", "qwen": "kwen", "cuda": "kuda"}
 # Hint (lower case) -> what the model reads best (measured; a hint not listed is passed to the model as written).
-RESPELL = {"kwen": "昆", "kuda": "酷达"}
+RESPELL = {"kwen": "困", "kuda": "酷达"}
 # File extensions read letter by letter ("点 txt" -> "点 T X T"); others ("json", "wav") read as a word.
 SPELL_EXT = {"txt", "md", "py", "js", "ts", "sh", "csv", "pdf", "png", "jpg", "gif", "mp3", "mp4", "m4a", "srt", "html",
              "css", "c", "h", "gz", "pt", "yml", "cpp", "rs", "go", "db", "exe", "ipynb", "jsonl", "tsv", "svg", "xml",
@@ -133,8 +133,9 @@ EXTENSIONS = SPELL_EXT | {"json", "yaml", "toml", "wav", "flac", "zip", "tar", "
 # Measured (l17-tn phase A, 35 sentences x 3 seeds, alignment + homophone-template classifier): the fine-tuned voice
 # already reads nearly all of these right (2 of 54 validated reads wrong), and a homophone swap where it is not needed
 # costs (重新 -> 虫新 / 重试 -> 虫试 garbled in 3 of 9 gens; poly CER 0.8% -> 1.9%). So the default (`polyphones: true`)
-# hints only POLY_DEFAULT readings (为 = wèi, user report) and the interjection 耶 (yē); `polyphones: "all"` uses the
-# whole table (+ 行 after numerals).
+# hints only POLY_DEFAULT readings (为 = wèi, user report); `polyphones: "all"` uses the whole table (+ 行 after
+# numerals, + the interjection 耶 -> yē). 耶 is left as written by default: user's choice by ear (2026-12-02, l19-pron:
+# 椰 / 爷 / raw 耶 -> raw).
 POLYPHONES = {}
 POLY_DEFAULT = {"wei4"}
 
@@ -643,7 +644,7 @@ _YE = re.compile(rf"耶(?![稣路和鲁{{])(?=\s*(?:[！!～~。，,？?…\s]|�
 
 def polyphone_hints(text: str, table: dict | None = None, which: str = "all") -> str:
     """Longest match left to right; a character that already carries a hint is skipped. which: "all" = the whole
-    table + the 行 / 耶 rules, "default" = POLY_DEFAULT readings + 耶 (a custom `table` is used as given)."""
+    table + the 行 / 耶 rules, "default" = POLY_DEFAULT readings only (a custom `table` is used as given)."""
     custom = table is not None
     if custom:
         pat = re.compile("|".join(re.escape(w) for w in sorted(table, key=len, reverse=True)))
@@ -665,8 +666,8 @@ def polyphone_hints(text: str, table: dict | None = None, which: str = "all") ->
     if custom:
         return text
     if which == "all":
-        text = _HANG.sub(r"\1行{háng}", text)
-    return _YE.sub("耶{yē}", text)
+        text = _YE.sub("耶{yē}", _HANG.sub(r"\1行{háng}", text))
+    return text
 
 # ---------------------------------------------------------------- pipeline
 
