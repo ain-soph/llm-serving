@@ -22,7 +22,14 @@
 可选的 `punctuation: "prosodic"` 把书面标点换成按停顿训练的模型认识的标记（，短停顿、。长停顿，？！保留），`clause_max_chars` 在过长无标点的片段里于连词前补，。`[breath]` 这类行内标签（`[字母开头的英文/数字/_- ]`，最长 32 字符）原样保留，不会被当成括号换成停顿，分段时也不会被切开。
 请求里 `voice` 可以不填、填 `default` 或配置的音色名，其他值返回 400；`ref_audio`／`ref_text`／`ref_speaker`（克隆参数）返回 400；
 `instructions` 在配置未开启时返回 400；`response_format`、`speed`、`seed`、`temperature`、`top_p` 照常生效。
-对应的 llama-swap 条目和配置文件属于私有部署，不进仓库。测试：`tests/test_tts_server.py`。
+可选的 `duration_guard`（`true` 用默认值，或给出部分键）：某一段生成的音频长度和它的文字明显对不上时，用下一个 seed
+（请求 seed + 1、+ 2；没给 seed 就重新抽样）重新生成这一段，最多 `retries` 次（默认 2）。判定：单位数（中日文字 + 英文/数字词，
+行内标签不算）≥ `min_units`（4）且时长 < `min_s_per_unit`（0.13 s）× 单位数 = 提前停止／截断；时长 > `max_base_s`（4 s）+
+`max_s_per_unit`（0.4 s）× 单位数 = 长静音／失控。音频本身不做任何修改；几次都不合格时发离合理范围最近的那次。每次重试都写日志，
+请求结束的日志行带重试次数。开启后每段生成完才发送（首个音频要等第一段生成完，而不是 0.32 s）；temperature 0（贪心）不重试。
+默认阈值只在验证集（val + b，7 个 Qwen3-TTS 微调模型共 4,780 条生成，每段 ≤ 80 字）上调定：4,695 条好的生成里 2 条（0.04 %）被判不合格；提前停止 9 条中抓到 8 条，长静音（段内 > 3.5 s 或结尾 > 2 s）28 条中抓到 10 条。
+对应的 llama-swap 条目和配置文件属于私有部署，不进仓库：私有片段命名为 `conf.d/<名字>.private.yaml`（`*.private.*` 在 .gitignore 里），
+llama-swap 照常加载。测试：`tests/test_tts_server.py`。
 
 ## 输出格式（所有 TTS 入口，2026-11-29 起）
 

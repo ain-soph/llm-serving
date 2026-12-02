@@ -137,6 +137,77 @@ class PunctuationTests(unittest.TestCase):
                 self.server.load_voice_config(str(p))
 
 
+class DurationGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.server = load_server()
+        self.g = dict(self.server.GUARD_DEFAULTS)
+
+    def test_units(self):
+        u = self.server.speech_units
+        self.assertEqual(u("你好，世界。"), 4)
+        self.assertEqual(u("Hello world, 2026年[breath]好"), 5)   # hello, world, 2026, 年, 好; tag not counted
+
+    def test_verdict(self):
+        v = lambda s, n: self.server.guard_verdict(s, n, self.g)
+        self.assertEqual(v(5.0, 20), 0.0)
+        self.assertGreater(v(2.0, 20), 0.0)                 # 0.10 s/unit: early stop
+        self.assertEqual(v(0.2, 3), 0.0)                     # below min_units: never "too short"
+        self.assertEqual(v(12.0, 20), 0.0)                   # 4 + 0.4 x 20 = 12 s still plausible
+        self.assertGreater(v(12.5, 20), 0.0)                 # long silence / runaway
+
+    def test_parse(self):
+        self.assertIsNone(self.server.parse_guard(None))
+        self.assertEqual(self.server.parse_guard(True), self.g)
+        self.assertEqual(self.server.parse_guard({"retries": 1})["retries"], 1)
+        for bad in ({"retry": 1}, {"retries": 1.5}, {"min_s_per_unit": -1}, "yes"):
+            with self.assertRaises(ValueError):
+                self.server.parse_guard(bad)
+
+    def _run(self, lengths, opts=None, guard=None):
+        """Fake model: attempt k yields lengths[k] seconds of audio; returns (sent seconds, attempts, retries)."""
+        e = engine(self.server)
+        e.sr, calls = 10, []
+
+        class R:
+            def __init__(self, n):
+                self.audio = [0.0] * n
+
+        class M:
+            def generate_custom_voice(self, **kw):
+                calls.append(kw)
+                yield R(int(lengths[len(calls) - 1] * 10))
+        e.model = M()
+        import queue as q
+        out = q.Queue()
+        o = dict({"voice": "narrator", "language": "auto", "instruct": None}, **(opts or {}))
+        e._guarded_piece(0, 1, "一二三四五六七八九十", o, {}, guard or self.g, out)
+        sent = sum(len(out.get()) for _ in range(out.qsize())) / 10
+        return sent, len(calls), o.get("guard_retries", 0)
+
+    def test_retry_until_plausible(self):
+        self.assertEqual(self._run([0.5, 3.0], {"seed": 1}), (3.0, 2, 1))   # 10 units: 0.5 s is an early stop
+
+    def test_plausible_first_try(self):
+        self.assertEqual(self._run([3.0]), (3.0, 1, 0))
+
+    def test_all_implausible_sends_closest(self):
+        self.assertEqual(self._run([0.2, 1.0, 0.5]), (1.0, 3, 2))
+
+    def test_greedy_no_retry(self):
+        self.assertEqual(self._run([0.5, 3.0], {"temperature": 0}), (0.5, 1, 0))
+
+    def test_config_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "v.json"
+            p.write_text(json.dumps({"voice": "V", "speaker": "narrator", "duration_guard": True}))
+            cfg = self.server.load_voice_config(str(p))
+            opts = engine(self.server, config=cfg).options({"input": "你好"})
+            self.assertEqual(opts["guard"], self.g)
+            p.write_text(json.dumps({"voice": "V", "speaker": "narrator"}))
+            opts = engine(self.server, config=self.server.load_voice_config(str(p))).options({"input": "你好"})
+            self.assertNotIn("guard", opts)
+
+
 class MultiVoiceUnchangedTests(unittest.TestCase):
     def test_custom_voice_and_top_p(self):
         server = load_server()

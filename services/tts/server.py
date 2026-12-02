@@ -46,8 +46,19 @@ Single-voice mode (--voice-config FILE, 2026-12-01): serves one fine-tuned speak
                                        text knows (normalize_punctuation: ，= short pause, 。= long pause; 、；：——
                                        -> ，, ……/… -> ，, quotes and book-title marks dropped, ？！。， kept); default
                                        "raw" (unchanged)
-     "clause_max_chars": 30}           optional, with "prosodic": a run of more characters without a mark gets ，
+     "clause_max_chars": 30,           optional, with "prosodic": a run of more characters without a mark gets ，
                                        before a clause connective (但是, 然后, 所以, ...), keeping runs short
+     "duration_guard": {...}}          optional (true = the defaults in GUARD_DEFAULTS): a piece whose audio length is
+                                       implausible for its text is generated again with the next seed (request seed
+                                       + 1, + 2, ...; unseeded requests just draw again), at most `retries` times.
+                                       Implausible = shorter than min_s_per_unit x units (units >= min_units; an early
+                                       stop / truncation) or longer than max_base_s + max_s_per_unit x units (a long
+                                       silence or runaway). Units = CJK characters + Latin/digit words, inline tags
+                                       not counted. The audio itself is never edited; when every attempt is
+                                       implausible the one closest to the plausible range is sent. Every retry is
+                                       logged. With the guard on, each piece is sent once it is complete (the first
+                                       audio arrives after the first piece, not after 0.32 s). temperature 0 (greedy)
+                                       skips retries (they would repeat the same audio).
   Any other `voice`, ref_audio / ref_text / ref_speaker (cloning) and `instructions` (unless enabled) are a 400.
 
 Output formats (user principle 2026-11-29: the default keeps the model's output unchanged; lossy formats are options).
@@ -288,7 +299,7 @@ def load_voice_config(path: str) -> dict:
         if not isinstance(cfg.get(key), str) or not cfg[key].strip():
             raise ValueError(f"voice config needs a non-empty string {key!r}")
     unknown = set(cfg) - {"voice", "speaker", "language", "instructions", "max_chars", "text_map", "punctuation",
-                          "clause_max_chars"}
+                          "clause_max_chars", "duration_guard"}
     if unknown:
         raise ValueError(f"voice config has unknown keys {sorted(unknown)}")
     rules = []
@@ -308,7 +319,8 @@ def load_voice_config(path: str) -> dict:
         raise ValueError("voice config clause_max_chars must be an integer >= 8")
     return {"voice": cfg["voice"].strip(), "speaker": cfg["speaker"].strip().lower(),
             "language": str(cfg.get("language") or "auto").lower(), "instructions": bool(cfg.get("instructions")),
-            "max_chars": max_chars, "text_map": rules, "punctuation": punct, "clause_max_chars": clause_max}
+            "max_chars": max_chars, "text_map": rules, "punctuation": punct, "clause_max_chars": clause_max,
+            "duration_guard": parse_guard(cfg.get("duration_guard"))}
 
 
 def map_text(text: str, rules) -> str:
@@ -318,6 +330,41 @@ def map_text(text: str, rules) -> str:
 
 
 CLONE_KEYS = ("ref_audio", "ref_text", "ref_speaker")
+
+# Duration guard (single-voice mode, "duration_guard"). Defaults tuned 2026-12-02 on validation gens only (val + b sets,
+# 4,780 gens of 7 Qwen3-TTS fine-tunes, every piece <= 80 characters): 2 of 4,695 good gens fall outside the range
+# (0.04 %); 8 of 9 early stops and 10 of 28 gens with a long silence (> 3.5 s inside or > 2 s at the end) do.
+GUARD_DEFAULTS = {"min_s_per_unit": 0.13, "min_units": 4, "max_base_s": 4.0, "max_s_per_unit": 0.4, "retries": 2}
+_UNIT = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[a-z0-9']+")
+
+
+def speech_units(text: str) -> int:
+    """CJK/kana characters + Latin/digit words of a piece, inline tags ([breath]) not counted."""
+    return len(_UNIT.findall(_TAG.sub(" ", text).lower()))
+
+
+def guard_verdict(seconds: float, units: int, guard: dict) -> float:
+    """0 = plausible; otherwise how far outside the range (ratio - 1, > 0) the piece's audio length is."""
+    if units >= guard["min_units"] and seconds < guard["min_s_per_unit"] * units:
+        return guard["min_s_per_unit"] * units / max(seconds, 1e-3) - 1.0
+    hi = guard["max_base_s"] + guard["max_s_per_unit"] * units
+    return seconds / hi - 1.0 if seconds > hi else 0.0
+
+
+def parse_guard(value) -> dict | None:
+    if value in (None, False):
+        return None
+    if value is True:
+        return dict(GUARD_DEFAULTS)
+    if not isinstance(value, dict) or set(value) - set(GUARD_DEFAULTS):
+        raise ValueError(f"voice config duration_guard must be true or an object with keys {sorted(GUARD_DEFAULTS)}")
+    g = dict(GUARD_DEFAULTS, **value)
+    for k, v in g.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+            raise ValueError(f"voice config duration_guard.{k} must be a number >= 0")
+    if type(g["retries"]) is not int or type(g["min_units"]) is not int:
+        raise ValueError("voice config duration_guard retries and min_units must be integers")
+    return g
 
 
 class Engine:
@@ -478,6 +525,8 @@ class Engine:
             text = normalize_punctuation(text, cfg.get("clause_max_chars"))
         opts = {"pieces": split_text(text, self.max_chars), "instruct": instruct,
                 "language": cfg["language"], "voice": cfg["speaker"]}
+        if cfg.get("duration_guard"):
+            opts["guard"] = cfg["duration_guard"]
         return self._sampling(req, opts)
 
     def _drama_options(self, req: dict, text: str, opts: dict) -> dict:
@@ -564,6 +613,37 @@ class Engine:
             out.append(text)
         return (audios[0], out[0]) if single else (audios, out)
 
+    def _guarded_piece(self, i: int, n: int, piece: str, opts: dict, kw: dict, guard: dict, out: "queue.Queue"):
+        """Single-voice duration guard: generate the whole piece, regenerate it with the next seed while its length is
+        implausible (guard_verdict), send the first plausible attempt (or the closest one)."""
+        import mlx.core as mx
+
+        units = speech_units(piece)
+        retries = 0 if opts.get("temperature") == 0 else guard["retries"]
+        best = None
+        for attempt in range(retries + 1):
+            if attempt:
+                if "seed" in opts:
+                    mx.random.seed(opts["seed"] + attempt)
+                opts["guard_retries"] = opts.get("guard_retries", 0) + 1
+            audio = [np.array(r.audio, dtype=np.float32) for r in self.model.generate_custom_voice(
+                text=piece, speaker=opts["voice"], language=opts["language"], instruct=opts["instruct"], **kw)]
+            seconds = sum(len(a) for a in audio) / self.sr
+            off = guard_verdict(seconds, units, guard)
+            if off:
+                log.warning("duration guard: piece %d/%d attempt %d/%d: %.2f s for %d units (%.3f s/unit) is "
+                            "implausible%s", i + 1, n, attempt + 1, retries + 1, seconds, units,
+                            seconds / max(units, 1), ", retrying with the next seed" if attempt < retries else "")
+            if best is None or off < best[0]:
+                best = (off, attempt, audio)
+            if not off:
+                break
+        if best[1] or best[0]:
+            log.info("duration guard: piece %d/%d sends attempt %d (%s)", i + 1, n, best[1] + 1,
+                     "plausible" if not best[0] else "closest, all implausible")
+        for a in best[2]:
+            out.put(a)
+
     def stream(self, opts: dict, out: "queue.Queue"):
         """Runs on the worker thread: puts float32 chunks, then None (or an Exception)."""
         import mlx.core as mx
@@ -582,11 +662,15 @@ class Engine:
                     out.put(np.array(r.audio, dtype=np.float32))
                 out.put(None)
                 return
-            for piece in opts["pieces"]:
+            guard = opts.get("guard")
+            for i, piece in enumerate(opts["pieces"]):
                 # 12.5 codec frames/s; normal speech needs <= 3 frames per CJK character and < 1 per Latin letter.
                 # The cap stops a degenerate generation (e.g. a clone prompt whose transcript does not match the
                 # audio) after a bounded length instead of the 8192-frame (11 min) default.
                 kw["max_tokens"] = 50 + 6 * len(piece)
+                if guard:
+                    self._guarded_piece(i, len(opts["pieces"]), piece, opts, kw, guard, out)
+                    continue
                 if self.kind == "custom_voice":
                     gen = self.model.generate_custom_voice(text=piece, speaker=opts["voice"],
                                                            language=opts["language"], instruct=opts["instruct"], **kw)
@@ -812,7 +896,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
-        log.info("speech: %d pieces, %.2f s audio in %.2f s%s", len(opts["pieces"]), samples / sr, time.time() - t0,
+        log.info("speech: %d pieces, %.2f s audio in %.2f s%s%s", len(opts["pieces"]), samples / sr, time.time() - t0,
+                 f", duration guard retries {opts['guard_retries']}" if opts.get("guard_retries") else "",
                  f" FAILED: {failed}" if failed else "")
 
     def log_message(self, fmt, *args):
