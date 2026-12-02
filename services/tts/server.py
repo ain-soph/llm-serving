@@ -365,7 +365,7 @@ def load_voice_config(path: str) -> dict:
             raise ValueError(f"voice config needs a non-empty string {key!r}")
     unknown = set(cfg) - {"voice", "speaker", "language", "instructions", "max_chars", "text_map", "punctuation",
                           "clause_max_chars", "duration_guard", "inline_tags", "refiner", "voice_aliases",
-                          "normalize"}
+                          "normalize", "tags"}
     if unknown:
         raise ValueError(f"voice config has unknown keys {sorted(unknown)}")
     rules = []
@@ -386,6 +386,11 @@ def load_voice_config(path: str) -> dict:
     clause_max = cfg.get("clause_max_chars")
     if clause_max is not None and (type(clause_max) is not int or clause_max < 8):
         raise ValueError("voice config clause_max_chars must be an integer >= 8")
+    names = cfg.get("tags") or []   # inline tags the checkpoint was trained on, e.g. ["breath"] (listed by /voices)
+    if not isinstance(names, list) or not all(isinstance(n, str) and _TAG.fullmatch(f"[{n}]") for n in names):
+        raise ValueError("voice config tags must be a list of tag names such as \"breath\" (written [breath])")
+    if names and tags == "drop":
+        raise ValueError("voice config tags needs inline_tags 'keep' or 'canonical'")
     refiner = parse_refiner(cfg.get("refiner"))
     if refiner and refiner["breath"] and tags == "drop":
         raise ValueError("voice config refiner.breath needs inline_tags 'keep' or 'canonical'")
@@ -393,7 +398,7 @@ def load_voice_config(path: str) -> dict:
             "language": str(cfg.get("language") or "auto").lower(), "instructions": bool(cfg.get("instructions")),
             "max_chars": max_chars, "text_map": rules, "punctuation": punct, "clause_max_chars": clause_max,
             "duration_guard": parse_guard(cfg.get("duration_guard")), "inline_tags": tags, "refiner": refiner,
-            "voice_aliases": parse_aliases(cfg.get("voice_aliases")),
+            "voice_aliases": parse_aliases(cfg.get("voice_aliases")), "tags": list(dict.fromkeys(names)),
             "normalize": textnorm.parse_options(cfg.get("normalize", True))}
 
 
@@ -1152,6 +1157,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "application/json", {"kind": "single", "voices": [engine.single["voice"]],
                                                  "openai_voices": {k: engine.single["voice"] for k in OPENAI_VOICES},
                                                  **({"aliases": extra} if extra else {}),
+                                                 "instructions": engine.single["instructions"],
+                                                 "inline_tags": engine.single["inline_tags"],
+                                                 "tags": engine.single.get("tags") or [],
                                                  "normalize": bool(engine.single.get("normalize")), "refine": {
                                                      "default": engine.refiner.cfg["default"],
                                                      "breath": engine.refiner.cfg["breath"],

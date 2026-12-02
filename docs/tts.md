@@ -23,6 +23,8 @@
 请求里 `voice` 可以不填、填 `default`、配置的音色名或别名，其他值返回 400。别名：所有 OpenAI 音色名（`alloy`、`coral` 等，大小写不限；2026-12-02 起，因为 llama-swap Playground 这类客户端总会发一个），加上可选的 `voice_aliases`（`{名字: {}}`）；别名就是这一个音色，输出与不填 `voice` 完全相同，`GET /v1/audio/voices` 的 `openai_voices` 列出映射。每个别名的值留给以后的按别名默认设置（如固定 seed、风格；现在还不接受任何键），请求里自己给的值优先。`ref_audio`／`ref_text`／`ref_speaker`（克隆参数）返回 400；
 `instructions` 在配置未开启时返回 400；`response_format`、`speed`、`seed`、`temperature`、`top_p` 照常生效。
 可选的 `inline_tags`：`keep`（默认，行内标签原样交给模型）、`drop`（先去掉标签，prosodic 模式下换成，），给没用标签训练过的检查点用——它们会把标签里的英文词读出来；或 `canonical`（保留标签，但把跟在标点或空格后面的标签挪到标点前：`好啦，[breath]晚安` → `好啦[breath]，晚安`），给用贴着文字的标签训练过的检查点用——训练时标签只出现在这个位置，标点后的标签分词不同。
+可选的 `tags`：检查点训练过的行内标签名列表（如 `["breath"]`，写进文本时是 `[breath]`；`inline_tags: drop` 时不能设）。
+单音色的 `GET /v1/audio/voices` 返回 `instructions`（布尔，配置开启才是 true）、`inline_tags`（模式）、`tags`（上面的列表，没配置为 `[]`）、`normalize`（文本规范化是否开启）和 `refine`，客户端据此显示功能（例如 instruct 输入框只在 `instructions` 为 true 时可用，标签插入按钮按 `tags` 生成）。
 可选的 `duration_guard`（`true` 用默认值，或给出部分键）：某一段生成的音频长度和它的文字明显对不上时，用下一个 seed
 （请求 seed + 1、+ 2；没给 seed 就重新抽样）重新生成这一段，最多 `retries` 次（默认 2）。判定：单位数（中日文字 + 英文/数字词，
 行内标签不算）≥ `min_units`（4）且时长 < `min_s_per_unit`（0.13 s）× 单位数 = 提前停止／截断；时长 > `max_base_s`（4 s）+

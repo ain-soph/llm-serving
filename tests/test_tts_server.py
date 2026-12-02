@@ -107,6 +107,21 @@ class SingleVoiceTests(unittest.TestCase):
         self.assertEqual((out["kind"], out["voices"]), ("single", ["Narrator One"]))
         self.assertEqual(out["openai_voices"], {k: "Narrator One" for k in self.server.OPENAI_VOICES})
         self.assertNotIn("aliases", out)
+        self.assertEqual((out["instructions"], out["inline_tags"], out["tags"]), (False, "keep", []))
+
+    def test_voice_config_tags(self):
+        base = {"voice": "Narrator One", "speaker": "Narrator"}
+
+        def load(**kw):
+            self.path.write_text(json.dumps(dict(base, **kw)))
+            return self.server.load_voice_config(str(self.path))
+        self.assertEqual(load(tags=["breath", "breath"], inline_tags="canonical")["tags"], ["breath"])
+        self.assertEqual(load()["tags"], [])
+        for bad in ("breath", ["[breath]"], ["1x"], [3]):
+            with self.assertRaises(ValueError):
+                load(tags=bad)
+        with self.assertRaises(ValueError):
+            load(tags=["breath"], inline_tags="drop")
 
     def test_clone_params_rejected(self):
         for key in ("ref_audio", "ref_text", "ref_speaker"):
