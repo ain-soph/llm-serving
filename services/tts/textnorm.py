@@ -597,7 +597,11 @@ met mix mom mud net new nod nor not now nut odd off oil old one our out own pay 
 rat raw red rid row run sad saw say sea see set sex she shy sit six sky son spy sum sun tag tap tax tea ten the tie tip
 toe too top toy try two use van via war was way web wet who why win won yes yet you zip zoo wow yay bye lol hmm huh omg
 min avg dev pro sys tmp etc vs ms com org net www bin lib src usr var opt img doc pkg cmd
-mac git vim pip tab vue lua bot ram rom hub fox""".split())
+mac git vim pip tab vue lua bot ram rom hub fox
+cos cry bro cue dot dim con ski evo num rua chu aki""".split())
+# Last line: read as words, not letters (2026-12-02 review of the instruct-I2 TN keep list: the speaker reads them as
+# words). Not added: doubled letters (aa, ee: "AA制"), language codes / units (de, si, sil) and short romanized
+# syllables that are ambiguous in chat text (mi, ka, ku, chi, kan, dei, eya).
 SPELL_UPPER = "doubled"
 
 

@@ -157,6 +157,19 @@ class LatinTests(unittest.TestCase):
         self.assertEqual(N("API 和 MLX 和 LLM 和 MMLU"), "API和MLX和LLM{L L M}和MMLU{M M L U}")
         self.assertEqual(N("Mac 和 git"), "Mac和git")
 
+    def test_short_words_read_as_words(self):
+        # read as words, not letters (I2 TN keep-list review, 2026-12-02): lower / mixed case kept as written
+        for w in ("cos", "cry", "bro", "cue", "dot", "dim", "con", "ski", "evo", "num", "rua", "chu", "aki"):
+            for v in (w, w.capitalize()):
+                self.assertEqual(N(f"今天玩 {v} 了"), f"今天玩{v}了", v)
+                self.assertEqual(tn.model_text(f"{v} 一下", tn.parse_options(True)), f"{v}一下", v)
+        self.assertEqual(N("cos 服和 bro 的 cue"), "cos服和bro的cue")
+        # not added: doubled letters, language codes, units / ids, ambiguous romanized syllables stay spelled
+        for w in ("aa", "ee", "de", "si", "sil", "mi", "ka", "ku", "chi", "kan", "dei", "eya"):
+            self.assertEqual(N(f"今天玩 {w} 了"), f"今天玩{w}{{{' '.join(w.upper())}}}了", w)
+        # upper-case forms are unchanged (non-doubled acronyms stay as written)
+        self.assertEqual(N("COS 和 BRO"), "COS和BRO")
+
     def test_hints_applied_never_spoken(self):
         for text in ("别为{wèi}了凑", "Qwen{kwen}三", "zh{Z H}", "行{háng}业", "得{děi}去", "耶{yē}！"):
             model = tn.apply_hints(text)
@@ -208,7 +221,8 @@ class PipelineTests(unittest.TestCase):
              "别为了凑多样性用 LoRA 微调，API 在 https://github.com/example-user/llm-serving/blob/main/docs/tts.md 里。",
              "**加粗** 和 `code` 还有 [链接](https://example.com) 以及 snake_case。",
              "好啦，[breath]今天就到这里[breath]，为{wèi}了大家。3k 粉丝，5 kW，4K 视频。",
-             "会议 13:05 开始，持续 1:30:00，视频 01:23 处。银行行业都在增长，重新开始，为什么？"]
+             "会议 13:05 开始，持续 1:30:00，视频 01:23 处。银行行业都在增长，重新开始，为什么？",
+             "今天 cos 了，bro 给个 cue，Cry 一下，aa 制，de 是德语。"]
 
     def test_idempotent(self):
         for raw in self.CASES:
