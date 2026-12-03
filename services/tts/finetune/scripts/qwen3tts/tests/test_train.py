@@ -1088,6 +1088,69 @@ class TestQwen3TTSTrainer(unittest.TestCase):
             self.assertTrue((out_dir / "checkpoint-epoch-4" / "model.safetensors").is_file())
 
 
+    def test_stop_after_epoch_equals_full_run_prefix(self):
+        """--stop-after-epoch 2 on a 4-epoch schedule: exit 10 after epoch 2's val + save, no later epochs, resume marked
+        finished; the epoch-2 checkpoint and the logged lr/loss of steps 1..k are identical to the full 4-epoch run's."""
+        from safetensors.torch import load_file
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            init_dir = tmp_path / "init"
+            write_synthetic_init_dir(init_dir, self.cfg)
+            rows = make_synthetic_rows(tmp_path, [4, 5, 6, 4], nick_flags=[False, False, True, False])
+            (tmp_path / "val").mkdir(exist_ok=True)
+            val_rows = make_synthetic_rows(tmp_path / "val", [4, 5], nick_flags=[False, False])
+            train_jsonl = tmp_path / "train.jsonl"
+            val_jsonl = tmp_path / "val.jsonl"
+            train_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            val_jsonl.write_text("\n".join(json.dumps(r) for r in val_rows) + "\n", encoding="utf-8")
+
+            def _fake_from_pretrained(*args, **kwargs):
+                torch.manual_seed(0)
+                return types.SimpleNamespace(model=MockQwen3TTSModel(with_speaker_encoder=True), processor=self.proc)
+
+            def run(name, extra):
+                out_dir = tmp_path / name
+                log_path = tmp_path / f"{name}.jsonl"
+                with mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                     mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                    rc = train.main([
+                        "--init-model", str(init_dir), "--train-jsonl", str(train_jsonl), "--val-jsonl", str(val_jsonl),
+                        "--out", str(out_dir), "--log", str(log_path), "--device", "cpu", "--precision", "fp32",
+                        "--batch", "2", "--accum", "1", "--epochs", "4", "--warmup", "1", "--cosine-min", "0.1",
+                        "--lr", "1e-3", "--save-epochs", "1,2,4", "--nick-oversample", "2", "--seed", "3",
+                        "--resume", str(out_dir / "resume"), *extra])
+                events = [json.loads(l) for l in log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+                return rc, out_dir, events
+
+            rc_full, full_dir, ev_full = run("full", [])
+            rc_stop, stop_dir, ev_stop = run("stop", ["--stop-after-epoch", "2"])
+            self.assertEqual(rc_full, train.EXIT_COMPLETE)
+            self.assertEqual(rc_stop, train.EXIT_COMPLETE)
+            self.assertEqual([e["epoch"] for e in ev_stop if e.get("event") == "val"], [1, 2])
+            self.assertEqual([e["epoch"] for e in ev_stop if e.get("event") == "save"], [1, 2])
+            self.assertEqual([e["epoch"] for e in ev_stop if e.get("event") == "stop_after_epoch"], [2])
+            self.assertFalse(any(e.get("event") == "resume_save" and e["epoch"] > 2 for e in ev_stop))
+            self.assertFalse((stop_dir / "checkpoint-epoch-3").exists())
+            self.assertFalse((stop_dir / "checkpoint-epoch-4").exists())
+            self.assertTrue(train.is_resume_finished(stop_dir / "resume"))
+            self.assertEqual(train.read_resume_meta(stop_dir / "resume")["epoch"], 2)
+            self.assertEqual(train.read_resume_meta(full_dir / "resume")["epoch"], 4)
+            # identical prefix: same steps, same lr schedule position, same losses, same epoch-2 weights
+            steps_stop = [(e["step"], e["lr"], e["loss"]) for e in ev_stop if "step" in e and "lr" in e]
+            steps_full = [(e["step"], e["lr"], e["loss"]) for e in ev_full if "step" in e and "lr" in e]
+            self.assertGreater(len(steps_stop), 0)
+            self.assertEqual(steps_stop, steps_full[:len(steps_stop)])
+            self.assertLess(len(steps_stop), len(steps_full))
+            a = load_file(str(stop_dir / "checkpoint-epoch-2" / "model.safetensors"))
+            b = load_file(str(full_dir / "checkpoint-epoch-2" / "model.safetensors"))
+            self.assertEqual(sorted(a), sorted(b))
+            for k in a:
+                self.assertTrue(torch.equal(a[k], b[k]), k)
+            # an out-of-range value is a usage error
+            with self.assertRaises(SystemExit):
+                train.main(["--init-model", str(init_dir), "--train-jsonl", str(train_jsonl), "--out", str(tmp_path / "x"),
+                            "--epochs", "2", "--stop-after-epoch", "3"])
+
 
 class TestInstructPath(unittest.TestCase):
     """Lead 14: optional per-row `instruct` prepended as upstream inference places it (prepend_instruct)."""

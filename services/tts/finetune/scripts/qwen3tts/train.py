@@ -864,6 +864,9 @@ def main(argv=None):
     ap.add_argument("--save-every-epoch", action="store_true")
     ap.add_argument("--save-final", action="store_true")
     ap.add_argument("--save-epochs", default="", help="comma-separated 1-based epochs to save, e.g. 2,4,6,8,10")
+    ap.add_argument("--stop-after-epoch", type=int, default=0,
+                    help="> 0: exit cleanly (code 10) after epoch N's val and save; the LR schedule still follows --epochs "
+                         "(a pilot's early epochs equal a full run's). The resume state is marked finished, not continued.")
     ap.add_argument("--nick-oversample", type=int, default=1, help="repeat train rows with has_nick=true N times per epoch")
     ap.add_argument("--empty-cache-every", type=int, default=50, help="call torch.mps.empty_cache() every N optimizer steps on mps")
     ap.add_argument("--host-sync", choices=("per-op", "per-micro", "per-step"), default="per-op",
@@ -894,6 +897,8 @@ def main(argv=None):
     save_epochs = parse_save_epochs(a.save_epochs)
     if a.nick_oversample < 1:
         ap.error("--nick-oversample must be >= 1")
+    if a.stop_after_epoch < 0 or a.stop_after_epoch > a.epochs:
+        ap.error("--stop-after-epoch must be in 0..--epochs")
 
     if a.log:
         a.log.parent.mkdir(parents=True, exist_ok=True)
@@ -1095,6 +1100,7 @@ def main(argv=None):
         trainable.train()
         t_prev = _now()
         steps_since_log = 0
+        stopped_at = 0
         for ep in range(start_ep, a.epochs):
             epoch_1 = ep + 1
             epoch_batches = sampler.batches_for_epoch(ep)
@@ -1211,6 +1217,10 @@ def main(argv=None):
 
             if done or ep == a.epochs - 1:
                 break
+            if a.stop_after_epoch and epoch_1 >= a.stop_after_epoch:
+                stopped_at = epoch_1
+                log({"event": "stop_after_epoch", "epoch": epoch_1, "step": step})
+                break
 
             rem = remaining_s()
             if rem is not None and rem < a.deadline_margin_s:
@@ -1243,7 +1253,7 @@ def main(argv=None):
                 log({"event": "resume_save", "dir": str(resume_dir), "epoch": ep + 2, "batch_pos": 0, "step": step})
 
         if resume_dir is not None:
-            mark_resume_finished(resume_dir, step=step, epoch=a.epochs)
+            mark_resume_finished(resume_dir, step=step, epoch=stopped_at or a.epochs)
         log({"event": "end", "steps": step, "peak_mps_driver_mb": peak_drv, "exit_code": EXIT_COMPLETE})
         return EXIT_COMPLETE
     finally:
