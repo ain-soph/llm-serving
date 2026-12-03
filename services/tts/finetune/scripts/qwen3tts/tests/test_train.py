@@ -1421,6 +1421,98 @@ class TestRowWeights(unittest.TestCase):
                 if pa.grad is not None:
                     self.assertTrue(torch.allclose(pa.grad, pb.grad, rtol=1e-4, atol=1e-7), n)
 
+    def _rows_with_instruct(self, tmp, weights):
+        rows = make_synthetic_rows(Path(tmp), [6, 13, 9, 4, 11])
+        rows[1]["instruct"] = "slowly"
+        rows[3]["instruct"] = "softly please"
+        for r, x in zip(rows, weights):
+            if x is not None:
+                r["loss_weight"] = x
+        return rows
+
+    def test_unweighted_bit_identical_to_pre_row_weight_trainer(self):
+        """Review I2 (12-02): the claim is bit-identity with the trainer BEFORE this branch, not only weights 1 == no
+        weights inside the new code. Load the parent commit's train.py and compare accumulate_step (losses, frames, every
+        grad with torch.equal) on unweighted batches with padding to 32, instructions and an uneven tail micro-batch, in
+        both host-sync modes; and expand_nick_oversample on rows without `repeat`."""
+        import importlib.util
+        import subprocess
+        rel = "services/tts/finetune/scripts/qwen3tts/train.py"
+        try:
+            root = subprocess.run(["git", "-C", str(SCRIPT_DIR), "rev-parse", "--show-toplevel"], capture_output=True,
+                                  text=True, check=True).stdout.strip()
+            src = subprocess.run(["git", "-C", root, "show", f"0199bf9:{rel}"], capture_output=True, text=True,
+                                 check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("pre-row-weight trainer (commit 0199bf9) not available")
+        dev = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as tmp:
+            old_py = Path(tmp) / "train_pre_rw.py"
+            old_py.write_text(src, encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("train_pre_rw", old_py)
+            old = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(old)
+            rows = self._rows_with_instruct(tmp, [None, 1.0, None, None, 1.0])   # explicit 1.0 = unweighted too
+            plain = [{k: v for k, v in r.items() if k != "loss_weight"} for r in rows]
+            for f in (1, 4):
+                nick = [dict(r, has_nick=(i % 2 == 1)) for i, r in enumerate(plain)]
+                self.assertEqual([r["clip_id"] for r in train.expand_nick_oversample(nick, f)],
+                                 [r["clip_id"] for r in old.expand_nick_oversample(nick, f)])
+            ds_new = train.CodesDataset(rows, self.proc, self.cfg)
+            ds_old = old.CodesDataset(plain, self.proc, self.cfg)
+            groups = [(0, 1), (2, 3), (4,)]
+            for sync_free in (False, True):
+                mb_new = [ds_new.collate_fn([ds_new[i] for i in g]) for g in groups]
+                mb_old = [ds_old.collate_fn([ds_old[i] for i in g]) for g in groups]
+                for a, b in zip(mb_new, mb_old):
+                    self.assertNotIn("row_weight", a)
+                    self.assertEqual(sorted(a), sorted(b))
+                    for k in a:
+                        self.assertTrue(torch.equal(a[k], b[k]), k)
+                m_new = MockQwen3TTSModel(with_speaker_encoder=False)
+                m_old = copy.deepcopy(m_new)
+                rn = train.accumulate_step(m_new, mb_new, dev, None, sync_free=sync_free)
+                ro = old.accumulate_step(m_old, mb_old, dev, None, sync_free=sync_free)
+                self.assertEqual([float(x) for x in rn[:3]], [float(x) for x in ro[:3]])
+                self.assertEqual(rn[3], ro[3])
+                for (n, pa), (_, pb) in zip(m_new.named_parameters(), m_old.named_parameters()):
+                    self.assertEqual(pa.grad is None, pb.grad is None, n)
+                    if pa.grad is not None:
+                        self.assertTrue(torch.equal(pa.grad, pb.grad), n)
+
+    def test_mixed_weighted_unweighted_accumulation_with_padding_and_instruct(self):
+        """Review I2 (12-02): one optimizer step mixing an unweighted micro-batch (no row_weight: int denominators) with
+        weighted ones (float denominators), padding to 32, prepended instructions and an uneven tail; both host-sync
+        modes. Expected: loss and grads of sum_i w_i * loss_sum_i / sum_i w_i * n_i over per-row single batches."""
+        dev = torch.device("cpu")
+        w = [1.0, 0.5, 1.0, 1.0, 0.25]
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = self._rows_with_instruct(tmp, w)
+            ds = train.CodesDataset(rows, self.proc, self.cfg)
+            groups = [(0, 2), (1, 3), (4,)]
+            m0 = MockQwen3TTSModel(with_speaker_encoder=False)
+            m_ref = copy.deepcopy(m0)
+            s0 = s1 = c0 = c1 = 0.0
+            for i, x in enumerate(w):
+                ds_i = train.CodesDataset([dict(rows[i], loss_weight=1.0)], self.proc, self.cfg)
+                a0, a1, k0, k1 = train.compute_loss(m_ref, ds_i.collate_fn([ds_i[0]]), dev, None, reduction="sum")
+                s0, s1, c0, c1 = s0 + x * a0, s1 + x * a1, c0 + x * k0, c1 + x * k1
+            r0, r1 = s0 / c0, s1 / c1
+            (r0 + 0.3 * r1).backward()
+            for sync_free in (False, True):
+                micro = [ds.collate_fn([ds[i] for i in g]) for g in groups]
+                self.assertNotIn("row_weight", micro[0])
+                self.assertIn("row_weight", micro[1])
+                self.assertEqual(micro[0]["input_ids"].shape[1] % 32, 0)
+                m = copy.deepcopy(m0)
+                loss, a0, a1, frames = train.accumulate_step(m, micro, dev, None, sync_free=sync_free)
+                self.assertAlmostEqual(float(a0), float(r0), delta=1e-5 * abs(float(r0)))
+                self.assertAlmostEqual(float(a1), float(r1), delta=1e-5 * abs(float(r1)))
+                self.assertEqual(frames, sum(int(mb["codec_mask"].sum()) for mb in micro))   # frames stay unweighted
+                for (n, pa), (_, pb) in zip(m.named_parameters(), m_ref.named_parameters()):
+                    if pa.grad is not None:
+                        self.assertTrue(torch.allclose(pa.grad, pb.grad, rtol=1e-4, atol=1e-7), n)
+
 
 if __name__ == "__main__":
     unittest.main()
