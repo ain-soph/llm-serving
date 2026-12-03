@@ -1322,5 +1322,105 @@ class TestInstructPath(unittest.TestCase):
             self.assertGreater(max(abs(a["loss"] - b["loss"]) for a, b in zip(steps, pl_steps)), 1e-6)
 
 
+class TestRowWeights(unittest.TestCase):
+    """Per-row `repeat` and `loss_weight` (instruct arm I2, lead 3)."""
+
+    def setUp(self):
+        torch.manual_seed(7)
+        self.cfg = make_mock_config()
+        self.proc = MockProcessor()
+
+    def test_repeat_expansion(self):
+        rows = [{"id": 0}, {"id": 1, "has_nick": True}, {"id": 2, "repeat": 3}, {"id": 3, "has_nick": True, "repeat": 2}]
+        self.assertEqual([r["id"] for r in train.expand_nick_oversample(rows, 1)], [0, 1, 2, 2, 2, 3, 3])
+        self.assertEqual([r["id"] for r in train.expand_nick_oversample(rows, 4)], [0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3])
+        plain = [{"id": 0}, {"id": 1, "has_nick": True}]
+        self.assertEqual(train.expand_nick_oversample(plain, 1), plain)
+        for bad in (0, 1.5, True, "2"):
+            with self.assertRaises(ValueError):
+                train.expand_nick_oversample([{"repeat": bad}], 1)
+
+    def test_loss_weight_validation_and_collate(self):
+        for bad in (0, -1, float("nan"), True, "1"):
+            with self.assertRaises(ValueError):
+                train.row_loss_weight({"loss_weight": bad})
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = make_synthetic_rows(Path(tmp), [5, 9, 7])
+            ds = train.CodesDataset(rows, self.proc, self.cfg)
+            self.assertNotIn("row_weight", ds.collate_fn([ds[i] for i in range(3)]))
+            rows[1]["loss_weight"] = 1.0
+            self.assertNotIn("row_weight", ds.collate_fn([ds[i] for i in range(3)]))
+            rows[1]["loss_weight"] = 0.5
+            b = ds.collate_fn([ds[i] for i in range(3)])
+            self.assertTrue(torch.equal(b["row_weight"], torch.tensor([1.0, 0.5, 1.0])))
+
+    def test_weighted_loss_equals_weighted_sum_of_rows(self):
+        """loss with weights == sum_i w_i * loss_sum_i / sum_i w_i * n_i (per-row single batches), grads too; weights 1
+        are bit-identical to no weights; sync_free path agrees."""
+        dev = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = make_synthetic_rows(Path(tmp), [6, 13, 9])
+            w = [1.0, 0.5, 0.25]
+            for r, x in zip(rows, w):
+                r["loss_weight"] = x
+            ds = train.CodesDataset(rows, self.proc, self.cfg, pad_multiple=1)
+            batch = ds.collate_fn([ds[i] for i in range(3)])
+            m = MockQwen3TTSModel(with_speaker_encoder=False)
+            m_ref = copy.deepcopy(m)
+            l0, l1, n0, n1 = train.compute_loss(m, batch, dev, None, reduction="sum")
+            s0 = s1 = c0 = c1 = 0.0
+            for i, x in enumerate(w):
+                rows_i = [dict(rows[i], loss_weight=1.0)]
+                ds_i = train.CodesDataset(rows_i, self.proc, self.cfg, pad_multiple=1)
+                a0, a1, k0, k1 = train.compute_loss(m_ref, ds_i.collate_fn([ds_i[0]]), dev, None, reduction="sum")
+                s0, s1, c0, c1 = s0 + x * a0, s1 + x * a1, c0 + x * k0, c1 + x * k1
+            self.assertAlmostEqual(n0, c0, places=5)
+            self.assertAlmostEqual(n1, c1, places=5)
+            self.assertAlmostEqual(float(l0), float(s0), delta=1e-4 * abs(float(s0)))
+            self.assertAlmostEqual(float(l1), float(s1), delta=1e-4 * abs(float(s1)))
+            (l0 / n0 + 0.3 * l1 / n1).backward()
+            (s0 / c0 + 0.3 * s1 / c1).backward()
+            for (n, pa), (_, pb) in zip(m.named_parameters(), m_ref.named_parameters()):
+                if pa.grad is not None:
+                    self.assertTrue(torch.allclose(pa.grad, pb.grad, rtol=1e-4, atol=1e-7), n)
+            m_s = copy.deepcopy(m_ref)
+            r_sf = train.compute_loss(m_s, batch, dev, None, reduction="sum", sync_free=True)
+            self.assertAlmostEqual(float(r_sf[0]), float(l0), delta=1e-5 * abs(float(l0)))
+            self.assertAlmostEqual(float(r_sf[1]), float(l1), delta=1e-5 * abs(float(l1)))
+            # weights all 1: identical to the unweighted batch (no row_weight key, same numbers)
+            for r in rows:
+                r["loss_weight"] = 1.0
+            b1 = ds.collate_fn([ds[i] for i in range(3)])
+            for r in rows:
+                r.pop("loss_weight")
+            b0 = ds.collate_fn([ds[i] for i in range(3)])
+            self.assertEqual(sorted(b1), sorted(b0))
+            ra = train.compute_loss(copy.deepcopy(m_ref), b1, dev, None, reduction="sum")
+            rb = train.compute_loss(copy.deepcopy(m_ref), b0, dev, None, reduction="sum")
+            self.assertEqual([float(x) for x in ra[:2]], [float(x) for x in rb[:2]])
+            self.assertEqual(ra[2:], rb[2:])
+
+    def test_accumulate_weighted_matches_one_big_batch(self):
+        dev = torch.device("cpu")
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = make_synthetic_rows(Path(tmp), [6, 13, 9, 4])
+            for r, x in zip(rows, [1.0, 0.5, 1.0, 0.5]):
+                r["loss_weight"] = x
+            ds = train.CodesDataset(rows, self.proc, self.cfg, pad_multiple=1)
+            m = MockQwen3TTSModel(with_speaker_encoder=False)
+            m_ref = copy.deepcopy(m)
+            micro = [ds.collate_fn([ds[i] for i in (0, 1)]), ds.collate_fn([ds[i] for i in (2, 3)])]
+            loss, a0, a1, frames = train.accumulate_step(m, micro, dev, None)
+            full = ds.collate_fn([ds[i] for i in range(4)])
+            r0, r1, _, _ = train.compute_loss(m_ref, full, dev, None, reduction="mean")
+            (r0 + 0.3 * r1).backward()
+            self.assertAlmostEqual(a0, float(r0), delta=1e-5)
+            self.assertAlmostEqual(a1, float(r1), delta=1e-5)
+            self.assertEqual(frames, int(full["codec_mask"].sum()))
+            for (n, pa), (_, pb) in zip(m.named_parameters(), m_ref.named_parameters()):
+                if pa.grad is not None:
+                    self.assertTrue(torch.allclose(pa.grad, pb.grad, rtol=1e-4, atol=1e-7), n)
+
+
 if __name__ == "__main__":
     unittest.main()

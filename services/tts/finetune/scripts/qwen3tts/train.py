@@ -72,16 +72,38 @@ def parse_save_epochs(spec: str) -> set[int]:
 
 
 def expand_nick_oversample(rows: list[dict], factor: int) -> list[dict]:
-    """Repeat training rows with has_nick=True `factor` times per epoch."""
+    """Repeat training rows with has_nick=True `factor` times per epoch. A row's own optional `repeat` field (int >= 1,
+    per-row oversampling, instruct arm I2) sets its copies when larger: copies = max(nick factor or 1, repeat)."""
     if factor < 1:
         raise ValueError(f"--nick-oversample must be >= 1, got {factor}")
-    if factor == 1:
-        return list(rows)
     out: list[dict] = []
     for row in rows:
-        copies = factor if row.get("has_nick") else 1
+        rep = row.get("repeat", 1)
+        if isinstance(rep, bool) or not isinstance(rep, int) or rep < 1:
+            raise ValueError(f"row field `repeat` must be an int >= 1, got {rep!r}")
+        copies = max(factor if row.get("has_nick") else 1, rep)
         out.extend([row] * copies)
     return out
+
+
+def row_loss_weight(item: dict) -> float:
+    """Optional row field `loss_weight` (0 < w; default 1): the row's tokens count w times in the loss and in the
+    token-count denominators (exact weighted token averaging, e.g. reduced-weight tier-B style rows in arm I2)."""
+    w = item.get("loss_weight", 1.0)
+    if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w <= 0:
+        raise ValueError(f"row field `loss_weight` must be a finite number > 0, got {w!r}")
+    return float(w)
+
+
+def weighted_counts(batch: dict):
+    """Token counts of a collated batch for the loss denominators: (n0, n1) as ints without `row_weight`, else the
+    row-weighted sums as floats (CPU tensors only, no device sync)."""
+    lab = batch["codec_0_labels"][:, 1:] != -100
+    w = batch.get("row_weight")
+    if w is None:
+        return int(lab.sum()), int(batch["codec_mask"].sum())
+    return (float((lab.sum(1).to(w.dtype) * w).sum()),
+            float((batch["codec_mask"].sum(1).to(w.dtype) * w).sum()))
 
 
 def _pad_seq_dim(tensor: torch.Tensor, pad: int, value) -> torch.Tensor:
@@ -173,6 +195,7 @@ class CodesDataset(TTSDataset):
             "ref_mel": torch.zeros(1, 1, 128),
             "instruct_ids": self._instruct_ids(self.instruct_for(idx)),
             "spk_row": int(item.get("spk_row", self.spk_row)),   # replay rows of a preset speaker (instruct arm I2)
+            "loss_weight": row_loss_weight(item),
         }
 
     def _instruct_ids(self, instruct):
@@ -213,6 +236,9 @@ class CodesDataset(TTSDataset):
         rows, spk_pos = torch.arange(len(batch)), torch.tensor(lens, dtype=torch.long) + 6
         out["input_ids"][rows, spk_pos, 1] = torch.tensor([b["spk_row"] for b in batch], dtype=torch.long)
         out["codec_embedding_mask"][rows, spk_pos] = True
+        lw = [b.get("loss_weight", 1.0) for b in batch]
+        if any(x != 1.0 for x in lw):         # only weighted batches carry row_weight (unweighted path unchanged)
+            out["row_weight"] = torch.tensor(lw, dtype=torch.float32)
         seq_len = int(out["input_ids"].shape[1])
         if self.pad_multiple > 1 and seq_len % self.pad_multiple != 0:
             pad = self.pad_multiple - (seq_len % self.pad_multiple)
@@ -518,8 +544,12 @@ def compute_loss(model, batch, dev, amp_dtype=None, *, reduction: str = "mean", 
             n0 = int((batch["codec_0_labels"][:, 1:] != -100).sum())
         else:
             n0 = int((target0 != -100).sum())
-        if n0 > 0:
+        rw = batch.get("row_weight")
+        if n0 > 0 and rw is None:
             loss0_sum = ce(logits.reshape(-1, logits.shape[-1]), target0.reshape(-1), ignore_index=-100, reduction="sum")
+        elif n0 > 0:
+            tok0 = ce(logits.reshape(-1, logits.shape[-1]), target0.reshape(-1), ignore_index=-100, reduction="none")
+            loss0_sum = (tok0.view(target0.shape) * rw.to(dev)[:, None]).sum()
         else:
             loss0_sum = logits.new_zeros(())
         # FIX 3 (#371): the talker hidden that generates frame k sits one position before frame k's input
@@ -546,9 +576,17 @@ def compute_loss(model, batch, dev, amp_dtype=None, *, reduction: str = "mean", 
             # FIX 4 (#278/#371): position i (1..15) predicts codebook i directly; no extra causal shift of the labels
             sl = sub.logits.float()
             num_sub = max(1, cid.shape[1] - 1)
-            loss1_sum = ce(sl.reshape(-1, sl.shape[-1]), cid[:, 1:].reshape(-1), reduction="sum") / num_sub
+            if rw is None:
+                loss1_sum = ce(sl.reshape(-1, sl.shape[-1]), cid[:, 1:].reshape(-1), reduction="sum") / num_sub
+            else:
+                # frames are in row-major (b, s) order of codec_mask (same order as th / cid above)
+                fw = rw[batch["codec_mask"].nonzero()[:, 0]].to(dev)
+                tok1 = ce(sl.reshape(-1, sl.shape[-1]), cid[:, 1:].reshape(-1), reduction="none")
+                loss1_sum = (tok1.view(sl.shape[0], -1).sum(1) * fw).sum() / num_sub
         else:
             loss1_sum = logits.new_zeros(())
+    if rw is not None:
+        n0, n1 = weighted_counts(batch)
     if reduction == "sum":
         return loss0_sum, loss1_sum, n0, n1
     return loss0_sum / max(1, n0), loss1_sum / max(1, n1), n0, n1
@@ -564,8 +602,9 @@ def accumulate_step(model, micro_batches: list[dict], dev, amp_dtype=None, sync_
     """
     if lazy is None:
         lazy = sync_free
-    total_n0 = sum(int((mb["codec_0_labels"][:, 1:] != -100).sum()) for mb in micro_batches)
-    total_n1 = sum(int(mb["codec_mask"].sum()) for mb in micro_batches)
+    counts = [weighted_counts(mb) for mb in micro_batches]   # row-weighted when a batch carries row_weight
+    total_n0 = sum(c[0] for c in counts)
+    total_n1 = sum(c[1] for c in counts)
     acc_l0 = 0.0
     acc_l1 = 0.0
     frames = 0
@@ -581,7 +620,7 @@ def accumulate_step(model, micro_batches: list[dict], dev, amp_dtype=None, sync_
         else:
             acc_l0 += float(term0.detach())
             acc_l1 += float(term1.detach())
-        frames += n1
+        frames += int(mb["codec_mask"].sum())
     return acc_l0 + 0.3 * acc_l1, acc_l0, acc_l1, frames
 
 
@@ -985,6 +1024,8 @@ def main(argv=None):
             "instruct_dropout": a.instruct_dropout,
             "rows_instruct_choices": sum(1 for r in rows if r.get("instruct_choices")),
             "rows_instruct_fixed": sum(1 for r in rows if not r.get("instruct_choices") and r.get("instruct")),
+            "rows_repeat": sum(1 for r in rows if r.get("repeat", 1) != 1),
+            "rows_loss_weighted": sum(1 for r in rows if r.get("loss_weight", 1.0) != 1.0),
             "keep_preset_speakers": a.keep_preset_speakers,
             "steps_planned": total,
             "load_s": round(t_load, 1),
