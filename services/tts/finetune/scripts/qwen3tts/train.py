@@ -867,6 +867,8 @@ def main(argv=None):
     ap.add_argument("--stop-after-epoch", type=int, default=0,
                     help="> 0: exit cleanly (code 10) after epoch N's val and save; the LR schedule still follows --epochs "
                          "(a pilot's early epochs equal a full run's). The resume state is marked finished, not continued.")
+    ap.add_argument("--freeze-text-projection", action="store_true",
+                    help="full fine-tune with talker.text_projection frozen (the instruction gateway; LoRA freezes it anyway)")
     ap.add_argument("--nick-oversample", type=int, default=1, help="repeat train rows with has_nick=true N times per epoch")
     ap.add_argument("--empty-cache-every", type=int, default=50, help="call torch.mps.empty_cache() every N optimizer steps on mps")
     ap.add_argument("--host-sync", choices=("per-op", "per-micro", "per-step"), default="per-op",
@@ -899,6 +901,8 @@ def main(argv=None):
         ap.error("--nick-oversample must be >= 1")
     if a.stop_after_epoch < 0 or a.stop_after_epoch > a.epochs:
         ap.error("--stop-after-epoch must be in 0..--epochs")
+    if a.freeze_text_projection and a.lora_r:
+        ap.error("--freeze-text-projection is for full fine-tunes (LoRA already freezes text_projection)")
 
     if a.log:
         a.log.parent.mkdir(parents=True, exist_ok=True)
@@ -956,6 +960,9 @@ def main(argv=None):
             )
 
         trainable = apply_lora(model, a.lora_r, a.lora_alpha) if a.lora_r else model
+        if a.freeze_text_projection:
+            for p in model.talker.text_projection.parameters():
+                p.requires_grad_(False)
         if a.compile_layers:
             tk = (trainable.get_base_model() if hasattr(trainable, "get_base_model") else trainable).talker
             for layer in list(tk.model.layers) + list(tk.code_predictor.model.layers):
@@ -1022,6 +1029,7 @@ def main(argv=None):
             "lr": a.lr,
             "weight_decay": a.weight_decay,
             "lora_r": a.lora_r,
+            "freeze_text_projection": a.freeze_text_projection,
             "host_sync": a.host_sync,
             "compile_layers": a.compile_layers,
             "no_kv_cache": a.no_kv_cache,

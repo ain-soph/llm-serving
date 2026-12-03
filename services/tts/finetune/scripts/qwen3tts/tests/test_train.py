@@ -1151,6 +1151,58 @@ class TestQwen3TTSTrainer(unittest.TestCase):
                 train.main(["--init-model", str(init_dir), "--train-jsonl", str(train_jsonl), "--out", str(tmp_path / "x"),
                             "--epochs", "2", "--stop-after-epoch", "3"])
 
+    def test_freeze_text_projection(self):
+        """--freeze-text-projection: text_projection is excluded from the optimizer and saved unchanged; everything else
+        that trains without the flag still trains; the flag is refused together with LoRA."""
+        from safetensors.torch import load_file
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            init_dir = tmp_path / "init"
+            write_synthetic_init_dir(init_dir, self.cfg)
+            rows = make_synthetic_rows(tmp_path, [4, 5, 6, 4], nick_flags=[False, False, True, False])
+            train_jsonl = tmp_path / "train.jsonl"
+            train_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            def _fake_from_pretrained(*args, **kwargs):
+                torch.manual_seed(0)
+                return types.SimpleNamespace(model=MockQwen3TTSModel(with_speaker_encoder=True), processor=self.proc)
+
+            torch.manual_seed(0)
+            init = {k: v.detach().clone() for k, v in MockQwen3TTSModel(with_speaker_encoder=True).state_dict().items()}
+
+            def run(name, extra):
+                out_dir = tmp_path / name
+                log_path = tmp_path / f"{name}.jsonl"
+                with mock.patch.object(train.Qwen3TTSModel, "from_pretrained", side_effect=_fake_from_pretrained), \
+                     mock.patch.object(train.AutoConfig, "from_pretrained", return_value=self.cfg):
+                    rc = train.main([
+                        "--init-model", str(init_dir), "--train-jsonl", str(train_jsonl),
+                        "--out", str(out_dir), "--log", str(log_path), "--device", "cpu", "--precision", "fp32",
+                        "--batch", "2", "--accum", "1", "--epochs", "2", "--warmup", "1", "--cosine-min", "0.1",
+                        "--lr", "1e-3", "--save-epochs", "2", "--seed", "3", *extra])
+                events = [json.loads(l) for l in log_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+                return rc, load_file(str(out_dir / "checkpoint-epoch-2" / "model.safetensors")), events
+
+            rc_f, ck_f, ev_f = run("frozen", ["--freeze-text-projection"])
+            rc_n, ck_n, ev_n = run("normal", [])
+            self.assertEqual(rc_f, train.EXIT_COMPLETE)
+            self.assertEqual(rc_n, train.EXIT_COMPLETE)
+            tp = [k for k in ck_f if ".text_projection." in k]
+            self.assertTrue(tp)
+            n_tp = sum(init[k].numel() for k in init if ".text_projection." in k)
+            start_f = next(e for e in ev_f if e.get("event") == "start")
+            start_n = next(e for e in ev_n if e.get("event") == "start")
+            self.assertTrue(start_f["freeze_text_projection"])
+            self.assertEqual(start_n["trainable_params"] - start_f["trainable_params"], n_tp)
+            for k in tp:
+                self.assertTrue(torch.equal(ck_f[k], init[k].to(ck_f[k].dtype)), k)
+                self.assertFalse(torch.equal(ck_n[k], init[k].to(ck_n[k].dtype)), k)
+            moved = [k for k in ck_n if k in init and not torch.equal(ck_n[k], init[k].to(ck_n[k].dtype))]
+            self.assertTrue(all(not torch.equal(ck_f[k], init[k].to(ck_f[k].dtype)) for k in moved if k not in tp))
+            with self.assertRaises(SystemExit):
+                train.main(["--init-model", str(init_dir), "--train-jsonl", str(train_jsonl), "--out", str(tmp_path / "x"),
+                            "--lora-r", "4", "--freeze-text-projection"])
+
 
 class TestInstructPath(unittest.TestCase):
     """Lead 14: optional per-row `instruct` prepended as upstream inference places it (prepend_instruct)."""
