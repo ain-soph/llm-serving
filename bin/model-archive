@@ -31,6 +31,9 @@ def snapshot(root):
         raise ValueError(f"Expected a model directory at {root}")
     root = os.path.realpath(root)
     entries, hardlinks = {}, {}
+    # Absolute links into another model under ~/models (e.g. minimax-h3-turbo -> minimax-h3) are kept as links:
+    # that model has its own archive and its llama-swap entry restores both. Same home on the Studio and the mini.
+    models = os.path.join(os.path.expanduser("~"), "models") + os.sep
 
     def read_dir(directory):
         for item in sorted(os.scandir(directory), key=lambda entry: entry.name):
@@ -39,8 +42,10 @@ def snapshot(root):
             if stat.S_ISLNK(mode):
                 target = os.readlink(item.path)
                 resolved = os.path.realpath(item.path)
-                if (os.path.isabs(target) or os.path.commonpath([resolved, root]) != root
-                        or not os.path.exists(resolved)):
+                other_model = (os.path.isabs(target) and target.startswith(models)
+                               and os.path.normpath(target) == target and "/" in target[len(models):])
+                if not other_model and (os.path.isabs(target) or os.path.commonpath([resolved, root]) != root
+                                        or not os.path.exists(resolved)):
                     raise ValueError(f"Link must resolve within the model directory: {name}")
                 entries[name] = ["link", target]
             elif stat.S_ISDIR(mode):
