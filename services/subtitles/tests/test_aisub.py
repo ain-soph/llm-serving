@@ -171,5 +171,31 @@ class Auth(unittest.TestCase):
             srv.shutdown()
 
 
+class GatewayPaused(unittest.TestCase):
+    """gpu-lock since 2026-12-02: shared shares keep llama-swap running (placeholders), only an exclusive share or the
+    fallback pauses it (.locks/ballast/mode = "paused"). The worker waits only in the paused case."""
+    def test_modes(self):
+        import tempfile
+        import types
+        from worker import Worker
+        with tempfile.TemporaryDirectory() as d:
+            w = types.SimpleNamespace(cfg={"wait_gpu_lock": True, "gpu_lock_dir": d})
+            paused = lambda: Worker.gateway_paused(w)  # noqa: E731
+            self.assertFalse(paused())                      # no .locks at all
+            os.makedirs(f"{d}/holders"); os.makedirs(f"{d}/ballast")
+            self.assertFalse(paused())                      # no holders
+            open(f"{d}/holders/train", "w").write("50000")
+            self.assertFalse(paused())                      # shared share, placeholder mode (no mode file)
+            open(f"{d}/ballast/mode", "w").write("ballast\n")
+            self.assertFalse(paused())
+            open(f"{d}/ballast/mode", "w").write("paused\n")
+            self.assertTrue(paused())                       # exclusive share / fallback
+            w.cfg["wait_gpu_lock"] = False
+            self.assertFalse(paused())
+            w.cfg["wait_gpu_lock"] = True
+            os.remove(f"{d}/holders/train")
+            self.assertFalse(paused())                      # stale mode file without holders
+
+
 if __name__ == "__main__":
     unittest.main()

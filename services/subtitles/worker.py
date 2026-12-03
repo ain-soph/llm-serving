@@ -9,8 +9,9 @@ answered from that file without any model call; existing raw SRTs are reused.
 Never leaves a task in "transcribing": a failure after retries finishes it as failed (kikoeru shows it as error; the
 user can retry it); SIGTERM puts the running task back to pending (redo) and exits; a crash leaves state.json, and the
 next start resumes that task; at start, tasks this worker name holds in "transcribing" that state.json does not name
-are put back to pending. While gpu-lock holders pause llama-swap, tasks that already have a finished .zh.lrc are still
-answered, others go straight back to pending; a task that runs into an unavailable gateway mid-way also goes back to
+are put back to pending. While llama-swap is paused for gpu-lock holders (an exclusive share, or gpu-lock's fallback;
+shared shares since 2026-12-02 only load placeholder models, and requests that do not fit wait in llama-swap's queue),
+tasks that already have a finished .zh.lrc are still answered, others go straight back to pending; a task that runs into an unavailable gateway mid-way also goes back to
 pending (no new task for 5 min) instead of being finished with degraded text.
 Idle: polls acquire every `poll_s` seconds.
 
@@ -18,7 +19,8 @@ Config (JSON, path in $AISUB_CONFIG, default <repo>/.local/ai-subtitles.json):
   kikoeru_url, credentials_cmd (argv printing KIKOERU_USER= / KIKOERU_PASS= lines), prompt_cmd (argv printing the
   translation prompt), out_root, dlsite_root, api_base, api_key_file, llm_model, worker_name, state_dir, poll_s,
   kikoeru_transport ("auto" | "urllib" | "curl"), mode ("primary" | "merge"), endpoints ({model: base URL} overrides, for tests), task_attempts,
-  wait_gpu_lock (default true: no new task while <repo>/.locks/holders has a share, i.e. llama-swap is paused)
+  wait_gpu_lock (default true: no new task while gpu-lock has paused llama-swap: <repo>/.locks/holders not empty and
+  <repo>/.locks/ballast/mode = "paused", the same test as bin/health-check)
 Usage: worker.py [--once] [--abandon]"""
 from __future__ import annotations
 
@@ -118,12 +120,18 @@ class Worker:
         return open(self.prompt_cache, encoding="utf-8").read()
 
     def gateway_paused(self):
-        """True while gpu-lock has holders: gpu-lock pauses llama-swap for the first holder and resumes it after the
-        last one, and a paused llama-swap answers every inference request with 503."""
+        """True while gpu-lock has paused llama-swap for its holders (a paused llama-swap answers every inference
+        request with 503): holders present and .locks/ballast/mode = "paused" (exclusive shares, or the fallback when
+        llama-swap cannot make room). Shared shares (since 2026-12-02) keep llama-swap running with placeholder
+        models: a request that does not fit beside them waits in llama-swap's queue, so the worker goes ahead."""
         if not self.cfg["wait_gpu_lock"]:
             return False
+        d = self.cfg["gpu_lock_dir"]
         try:
-            return any(not f.startswith(".") for f in os.listdir(os.path.join(self.cfg["gpu_lock_dir"], "holders")))
+            if not any(not f.startswith(".") for f in os.listdir(os.path.join(d, "holders"))):
+                return False
+            with open(os.path.join(d, "ballast", "mode"), encoding="utf-8") as f:
+                return f.read().strip() == "paused"
         except OSError:
             return False
 

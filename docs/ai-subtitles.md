@@ -62,8 +62,10 @@ LRC 没有结束时间，而 `parseLrc` 会删掉空文本行：上一句会一�
 ## worker 的行为
 - 空闲时每 `poll_s` 秒 `acquire` 一次。领到任务后：查任务 → 找到库内路径 → 已有合格 `.zh.lrc` 就直接 `finish`；否则下载音频、
   haas 转写（已有原始 SRT 就复用）、翻译、写文件、`finish` 交中文 LRC。进度写进 kikoeru 的 `worker_status`。
-- 网关不可用：gpu-lock 有持锁者时 llama-swap 一定处于暂停，worker 这时不接新任务；任务做到一半遇到暂停或断连，任务 `redo` 回“待处理”，
-  5 分钟内不再接任务。不交降级结果。
+- 网关不可用：只有 gpu-lock 把 llama-swap 暂停时（有持锁者且 `.locks/ballast/mode` = `paused`：独占份额，或腾不出地方时的回退；
+  与 `bin/health-check` 同一判断）worker 才不接需要模型的新任务（已有 `.zh.lrc` 的照交）。2026-12-02 起共享份额不再暂停 llama-swap，
+  只放占位模型：放不下 uncensored 时请求在 llama-swap 里排队，worker 照常接任务、等模型。任务做到一半遇到暂停或断连，任务 `redo`
+  回“待处理”，5 分钟内不再接任务。不交降级结果。
 - 失败（音频解码不了、输出校验不过等）：整任务最多试 3 次（间隔 30/60 s），仍失败就 `finish(success=false)`，kikoeru 显示失败，可在网页上“重试”。
 - 停止（SIGTERM / `launchctl bootout`）：正在做的任务立即 `redo` 回到“待处理”。崩溃时 `state.json` 保留，下次启动接着做这个任务；
   启动时还会把本 worker 名下、`state.json` 没记的“转写中”任务放回待处理。`redo` / `finish` 时 kikoeru 连不上，就在循环里重试。
