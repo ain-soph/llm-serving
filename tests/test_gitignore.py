@@ -12,6 +12,12 @@ class GitignoreTests(unittest.TestCase):
     def test_gitignore_is_generated_from_public_paths(self):
         self.assertEqual((ROOT / ".gitignore").read_text(), gen_gitignore.generate((ROOT / "public-paths.txt").read_text()))
 
+    def test_entry_inside_whole_directory_does_not_reignore_it(self):
+        for text in ("docs/**\ndocs/a.md\n", "docs/a.md\ndocs/**\n"):
+            rules = gen_gitignore.generate(text).splitlines()
+            self.assertIn("!/docs/", rules)
+            self.assertNotIn("/docs/*", rules)
+
     def test_tracked_files_are_listed_and_not_ignored(self):
         git = ["git", "-C", str(ROOT)]
         tracked = subprocess.run(git + ["ls-files"], capture_output=True, text=True, check=True).stdout.split()
