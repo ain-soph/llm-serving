@@ -589,7 +589,13 @@ def compute_loss(model, batch, dev, amp_dtype=None, *, reduction: str = "mean", 
         n0, n1 = weighted_counts(batch)
     if reduction == "sum":
         return loss0_sum, loss1_sum, n0, n1
-    return loss0_sum / max(1, n0), loss1_sum / max(1, n1), n0, n1
+    return loss0_sum / _den(n0), loss1_sum / _den(n1), n0, n1
+
+
+def _den(n):
+    """Loss denominator: the (possibly row-weighted, float) token total, or 1 when it is 0 (the sum is 0 then).
+    Not max(1, n): a weighted total may lie in (0, 1). For int counts > 0 this is n itself (unweighted path unchanged)."""
+    return n if n > 0 else 1
 
 
 def accumulate_step(model, micro_batches: list[dict], dev, amp_dtype=None, sync_free: bool = False,
@@ -611,8 +617,8 @@ def accumulate_step(model, micro_batches: list[dict], dev, amp_dtype=None, sync_
     for mb in micro_batches:
         l0_sum, l1_sum, _n0, n1 = compute_loss(model, mb, dev, amp_dtype, reduction="sum", sync_free=sync_free,
                                                **fwd_opts)
-        term0 = l0_sum / max(1, total_n0)
-        term1 = l1_sum / max(1, total_n1)
+        term0 = l0_sum / _den(total_n0)
+        term1 = l1_sum / _den(total_n1)
         (term0 + 0.3 * term1).backward()
         if lazy:
             acc_l0 = acc_l0 + term0.detach()
@@ -1047,7 +1053,7 @@ def main(argv=None):
                     tot1 += float(l1_sum)
                     n1_tot += n1
             trainable.train()
-            return (tot0 / max(1, n0_tot)) + 0.3 * (tot1 / max(1, n1_tot))
+            return (tot0 / _den(n0_tot)) + 0.3 * (tot1 / _den(n1_tot))
 
         def yield_for_deadline(
             reason: str,
