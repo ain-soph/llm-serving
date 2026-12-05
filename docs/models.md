@@ -39,7 +39,7 @@
 | `qwen3.8-flash-next`（12-04 前默认，现按需） | 聊天、视觉、工具，262K × 2 路 | Strata Metal | AD-4.27 混合（专家 IQ4_NL／IQ3_S／IQ2_S，dense Q8_0，主体约 3.57 bpw），MTP Q2_0，KV INT8 | 69,500 | +68,468–68,489 MiB（11-24） | 按需（ttl 600，12-04 起；之前常驻） | — |
 | `qwen3.8-flash-next-uncensored` | 同上，去审查权重 | 同上 | 同上 | 69,500 | +65,684 MiB（11-22，chunk 2048 之前） | 按需，**本机常驻权重**（用户 11-28：永不归档） | 否（互斥） |
 | `hy4-flash` | 按需聊天、视觉，128K，一次一个请求 | Strata Hy4 Metal | SQ-64（路由专家约 3.0 bpw）+ Engram Q8（页缓存，不 wired），KV fp16 MLA | 71,000 | +68,037 MiB（服务峰值，11-23） | 按需，**归档**（122 GB，11-30） | **否**（分时切换） |
-| `qwen4-35b-a3b` | 按需聊天、视觉、工具、思考档位 off/low/high/xhigh，原生 1M（1,048,576）× 1 路 | Strata Metal（上游 v0.2.27，`QWEN4_RELEASE`） | unsloth UD-Q6_K_XL：路由专家 Q6_K（6.56 bpw），dense Q8_0；n-gram 表 Q8_0（页缓存，不 wired）；MTP 草稿头 q8_0；KV INT8 | 51,000 | +48,325 MiB（917K token 请求，12-04）；+48,904（195K 测试会话） | **常驻（预加载，默认，12-04 起）**；本机权重约 51 GiB，主干另有归档副本 | **否**（分时切换） |
+| `qwen4-35b-a3b` | 按需聊天、视觉、工具、思考档位 off/low/high/xhigh，原生 1M（1,048,576）× 1 路 | Strata Metal（ain-soph/Strata `qwen4` = 上游 v0.2.27 + QSA tail undo + Q6_K 专家 v7 kernel，`QWEN4_RELEASE`） | unsloth UD-Q6_K_XL：路由专家 Q6_K（6.56 bpw），dense Q8_0；n-gram 表 Q8_0（页缓存，不 wired）；MTP 草稿头 q8_0；KV INT8 | 51,000 | +48,325 MiB（917K token 请求，12-04）；+48,904（195K 测试会话） | **常驻（预加载，默认，12-04 起）**；本机权重约 51 GiB，主干另有归档副本 | **否**（分时切换） |
 | `embeddinggemma-2` | 文本嵌入（RAG） | MLX | BF16 权重，FP32 激活 | 不占池（预留 3,160） | +2,680 MiB | **常驻** | 是 |
 | `embeddinggemma-2-multimodal` | 图片／音频／视频嵌入 | llama.cpp | BF16 | 3,500 | +2,996 MiB | 按需 | 是 |
 | `qwen3-embedding-0.6b`／`4b`／`8b` | 文本嵌入，32K 输入 | MLX | FP16／FP16／按层类 W8A8 | 3,500／12,000／10,500 | +2,729／+11,218／9,983 MiB（32K 输入） | 按需，**归档**（16 GB，11-28） | 是 |
