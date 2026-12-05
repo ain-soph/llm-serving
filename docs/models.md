@@ -20,11 +20,11 @@
 
 - 每个入口声明 `capacities.gpu`（实测 wired 峰值 + 余量）。新请求的模型放不下时，llama-swap 卸下“损失最小”的一组模型
   （`evict_cost` 之和最小）再加载；卸载前等在途请求结束。
-- `evict_cost`：Flash-Next 100、Flash-Next Uncensored 50、`hy4-flash`／`inkling-2-mini`／ASR／TTS／人声分离／`fish-drama-3`／PE 扩写器 10、其余 0（图片 `-pe` 为 1）。
+- `evict_cost`：Flash-Next 100、Flash-Next Uncensored 50、`hy4-flash`／ASR／TTS／人声分离／`fish-drama-3`／PE 扩写器 10、其余 0（图片 `-pe` 为 1）。
   所以位置不够时先卸图片、嵌入、重排、决策，聊天模型最后才卸。
 - **独占入口**（`minimax-h3-video`、`fish-drama-3`）预约等于整个池：加载时卸下所有其他入口（常驻嵌入除外）。
 - `ttl`：空闲多久后自动卸下。Flash-Next 与常驻嵌入不卸；嵌入／重排／决策 1800 s；多数其他入口 600 s；PE 扩写器 300 s；视频 120 s。
-  会挤掉 Flash-Next 的入口（`hy4-flash`、`inkling-2-mini`、`mammoth-1`、`fish-drama-3`、`minimax-h3-image-pe`）都用 600 s 或更短，空出来后 Flash-Next 在下一次请求时重载。
+  会挤掉 Flash-Next 的入口（`hy4-flash`、`mammoth-1`、`fish-drama-3`、`minimax-h3-image-pe`）都用 600 s 或更短，空出来后 Flash-Next 在下一次请求时重载。
 - 预约只是调度用的账，不等于整机内存：零拷贝映射的权重还占页缓存。实测同驻时出现过压缩内存（几 GB），没有失败，见第 3 节。
 
 ## 2. 模型总表
@@ -38,7 +38,6 @@
 | `qwen3.8-flash-next` **（默认）** | 聊天、视觉、工具，262K × 2 路 | Strata Metal | AD-4.27 混合（专家 IQ4_NL／IQ3_S／IQ2_S，dense Q8_0，主体约 3.57 bpw），MTP Q2_0，KV INT8 | 69,500 | +68,468–68,489 MiB（11-24） | 常驻（预加载） | — |
 | `qwen3.8-flash-next-uncensored` | 同上，去审查权重 | 同上 | 同上 | 69,500 | +65,684 MiB（11-22，chunk 2048 之前） | 按需，**本机常驻权重**（用户 11-28：永不归档） | 否（互斥） |
 | `hy4-flash` | 按需聊天、视觉，128K，一次一个请求 | Strata Hy4 Metal | SQ-64（路由专家约 3.0 bpw）+ Engram Q8（页缓存，不 wired），KV fp16 MLA | 71,000 | +68,037 MiB（服务峰值，11-23） | 按需，**归档**（122 GB，11-30） | **否**（分时切换） |
-| `inkling-2-mini` | 按需聊天、视觉、工具，131K × 2 路 | Strata Inkling Metal（M5U 白名单 M3） | SQ-20 + DFlash 2 + Vision v2，F16 trunk，FP16 KV | 39,000 | +36,694 MiB（服务含 118K needle，11-28） | 按需，**归档**（19 GB，11-28） | **否**（分时切换） |
 | `embeddinggemma-2` | 文本嵌入（RAG） | MLX | BF16 权重，FP32 激活 | 不占池（预留 3,160） | +2,680 MiB | **常驻** | 是 |
 | `embeddinggemma-2-multimodal` | 图片／音频／视频嵌入 | llama.cpp | BF16 | 3,500 | +2,996 MiB | 按需 | 是 |
 | `qwen3-embedding-0.6b`／`4b`／`8b` | 文本嵌入，32K 输入 | MLX | FP16／FP16／按层类 W8A8 | 3,500／12,000／10,500 | +2,729／+11,218／9,983 MiB（32K 输入） | 按需，**归档**（16 GB，11-28） | 是 |
@@ -71,7 +70,7 @@
 | `flux-3-image-klein` | 文生图＋多图编辑（≤10 张） | mflux fork | 全 8-bit 页对齐零拷贝逐层流式 | 10,000 | 8.5 GiB（`1024²`） | 按需 | 是 |
 | `minimax-h3-video` | 视频＋立体声 | h3.c fork | DiT INT8（Hadamard 旋转 W8A8），文本编码器 W8A16，VAE BF16 计算 | 整个池 | 768p standard +14.3 GB；fast DiT 分配峰值 22.2 GiB（5 s）／33.0 GiB（15 s） | **独占** | **否** |
 
-- 服务权重只在另一台机器（Mac mini SSD 归档）的入口：`inkling-2-mini`（19 GB）、`qwen3-embedding-*`（16 GB）、`qwen3-reranker-*`（13 GB），2026-11-28 归档；`hy4-flash`（122 GB），2026-11-30 归档。
+- 服务权重只在另一台机器（Mac mini SSD 归档）的入口：`qwen3-embedding-*`（16 GB）、`qwen3-reranker-*`（13 GB），2026-11-28 归档；`hy4-flash`（122 GB），2026-11-30 归档。
   按归档报告的实测拷回速度（约 157–201 MiB/s），拷回需要 1–2 分钟（`hy4-flash` 121.6 GiB 约 10–14 分钟）；`archive-restore` 要求拷完后本机仍剩 > 100 GiB，空间不够时返回 503 并给出手动恢复命令。
   `qwen3.8-flash-next-uncensored` 的权重始终留在本机（用户 11-28：永不归档），mini 上的旧归档只作备份。其余入口的 `archive-restore` 只是在本机副本完整时直接启动。
   决策模型的归档另有一份，但本机副本仍在；Qwen-Image Turbo／ControlNet、Qwen3-TTS／ASR、Whisper 归档的是原版（BF16／FP16），线上用本机的 8 位副本。
@@ -104,14 +103,13 @@
 | + 两个图片入口 | > 82,032 | **不行**，后一个会卸下前一个 |
 | + `mammoth-1` | 98,000 | **不行**：卸下 Flash-Next |
 | + `minimax-h3-image-pe` 扩写 | 99,500 | **不行**：扩写时卸下 Flash-Next（之后出图入口留在内存），下一次聊天重载 Flash-Next |
-| + `hy4-flash`、`inkling-2-mini` 或 `-uncensored` | ≥ 108,500 | **不行**：文本主模型与聊天模型分时切换 |
+| + `hy4-flash` 或 `-uncensored` | ≥ 108,500 | **不行**：文本主模型与聊天模型分时切换 |
 | + `fish-drama-3` 或 `minimax-h3-video` | 整个池 | **不行**：独占，卸下所有入口 |
 
 **Flash-Next 不在时**（池 82,032 MiB 全空）：
 
 - `hy4-flash`（71,000）旁边剩 11,032：可以带一个图片入口（H3／MOSS-Image／FLUX 3 Klein 10,000，Qwen-Image／Z-Image 11,000）、ASR、TTS、≤ 10,000 的决策和重排；
   `qwen3-embedding-4b`、`drex-v1.5`（12,000）放不下。
-- `inkling-2-mini`（39,000）旁边剩 43,032：除聊天模型、HY-4、独占入口外，可同时带任意图片／音频／嵌入／重排／`mammoth-1`。
 - `mammoth-1`（28,500）与其他按需入口基本都能同驻（除了两个聊天模型、PE 扩写器和独占入口）。
 - 所有非独占、非聊天的按需入口之和超过池子，同时最多驻留其中一部分，按需换出。
 
@@ -125,8 +123,6 @@
 | --- | ---: | --- |
 | Flash-Next → `hy4-flash`（首请求多出的时间） | 13.2–14.2 s | 2026-11-23 上线验证，经 :8080 |
 | `hy4-flash` → Flash-Next | 10.0–10.1 s | 同上 |
-| Flash-Next → `inkling-2-mini` | 5.145 s | 2026-11-28 上线验证，经 :8080 |
-| `inkling-2-mini` → Flash-Next | 5.469 s | 同上 |
 | Flash-Next 冷加载（页缓存里没有）经 :8080 首 token | 9.6 s | 2026-11-23，`reports/strata.md` 预读一节 |
 | Flash-Next 预读后加载 | 4.6 s | 同上（`flashnext-prefetch` 在空闲时把 55 GiB 读回页缓存） |
 | 视频／Drama 3／mammoth-1 用完后回到聊天 | 约 4.6–9.6 s + 等 ttl 或卸载 | 按上两行 |
@@ -144,7 +140,6 @@
 | 同上 | 108K 会话被挤出后续问（SSD 读回） | 首 token 0.72–0.85 s | — | 11-23 |
 | `qwen3.8-flash-next-uncensored` | 单路／2 路 | 26K 2,762；116K 2,701 | 148.9／合计 154.3 | 11-22（旧版，未在现行版本复测） |
 | `hy4-flash` | 单路，DFly2 投机解码 | 4K 1,474；32K 2,010；128K 1,951 | 短提示 102–133；32K 81；128K 68（不开投机 46–59） | 11-23 |
-| `inkling-2-mini` | 131K × 2，DFlash 2，M5U 白名单 M3 | 4K 5,062；32K 4,031；128K 2,486 | rep2 d1/d2/d3 122.1/119.9/127.3；2 路合计 99.3；4K 62.8；32K 49.6；128K 29.1 | 11-28 |
 | `minimax-h3-image-pe-expander` | 单路 | 前缀缓存命中 0.13–0.19 s | 41.8–46.8 | 11-18、11-23 |
 
 ### 图片（单张、热态、独占，除非注明）

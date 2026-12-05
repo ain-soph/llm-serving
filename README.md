@@ -17,7 +17,6 @@
 | --- | --- | --- | --- |
 | 文本／视觉 | `qwen3.8-flash-next`、`-uncensored`¹ | [Strata fork](https://github.com/ain-soph/Strata/tree/serving) | 262k 上下文 × 2 路，MTP 投机解码，图片输入 |
 | 文本／视觉 | `hy4-flash`¹ | [Strata fork](https://github.com/ain-soph/Strata/tree/serving)（Hy4 Metal 引擎） | 腾讯 Hy4-Flash，按需入口：与聊天模型分时切换（约 10–14 s）；128k 上下文，DFly2 投机解码，图片输入，一次一个请求 |
-| 文本／视觉 | `inkling-2-mini` | [Strata fork](https://github.com/ain-soph/Strata/tree/serving)（Inkling 2 Metal，M5U 白名单） | 按需入口：与 Flash-Next 分时切换（约 5.1–5.5 s）；131k 上下文 × 2 路，DFlash 2 投机解码，Metal 视觉 |
 | 嵌入 | `embeddinggemma-2`、`-multimodal` | 文本 MLX，媒体 llama.cpp | 文本常驻；多模态支持图片、音频、视频 |
 | 嵌入 | `qwen3-embedding-0.6b`／`4b`／`8b`、`voyage-4-nano` | MLX，自写服务 | 32K 输入 |
 | 重排 | `qwen3-reranker-0.6b`／`4b`／`8b` | MLX，自写服务 | `/v1/rerank`；RAG 用 `4b` |
@@ -58,7 +57,6 @@ GPU 调度池 **82,032 MiB**（wired 上限 88,064 − 系统 2,872 − 常驻�
 | --- | ---: | --- | --- |
 | `qwen3.8-flash-next` | 69,500 | — | prefill 约 3,100 tok/s（32K）／3,050（128K）；decode 154 tok/s，2 路合计 173–181 |
 | `hy4-flash` | 71,000 | 否，分时切换 10–14 s | prefill 约 2,000 tok/s（32K）；decode 68–133 tok/s |
-| `inkling-2-mini` | 39,000 | 否，分时切换 5.1–5.5 s | prefill 5,062（4K）／4,031（32K）／2,486（128K）；decode 122–127（rep2）／29.1（128K），2 路 99.3 tok/s |
 | `minimax-h3-image` | 10,000 | 是（这时不能再加其他入口） | 1024² 3.2 s；2048² 约 10 s；4096² 约 60 s |
 | `qwen-image-2.1-turbo`／`-turbo-pe`／`qwen-image-2.1` | 11,000 | 是（同上） | Turbo 1024² 约 8–9 s、2048² 约 43 s；带 ControlNet 1024² 约 10 s；base 1024² 约 28 s |
 | `z-image-turbo` | 11,000 | 是（同上） | 1024² 5.6 s；2048² 36 s |
@@ -100,9 +98,6 @@ GPU 调度池 **82,032 MiB**（wired 上限 88,064 − 系统 2,872 − 常驻�
 - 对话缓存用上游默认（按空闲内存定，现网 8192 MiB）并溢出到 SSD：108K token 会话续问 40.4 → 0.85 s。
 - Metal prompt 块 1024 → 2048 行：prefill 32K／128K +13–14%，输出逐位相同。并发 MTP：两路合计 decode +9–12%。
 - 现网（2026-11-24）：单路 decode 约 154 tok/s，两路合计 173–181 tok/s；prefill 约 3,100 tok/s（26K–32K）／3,050（104K–128K）。
-
-**文本：Inkling 2 Mini（Strata Inkling Metal）** · [说明](docs/strata.md)
-- `STRATA_INK_M5MAX=1` 扩展到 Apple M5 Ultra 硬件白名单（`827a60320`），采用 `M3` 配置（`I8_TRUNK=0`、`FP8_KV=0`，保留 F16 trunk + FP16 KV 零漂移）：`p1..p5` 对基线 `KL = 0.0`、`top-1 = 100%`，`--ring-check` 从 FAIL 变为 PASS（0.00294 / 98.1%），4K／32K／128K prefill 提速 +30–44%（5,062／4,031／2,486 tok/s），118K needle 与 Metal 视觉（42–49 ms）通过，服务 wired 峰值 +35.83 GiB。
 
 **嵌入**
 - EmbeddingGemma 2 文本入口换 MLX（FP32 激活）：4 × 8000 token 35,300 tok/s（原 llama.cpp 19,000）；对 FP32 参照 SciFact top-10 重合 2997/3000。

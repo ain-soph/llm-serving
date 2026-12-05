@@ -1,6 +1,6 @@
 # Strata Metal 部署
 
-主要文本模型通过 Strata Metal 运行。当前路由包含 `qwen3.8-flash-next`、`qwen3.8-flash-next-uncensored`（均 2 槽 × 262144 token，Metal 省内存双槽，GPU 预约 69,500 MiB），以及按需切换的 `hy4-flash`（71,000 MiB）和 `inkling-2-mini`（2 槽 × 131072 token，DFlash 2 + Metal Vision，M5 Ultra 白名单 M3 配置，GPU 预约 39,000 MiB）。这些参数来自目标 M5 Ultra 96 GiB 部署，不代表所有 Apple Silicon 都适用。
+主要文本模型通过 Strata Metal 运行。当前路由包含 `qwen3.8-flash-next`、`qwen3.8-flash-next-uncensored`（均 2 槽 × 262144 token，Metal 省内存双槽，GPU 预约 69,500 MiB），以及按需切换的 `hy4-flash`（71,000 MiB）。这些参数来自目标 M5 Ultra 96 GiB 部署，不代表所有 Apple Silicon 都适用。
 
 ## 源码与优化
 
@@ -17,7 +17,6 @@ Strata 自带 `terminal/serve/server.py`，主仓库直接复用它提供 HTTP �
 | [`native.lock.json`](../native.lock.json) | Strata fork commit、Metal C++ 头文件校验值（ggml 与视觉代码随 Strata 源码自带） |
 | [`tools/native.py`](../tools/native.py) | 拉取固定源码，构建 Flash-Next Metal、视觉编码器、HY-4 Flash Metal 与 Inkling 2 Mini Metal |
 | [`platform/llama-swap/conf.d/strata.yaml`](../platform/llama-swap/conf.d/strata.yaml) | llama-swap 的两个聊天入口 ID、HTTP 启动命令和路由容量 |
-| [`platform/llama-swap/conf.d/inkling.yaml`](../platform/llama-swap/conf.d/inkling.yaml) | `inkling-2-mini` 的 llama-swap 按需入口和容量（39,000 MiB） |
 | [`services/text/strata/configs/strata-ad427-c262k-p2-compact.json.in`](../services/text/strata/configs/strata-ad427-c262k-p2-compact.json.in) | AtomicChat AD-4.27 的引擎参数与视觉配置 |
 | [`services/text/strata/configs/strata-uncensored-c262k-p2-compact.json.in`](../services/text/strata/configs/strata-uncensored-c262k-p2-compact.json.in) | Uncensored AD-4.27 的引擎参数与视觉配置 |
 | [`services/text/inkling-2-mini/configs/inkling-2-mini-sq20-c128k-p2.json.in`](../services/text/inkling-2-mini/configs/inkling-2-mini-sq20-c128k-p2.json.in) | Inkling 2 Mini 的引擎参数、DFlash 2 与 M5U M3 环境变量 |
@@ -46,7 +45,7 @@ Strata 自带 `terminal/serve/server.py`，主仓库直接复用它提供 HTTP �
 
 这些是本机构建产物，被 Git 忽略。`platform/llama-swap/conf.d/strata.yaml` 直接在线上使用，release 路径写成 `${env.STRATA_RELEASE}`（来自 `.local/serving.env`）；两个引擎 JSON 由 `*.json.in` 渲染到 `services/text/strata/configs/`。路由器按请求中的模型 ID 启动 HTTP 服务，再由 HTTP 服务启动 Metal 引擎。
 
-HY-4 Flash 通过 `conf.d/hy4-flash.yaml` 按需加载；Inkling 2 Mini 通过 `conf.d/inkling.yaml` 按需加载。
+HY-4 Flash 通过 `conf.d/hy4-flash.yaml` 按需加载。`inkling-2-mini` 入口 2026-12-04 按用户决定撤下、权重删除（旧片段 `.backup/platform/llama-swap/conf.d/inkling.yaml.20261204-rm-inkling`）；`tools/native.py` 仍会构建 `strata-inkling`，没有入口使用。
 
 模型 pack、Metal GGUF、PLE、MTP 和视觉投影权重独立存储。迁移需要保留经过准备的目录布局，单独下载原始模型 checkpoint 不能替代现有转换产物。
 

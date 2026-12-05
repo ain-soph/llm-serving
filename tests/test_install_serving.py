@@ -106,11 +106,6 @@ class InstallServingTests(unittest.TestCase):
         self.assertEqual(ink["exe"], str(self.home / "strata/build-inkling-serving/strata-inkling"))
         self.assertEqual(ink["cwd"], str(self.home / "strata"))
         self.assertTrue(ink["tokenizer"].startswith(str(self.home / "weights") + "/inkling-2-mini/"))
-        conf = yaml.safe_load((self.root / "platform/llama-swap/conf.d/inkling.yaml").read_text())
-        cmd = conf["models"]["inkling-2-mini"]["cmd"].split()
-        self.assertIn("${env.STRATA_RELEASE}/terminal/serve/server.py", cmd)
-        self.assertEqual(cmd[cmd.index("--config") + 1],
-                         "${env.LLM_SERVING}/services/text/inkling-2-mini/configs/inkling-2-mini-sq20-c128k-p2.json")
 
     def test_drift_is_kept_unless_update_then_backed_up(self):
         run("--home", self.home, "--values", self.values)
