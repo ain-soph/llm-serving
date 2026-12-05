@@ -54,7 +54,9 @@ worker 只能写这里）、`--timeout 90s|45m|1h`（30 s–60 min，默认 60m�
    `env -i` 清空后只给必要的；`HTTP(S)_PROXY` 指向 `lib/deny_proxy.py`，它对所有请求回 403 并记录目标，
    因此 `external_network_attempts` 能看到谁想上网（沙箱本身已在内核层拒绝）。
 5. EXIT/INT/TERM trap：杀掉 harness 进程组、停 heartbeat 和代理；uncensored 变体先卸载；`gpu-lock release`
-   ；写摘要。模型默认常驻 normal 版，normal 运行结束后它保持已加载。
+   ；写摘要。normal 版运行结束后不主动卸载，空闲 600 s（`conf.d/strata.yaml` ttl）后由 llama-swap 卸下。
+   2026-12-04 起常驻模型是 Qwen4-35B-A3B（`qwen4-35b-a3b`，51 GB），Flash-Next 改为按需：Flash-Next 69,500 与它放不下，
+   所以第 3 步加载 Flash-Next 时会先卸下 Qwen4（加载多等约 10–25 s）；Qwen4 在下一次有人请求它时再加载（约 15–20 s）。
 
 ## 两种 harness 的配置与差异
 

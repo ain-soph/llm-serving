@@ -72,7 +72,7 @@ llama-swap 配置改动。调研、下载、编译、写文件和只用 CPU 的�
   - 释放时 gpu-lock 停掉 hold 并显式卸载多余的占位（空闲占位留在 llama-swap 里会被规划器错选，排队请求就一直等）。
     份额变化时先加载新占位再卸载旧的；只有接近池上限、新旧合计放不下时才先卸旧的（短暂少占，通常不到 1 s）。
   - **自愈**：每次调用 gpu-lock（包括 heartbeat、status）都检查占位，hold 死了就重挂，llama-swap 重启后 hold 自己
-    重连（约 2–4 s；重启时 Flash-Next 的预加载可能先开始，它加载完、请求结束后才会被占位逐出）。
+    重连（约 2–4 s；重启时常驻模型（2026-12-04 起 Qwen4，之前 Flash-Next）的预加载可能先开始，它加载完、请求结束后才会被占位逐出）。
     `gpu-lock sync` 只做这一步；`bin/health-check`（LaunchAgent `com.local.health`）每次运行时也调用它。
   - 内存检查（发放份额前）：暂停模式 wired ≤ 6000 + 已预约；占位模式 wired ≤ 6000 + 占位份额 + llama-swap 已加载
     模型的 capacities 之和（`bin/lsw-capacities` 从配置读取）+ 常驻嵌入模型 3160。

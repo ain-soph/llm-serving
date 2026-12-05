@@ -15,7 +15,8 @@
 
 | 类别 | 模型 ID | 后端 | 说明 |
 | --- | --- | --- | --- |
-| 文本／视觉 | `qwen3.8-flash-next`、`-uncensored`¹ | [Strata fork](https://github.com/ain-soph/Strata/tree/serving) | 262k 上下文 × 2 路，MTP 投机解码，图片输入 |
+| 文本／视觉 | `qwen4-35b-a3b`（默认，常驻） | [Strata fork](https://github.com/ain-soph/Strata/tree/qwen4)（上游 v0.2.27） | 1M 上下文 × 1 路，MTP 投机解码，图片输入，工具调用，推理强度 off／low／high／xhigh |
+| 文本／视觉 | `qwen3.8-flash-next`、`-uncensored`¹（按需） | [Strata fork](https://github.com/ain-soph/Strata/tree/serving) | 262k 上下文 × 2 路，MTP 投机解码，图片输入 |
 | 文本／视觉 | `hy4-flash`¹ | [Strata fork](https://github.com/ain-soph/Strata/tree/serving)（Hy4 Metal 引擎） | 腾讯 Hy4-Flash，按需入口：与聊天模型分时切换（约 10–14 s）；128k 上下文，DFly2 投机解码，图片输入，一次一个请求 |
 | 嵌入 | `embeddinggemma-2`、`-multimodal` | 文本 MLX，媒体 llama.cpp | 文本常驻；多模态支持图片、音频、视频 |
 | 嵌入 | `qwen3-embedding-0.6b`／`4b`／`8b`、`voyage-4-nano` | MLX，自写服务 | 32K 输入 |
@@ -49,29 +50,31 @@
 
 ### 内存与并存
 
-GPU 调度池 **82,032 MiB**（wired 上限 88,064 − 系统 2,872 − 常驻嵌入 3,160）。默认聊天模型 Flash-Next 常驻，预约 69,500，旁边还剩 **12,532 MiB**：
+GPU 调度池 **82,032 MiB**（wired 上限 88,064 − 系统 2,872 − 常驻嵌入 3,160）。默认聊天模型 **Qwen4-35B-A3B 常驻**（2026-12-04 起；之前是 Flash-Next），预约 51,000，旁边还剩 **31,032 MiB**：
 其他入口的预约之和不超过这个数才能与它同驻，放不下时 llama-swap 先卸图片、嵌入、重排、决策，最后才卸聊天模型。
+Flash-Next（69,500）、`hy4-flash` 与它放不下，按需分时切换。
 逐个入口的精度、实测峰值、并存组合、切换时间和速度见 **[模型、内存与速度一览](docs/models.md)**。
 
-| 入口 | 预约 MiB | 与 Flash-Next 同驻 | 大致速度（M5 Ultra，独占，单路） |
+| 入口 | 预约 MiB | 与 Qwen4 同驻 | 大致速度（M5 Ultra，独占，单路） |
 | --- | ---: | --- | --- |
-| `qwen3.8-flash-next` | 69,500 | — | prefill 约 3,100 tok/s（32K）／3,050（128K）；decode 154 tok/s，2 路合计 173–181 |
-| `hy4-flash` | 71,000 | 否，分时切换 10–14 s | prefill 约 2,000 tok/s（32K）；decode 68–133 tok/s |
-| `minimax-h3-image` | 10,000 | 是（这时不能再加其他入口） | 1024² 3.2 s；2048² 约 10 s；4096² 约 60 s |
-| `qwen-image-2.1-turbo`／`-turbo-pe`／`qwen-image-2.1` | 11,000 | 是（同上） | Turbo 1024² 约 8–9 s、2048² 约 43 s；带 ControlNet 1024² 约 10 s；base 1024² 约 28 s |
-| `z-image-turbo` | 11,000 | 是（同上） | 1024² 5.6 s；2048² 36 s |
-| `moss-image-sft` | 10,000 | 是（同上） | 512² 19.5–20.6 s；1024² 62.2–63.2 s |
-| `moss-image-base` | 10,000 | 是（同上） | 512² 18.9–19.5 s |
-| `flux-3-image-klein` | 10,000 | 是（实测与 Flash-Next 同驻） | 512² 5.7–6.1 s；1024² 10.8 s（编辑 13.7 s）；2048² 69.2 s |
+| `qwen4-35b-a3b` | 51,000 | —（常驻） | prefill 约 4,800 tok/s（26K）／4,650（116K）；decode MTP 165–172 tok/s（短提示）、108（917K） |
+| `qwen3.8-flash-next` | 69,500 | 否，按需分时切换 | prefill 约 3,100 tok/s（32K）／3,050（128K）；decode 154 tok/s，2 路合计 173–181 |
+| `hy4-flash` | 71,000 | 否，按需分时切换 | prefill 约 2,000 tok/s（32K）；decode 68–133 tok/s |
+| `minimax-h3-image` | 10,000 | 是 | 1024² 3.2 s；2048² 约 10 s；4096² 约 60 s |
+| `qwen-image-2.1-turbo`／`-turbo-pe`／`qwen-image-2.1` | 11,000 | 是（`-turbo-pe` 的改写调用 Flash-Next，会卸下 Qwen4） | Turbo 1024² 约 8–9 s、2048² 约 43 s；带 ControlNet 1024² 约 10 s；base 1024² 约 28 s |
+| `z-image-turbo` | 11,000 | 是 | 1024² 5.6 s；2048² 36 s |
+| `moss-image-sft` | 10,000 | 是 | 512² 19.5–20.6 s；1024² 62.2–63.2 s |
+| `moss-image-base` | 10,000 | 是 | 512² 18.9–19.5 s |
+| `flux-3-image-klein` | 10,000 | 是 | 512² 5.7–6.1 s；1024² 10.8 s（编辑 13.7 s）；2048² 69.2 s |
 | `qwen3-asr-1.7b`／`whisper-large-v3` | 6,500／4,500 | 是（两者可同时） | 约 60 倍实时（长音频约 220–290 倍）／约 35 倍实时 |
-| `fireredasr2-aed`／`-lid` | 10,000／14,000 | 是／否 | 12 分钟 20 s（35 倍实时）；zh CER 2.06% |
+| `fireredasr2-aed`／`-lid` | 10,000／14,000 | 是 | 12 分钟 20 s（35 倍实时）；zh CER 2.06% |
 | `parakeet-ultra`／`thewhisper-large-v3-turbo` | 6,000／4,000 | 是 | 约 340／200 倍实时 |
 | `haas-ja-v1.0` | 4,000 | 是 | 约 250 倍实时（日语长音频，经 HTTP） |
-| `qwen3-tts`（三个变体） | 6,500–7,000 | 是（与 ASR 二选一，与 Whisper 可同时） | 首段 0.1 s，约 6 倍实时 |
+| `qwen3-tts`（三个变体） | 6,500–7,000 | 是（可与 ASR 同时） | 首段 0.1 s，约 6 倍实时 |
 | `bs-roformer-leap-xe` | 5,500 | 是 | 1 分钟歌 4 s（15 倍实时），长音频约 22 倍 |
 | `audio-analysis` | 11,000 | 是 | VAD／分说话人 60 分钟约 2–3 s（1,100–1,600 倍实时），对齐约 290–700 倍 |
 | 嵌入、重排、决策（除 `mammoth-1`） | 3,000–12,000 | 是（两三个小的可同时） | 毫秒到数秒，见一览 |
-| `mammoth-1`、`minimax-h3-image-pe`（扩写时） | 28,500、30,000 | 否，卸下 Flash-Next | 16K token 7.8 s；扩写 + 出图约 26 s |
+| `mammoth-1`、`minimax-h3-image-pe`（扩写时） | 28,500、30,000 + 10,000 | `mammoth-1` 是（单独）；扩写时否，卸下 Qwen4 | 16K token 7.8 s；扩写 + 出图约 26 s |
 | `fish-drama-3` | 整个池（独占） | 否 | 约 2.6 倍实时 |
 | `minimax-h3-video` | 整个池（独占） | 否 | 768p 5 s：fast 约 2.7 min、turbo 3.2、standard 4.7、best 11.5 min |
 

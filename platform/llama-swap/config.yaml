@@ -69,5 +69,5 @@ models:
 hooks:
   on_startup:
     preload:
-      - "qwen3.8-flash-next"   # Strata, fixed 2 slots (conf.d/strata.yaml)
+      - "qwen4-35b-a3b"   # resident default chat model since 2026-12-04 (conf.d/qwen4.yaml; Flash-Next before, now on demand)
       - "embeddinggemma-2"   # always loaded (conf.d/embedding.yaml)

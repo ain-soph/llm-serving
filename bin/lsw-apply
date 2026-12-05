@@ -1,11 +1,11 @@
 #!/bin/zsh
 # Validates llama-swap's config (config.yaml + conf.d/*.yaml), restarts the service, and waits until
-# qwen3.8-flash-next is ready again. Only an exclusive gpu-lock holder may run it: gpu-lock acquire NAME first.
+# the preloaded resident model (qwen4-35b-a3b since 2026-12-04; config.yaml hooks.on_startup.preload) is ready again. Only an exclusive gpu-lock holder may run it: gpu-lock acquire NAME first.
 #   lsw-apply NAME
 set -u
 name=${1:-}; DIR=$HOME/llm-serving/platform/llama-swap
 [[ -n $name ]] || { echo "usage: lsw-apply NAME"; exit 2; }
-# gpu-lock v2: a restart unloads everything and preloads Flash-Next (~70 GB) plus the always-loaded embedding model, so NAME must hold the whole pool
+# gpu-lock v2: a restart unloads everything and preloads the resident chat model (Qwen4, 51 GB; Flash-Next ~70 GB before 2026-12-04) plus the always-loaded embedding model, so NAME must hold the whole pool
 # (gpu-lock acquire NAME, without MB) and be the only holder.
 H=$HOME/llm-serving/.locks/holders
 export LLM_SERVING=${LLM_SERVING:-${0:A:h:h}}

@@ -1,5 +1,6 @@
 # Prompt chunk 2048 (2026-11-23, user-approved, deliberately NOT the upstream default of --prefill auto = 1024-row Metal chunks):
 # env STRATA_METAL_PROMPT_CHUNK=2048 in configs/*-c262k-p2-compact.json.in; prefill +13% at 32K/128K, outputs bit-identical, peak wired +1.9 GiB (<= 68,486 MiB); rollback: drop the env. See services/text/strata/chunk2048-20261123/.
+# On demand since 2026-12-04 (user: 「常驻模型换成qwen 4」): Qwen4-35B-A3B (conf.d/qwen4.yaml) is the preloaded resident model.
 # Flash-Next via ain-soph/Strata serving at d0e0f3115 (upstream v0.2.23 plus our Metal serving patches).
 # The release keeps compact batching, concurrent MTP, and the QSA indexer tail undo.
 # Rollback: use the previous Flash-Next release (a21ef5378) in .local/serving-values.json and render the templates again.
@@ -23,7 +24,7 @@
 models:
   "qwen3.8-flash-next":
     name: "Qwen3.8 Flash-Next"
-    description: "AtomicChat AD-4.27 on Strata, 262144 ctx x 2 slots, compact Metal, MTP, Strata vision tower"
+    description: "AtomicChat AD-4.27 on Strata, 262144 ctx x 2 slots, compact Metal, MTP, Strata vision tower; on demand, swaps with Qwen4"
     cmd: >
       ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model strata-ad427 --model strata-mtp -- ${env.LLM_SERVING}/.venv/bin/python ${env.STRATA_RELEASE}/terminal/serve/server.py
       --engine strata --config ${env.LLM_SERVING}/services/text/strata/configs/strata-ad427-c262k-p2-compact.json
@@ -32,9 +33,10 @@ models:
       - "XDG_CONFIG_HOME=${env.LLM_SERVING}/services/text/strata/config"
     checkEndpoint: /health
     concurrencyLimit: 64
+    ttl: 600              # on demand since 2026-12-04 (Qwen4 is the resident model): unload after 10 min idle
     capacities:
       gpu: 69500
-    evict_cost: 100
+    evict_cost: 50        # was 100 while resident; = the uncensored entry, below Qwen4 (100)
     useModelName: "qwen3.8-flash-next"
     filters:
       setParamsByID:
