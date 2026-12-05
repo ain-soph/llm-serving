@@ -25,7 +25,7 @@ LaunchAgent 模板都已在运行位置。每台机器不同的只有几样，�
 | `llm-serving/platform/llama-swap/{config.yaml,conf.d/*.yaml}` | 仓库 | 原位 | 本机路径写成 `${env.LLM_SERVING}`、`${env.LLM_MODELS}`、`${env.STRATA_RELEASE}`；key 只以 `${env.LLAMA_API_KEY}` 出现 |
 | `llm-serving/platform/llama-swap/{env.sh,serve.sh,start.sh,stop.sh}` | 仓库 | 原位 | `env.sh` 读 `.local/serving.env` 和 `bin/gpu-pool`；serve.sh 和 lsw-apply 都 source 它 |
 | `llm-serving/platform/gateway/Caddyfile` | 仓库 | 原位 | `{$LLM_SERVING}`、`{$LLM_TRUSTED_PROXY}`，Caddy 用 `--envfile .local/serving.env` 读取 |
-| `llm-serving/.local/serving.env` | 取值文件 | 生成（0600） | `LLM_SERVING`、`LLM_MODELS`、`STRATA_RELEASE`、`HY4_RELEASE`、`LLM_TRUSTED_PROXY`、`H3_VIDEO_SHARE_BASE`、`H3_VIDEO_FETCH_HOSTS` |
+| `llm-serving/.local/serving.env` | 取值文件 | 生成（0600） | `LLM_SERVING`、`LLM_MODELS`、`STRATA_RELEASE`、`HY4_RELEASE`、`QWEN4_RELEASE`、`LLM_TRUSTED_PROXY`、`H3_VIDEO_SHARE_BASE`、`H3_VIDEO_FETCH_HOSTS` |
 | `llm-serving/services/text/strata/configs/strata-{ad427,uncensored}-c262k-p2-compact.json` | `*.json.in` | 模板 | Strata 读 JSON 不展开环境变量，所以仍渲染 |
 | `llm-serving/services/text/hy4-flash/configs/hy4-flash-sq64-c128k.json` | `*.json.in` | 模板 | 按需入口 `hy4-flash` 的引擎配置（同上原因） |
 | `Library/LaunchAgents/com.local.{llama-server,llm-gateway,decisions,h3-video-files,health}.plist` | `platform/launchd/*.plist.in` | 模板 | 登录时启动 llama-swap、网关、`/v1/decisions` 翻译服务（:8095）和只读媒体服务（:8090），本机健康检查每周一 09:00（本机时间）运行 |
@@ -48,6 +48,7 @@ LaunchAgent 模板都已在运行位置。每台机器不同的只有几样，�
 | `STRATA_EXE` | `<STRATA_RELEASE>/build-metal-serving/strata` |
 | `STRATA_VISION_EXE` | `<STRATA_RELEASE>/build-vision/bin/strata-vision` |
 | `HY4_RELEASE` | 同 `STRATA_RELEASE`（`hy4-flash` 用这个 release 的 `build-hy4/bin/strata-hy4-metal` 和 `terminal/serve/server.py`；`tools/native.py strata` 一起构建） |
+| `QWEN4_RELEASE` | `<仓库>/.local/src/strata-qwen4-<native.lock.json 中 strata-qwen4 的 12 位 commit>`（`qwen4-35b-a3b` 用这个 release 的 `build-metal-q4lite/strata`、`build-vision/bin/strata-vision` 和 `terminal/serve/server.py`；`tools/native.py strata-qwen4` 构建） |
 | `TRUSTED_PROXY` | `127.0.0.1`（网关前没有反向代理时；填一个 IPv4 地址，Caddyfile 中写成 `/32`） |
 | `SHARE_BASE` | `http://127.0.0.1:8080`（`/media/<id>` 链接的公开地址） |
 | `FETCH_HOSTS` | 空（视频渲染可以下载输入文件的主机，逗号分隔） |

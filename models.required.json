@@ -62,7 +62,9 @@
     "qwen3-forcedaligner-ultra-q8/local_head",
     "qwen3-forcedaligner-ultra-q8/qwen_fa_ultra",
     "squim",
-    "tts-suitability-classifier/torch"
+    "tts-suitability-classifier/torch",
+    "qwen4-35b-a3b-ud-q6kxl/pack",
+    "qwen4-35b-a3b/mtp/rt-q8_0"
   ],
   "files": [
     "strata-mtp/mtp-q2_0.gguf",
@@ -209,6 +211,11 @@
     "squim/squim_objective_dns2020.pth",
     "squim/squim_subjective_bvcc_daps.pth",
     "squim/1688-142285-0007.wav",
-    "tts-suitability-classifier/torch/model.safetensors"
+    "tts-suitability-classifier/torch/model.safetensors",
+    "qwen4-35b-a3b-ud-q6kxl/trunk40.gguf",
+    "qwen4-35b-a3b/unsloth/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+    "qwen4-35b-a3b/unsloth/mmproj-BF16.gguf",
+    "qwen4-35b-a3b/mtp/mtp-q8_0.gguf",
+    "qwen4-35b-a3b/profile-40x256.bin"
   ]
 }

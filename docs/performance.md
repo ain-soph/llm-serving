@@ -10,6 +10,7 @@
 | 文本／视觉 | `qwen3.8-flash-next` | Strata Metal fork | AD-4.27 混合（3.57 bpw 主体） | prefill 3,105–3,111 tok/s（26–28K）／3,055–3,058（104–116K）；decode 154.0–154.4（单路）／172.6–180.5（双路合计）tok/s（2026-11-24，`a21ef5378` + prompt chunk 2048） | wired +68,468–68,489 MiB（262K × 2 槽，2026-11-24） | 96.94 GB |
 | 文本／视觉 | `qwen3.8-flash-next-uncensored` | Strata Metal fork | 同上 | prefill 2,762 tok/s（26K）／2,701（116K）；decode 148.9（单路）／154.3（双路合计）tok/s；260K 续问 TTFT 0.25–0.49 s（2026-11-22，chunk 2048 之前，之后未重测；已归档） | wired +65,684 MiB（262K × 2 槽，同上） | 96.95 GB |
 | 文本／视觉 | `hy4-flash`（按需） | Strata Hy4 Metal 0.1.67 | SQ-64：路由专家约 3.0 bpw，主干 5.92 GB，Engram Q8（页缓存，不 wired）；KV fp16 MLA 潜向量 | prefill 2,010 tok/s（32K）／1,952（128K）；decode DFly2 102–133（短提示）／81（32K）／68（128K）tok/s，单路 | wired +67,409 MiB（128K）；服务峰值 +68,037 | 130.5 GB |
+| 文本／视觉 | `qwen4-35b-a3b`（常驻默认，12-04 起） | Strata Metal 上游 v0.2.27 | UD-Q6_K_XL：路由专家 Q6_K 6.56 bpw，dense Q8_0；n-gram 表 Q8_0（页缓存，不 wired）；KV INT8 | prefill 5,044 tok/s（4K）／4,806（26K）／4,650（116K）／3,188（917K）；decode MTP 165–172（短提示）／167（29K）／156（116K）／108（917K）tok/s，单路 | wired +43,397 MiB（1M ctx 空载）；峰值 +48,325（917K 请求）／+48,904（195K 会话） | 约 55 GB |
 | 文本／视觉 | `inkling-2-mini`（按需） | Strata Inkling Metal（M5U 白名单 M3） | SQv2-20 + DFlash 2 + Vision v2，F16 trunk，FP16 KV | prefill 5,062（4K）／4,031（32K）／2,486（128K）tok/s；decode rep2 122.1–127.3（短提示）／49.6（32K）／29.1（128K），2 路 99.3 tok/s | wired +35,250 MiB（bench）；服务峰值 +36,694 MiB（118K needle + Vision） | 20.56 GB（weights + tokenizer） |
 | 文本嵌入 | `embeddinggemma-2` | MLX，M5 TensorOps | BF16 权重，FP32 激活 | 16-token 查询 5.6 ms，64 × 400 token 达 57,814–58,226 tok/s（独占 GPU 内核验收） | 服务 wired 峰值增量 2680 MiB，常驻预留 3160 MiB | 0.558 GB + 32 MB 分词器 |
 | 多模态嵌入 | `embeddinggemma-2-multimodal` | llama.cpp + 适配层 | BF16 | 图片 0.04–0.12 s；5 s 音频 0.035 s；4 s 视频 0.34 s | wired +2996 MiB | 1.540 GB |
@@ -176,6 +177,27 @@
 - 服务（server.py，会话复用 1 槽、不落盘）：空载 +59,400 MiB，130,815 token 提示 + 图片 +67,215，31 题评测峰值 +68,037；
   llama-swap 容量 71,000（2026-11-24 由 69,500 提高）。磁盘 130.5 GB（SQ-64 62.03 + Engram 67.58 + Vision 0.93 GB）。
 - 31 题（T0.9）复核 31/31。详见 `reports/hy4-flash.md`（不公开）。
+
+## 文本：Qwen4-35B-A3B（Strata Metal，12-04 起常驻默认入口）
+
+2026-12-04，独占 GPU，单路，1,048,576 ctx × 1 槽，MTP 草稿头 q8_0（`--spec 3 --spec-min-p 0.5`），温度 0，不思考。
+引擎 ain-soph/Strata `qwen4` = 上游 v0.2.27（`117c554a8`，无改动），geometry q4_lite；权重 unsloth UD-Q6_K_XL 主干 + Q8_0 n-gram 表 + mmproj-BF16。
+与 Flash-Next 不能同驻（69,500 + 51,000 > 池），llama-swap 自动换出。
+
+| 测试 | prompt token | prefill tok/s | decode tok/s |
+| --- | ---: | ---: | ---: |
+| 短提示，生成 512（2 轮） | 63 | — | 165.2 / 172.0（MTP）；136.1 / 141.6（无 MTP） |
+| 4K | 4,033 | 5,044 | — |
+| 26K | 26,117 | 4,806 | — |
+| 29K，生成 256 | 29,312 | 4,731 | 166.8 |
+| 116K，生成 256 | 116,346 | 4,657 | 156.3 |
+| 195K | 195,310 | 4,486 | — |
+| 917K needle（找到），生成 225 | 917,591 | 3,188（TTFT 288 s） | 108 |
+
+- 正确性：贪心输出 MTP 与无 MTP 5/5 逐字节相同；聊天模板、`reasoning_effort` off/low/high/xhigh、工具调用、图片、needle（直连 185K、经 :8080 216K）全部通过。相对 FP32 参考（5 × 1000 token）：top-1 93.49%，KL 0.046。
+- 内存（vm_stat wired 增量）：空载 +43,084–43,397 MiB（主干 29.5 GB 整块 wired + 1M 的 KV/状态 12.49 GB，约 11.9 KB/token）；请求期间再多约 5 GB（prompt 路径缓冲）。
+- 槽位：上游 v0.2.27 的 Metal 批窗口逐槽运行，多于 1 个活动槽时关 MTP，所以多槽不提高吞吐；且 `--batch N` 保留 N+1 套 KV/状态（1M × 2 槽空载 +66,850 MiB，峰值 73.5 GB；262K × 4 槽峰值 63.9 GB）。因此线上为 1M × 1 槽，其余请求排队。
+- 草稿头：Metal 默认加载 rt 同级的 `mtp-q2_0.gguf`；`STRATA_METAL_MTP_GGUF` 指向 q8_0 后 CLI decode 170.4 → 178.8 tok/s（+5%），输出不变。
 
 ## 文本：Inkling 2 Mini（Strata Inkling Metal，按需入口）
 

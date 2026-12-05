@@ -70,7 +70,9 @@ def main():
     values = install_serving.load_values(Path.home())
     binaries.update({"strata": values["STRATA_EXE"], "strata-vision": values["STRATA_VISION_EXE"],
                      "strata-hy4-metal": values["HY4_RELEASE"] + "/build-hy4/bin/strata-hy4-metal",
-                     "strata-inkling": values["STRATA_RELEASE"] + "/build-inkling-serving/strata-inkling"})
+                     "strata-inkling": values["STRATA_RELEASE"] + "/build-inkling-serving/strata-inkling",
+                     "strata-qwen4": values["QWEN4_RELEASE"] + "/build-metal-q4lite/strata",
+                     "strata-vision-qwen4": values["QWEN4_RELEASE"] + "/build-vision/bin/strata-vision"})
     if (LSW / "conf.d/indextts.yaml").is_file():
         binaries["indextts-worker"] = str(ROOT / ".local/build/indextts-2.5/out/Products/Release/indextts-worker")
     for name, path in binaries.items():

@@ -5,10 +5,11 @@ conf.d/*.yaml with ${env.NAME} macros) and the Caddyfile ({$NAME}) are already w
 (docs/serving-restore.md). What differs per machine is rendered here from a machine-local values JSON that is
 never committed (default .local/serving-values.json):
   env       <checkout>/.local/serving.env (mode 0600): LLM_SERVING, LLM_MODELS, STRATA_RELEASE, HY4_RELEASE,
-            LLM_TRUSTED_PROXY, H3_VIDEO_SHARE_BASE, H3_VIDEO_FETCH_HOSTS; sourced by platform/llama-swap/env.sh, read by
+            QWEN4_RELEASE, LLM_TRUSTED_PROXY, H3_VIDEO_SHARE_BASE, H3_VIDEO_FETCH_HOSTS; sourced by platform/llama-swap/env.sh, read by
             Caddy --envfile
   template  the two Strata engine configs (services/text/strata/configs/*.json.in -> *.json), the Hy4-Flash engine
-            config (services/text/hy4-flash/configs/*.json.in) and the LaunchAgents
+            config (services/text/hy4-flash/configs/*.json.in), the Qwen4-35B-A3B engine config
+            (services/text/qwen4-35b-a3b/configs/*.json.in) and the LaunchAgents
             (platform/launchd/*.plist.in -> ~/Library/LaunchAgents); the gpu-lock watchdog plist only with --render
   generated ~/llm-serving/platform/llama-swap/.api_key: random, mode 0600, only when absent; never overwritten or printed
   verbatim  bin/ scripts and the llama-swap / gateway files: "in place" when this checkout is <home>/llm-serving,
@@ -44,6 +45,7 @@ LLM_SERVING=@SERVING_ROOT@
 LLM_MODELS=@MODELS@
 STRATA_RELEASE=@STRATA_RELEASE@
 HY4_RELEASE=@HY4_RELEASE@
+QWEN4_RELEASE=@QWEN4_RELEASE@
 LLM_TRUSTED_PROXY=@TRUSTED_PROXY@
 H3_VIDEO_SHARE_BASE=@SHARE_BASE@
 H3_VIDEO_FETCH_HOSTS=@FETCH_HOSTS@
@@ -56,6 +58,7 @@ VERBATIM_DATA = ["platform/llama-swap/env.sh", "platform/llama-swap/config.yaml"
     + sorted(f"platform/llama-swap/conf.d/{p.name}" for p in (ROOT / "platform/llama-swap/conf.d").glob("*.yaml"))
 STRATA = "services/text/strata/configs/"
 HY4 = "services/text/hy4-flash/configs/"
+QWEN4 = "services/text/qwen4-35b-a3b/configs/"
 INKLING = "services/text/inkling-2-mini/configs/"
 AGENTS = ("llama-server", "llm-gateway", "decisions", "h3-video-files", "health", "flashnext-prefetch")
 # destination relative to the target home -> (source relative to this checkout, kind, mode)
@@ -64,6 +67,7 @@ FILES.update({S + p: (p, "verbatim", 0o644) for p in VERBATIM_DATA})
 FILES.update({S + STRATA + n: (STRATA + n + ".in", "template", 0o644)
               for n in ("strata-ad427-c262k-p2-compact.json", "strata-uncensored-c262k-p2-compact.json")})
 FILES.update({S + HY4 + n: (HY4 + n + ".in", "template", 0o644) for n in ("hy4-flash-sq64-c128k.json",)})
+FILES.update({S + QWEN4 + n: (QWEN4 + n + ".in", "template", 0o644) for n in ("qwen4-35b-a3b-q6-c1m.json",)})
 FILES.update({S + INKLING + n: (INKLING + n + ".in", "template", 0o644) for n in ("inkling-2-mini-sq20-c128k-p2.json",)})
 FILES.update({LA + f"com.local.{n}.plist": (f"platform/launchd/com.local.{n}.plist.in", "template", 0o644)
               for n in AGENTS})
@@ -72,7 +76,7 @@ FILES[ENV_FILE] = (None, "env", 0o600)
 # written where launchd would load it.
 RENDER_ONLY = {LA + "com.local.gpu-lock-watchdog.plist": ("platform/launchd/com.local.gpu-lock-watchdog.plist.in",
                                                            "template", 0o644)}
-PATH_VALUES = ("MODELS", "STRATA_RELEASE", "STRATA_EXE", "STRATA_VISION_EXE", "HY4_RELEASE")
+PATH_VALUES = ("MODELS", "STRATA_RELEASE", "STRATA_EXE", "STRATA_VISION_EXE", "HY4_RELEASE", "QWEN4_RELEASE")
 VALUE_NAMES = PATH_VALUES + ("TRUSTED_PROXY", "SHARE_BASE", "FETCH_HOSTS")
 PLACEHOLDER = re.compile(r"@([A-Z][A-Z0-9_]*)@")
 # Values go unquoted into llama-swap `cmd` lines, JSON strings, plists and the env file: plain characters only.
@@ -88,10 +92,13 @@ def serving_root(home):
 def default_values(home):
     """Values for a machine restored from this repo alone: Strata built by tools/native.py, weights in ~/models,
     no trusted proxy in front of the gateway. HY4_RELEASE (the release whose build-hy4/bin/strata-hy4-metal and
-    server.py run Hy4-Flash) is not here: when the values file does not name it, it is STRATA_RELEASE."""
+    server.py run Hy4-Flash) is not here: when the values file does not name it, it is STRATA_RELEASE.
+    QWEN4_RELEASE (build-metal-q4lite/strata, build-vision/bin/strata-vision and server.py of the Qwen4-35B-A3B
+    entry) is the separate pinned checkout `strata-qwen4` built by tools/native.py."""
     lock = json.loads((ROOT / "native.lock.json").read_text())
     release = ROOT / ".local/src" / f"strata-{lock['sources']['strata']['revision'][:12]}"
-    return {"MODELS": str(Path(home) / "models"), "STRATA_RELEASE": str(release),
+    qwen4 = ROOT / ".local/src" / f"strata-qwen4-{lock['sources']['strata-qwen4']['revision'][:12]}"
+    return {"MODELS": str(Path(home) / "models"), "STRATA_RELEASE": str(release), "QWEN4_RELEASE": str(qwen4),
             "STRATA_EXE": str(release / "build-metal-serving/strata"),
             "STRATA_VISION_EXE": str(release / "build-vision/bin/strata-vision"),
             "TRUSTED_PROXY": "127.0.0.1", "SHARE_BASE": "http://127.0.0.1:8080", "FETCH_HOSTS": ""}

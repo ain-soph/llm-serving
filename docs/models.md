@@ -13,31 +13,33 @@
 | 系统预留 | 2,872 MiB | 空载时 macOS 自己 wired 的部分 |
 | 常驻嵌入 `embeddinggemma-2` | 3,160 MiB | 永远加载，不参与调度，直接从池里扣掉 |
 | **调度池**（`bin/gpu-pool`） | **82,032 MiB** | 88,064 − 2,872 − 3,160 |
-| 聊天模型 `qwen3.8-flash-next` 预约 | 69,500 MiB | 默认模型，开机预加载，空闲不卸载 |
-| **Flash-Next 旁边剩余** | **12,532 MiB** | 其他入口的预约之和不超过这个数才能与它同驻 |
+| 聊天模型 `qwen4-35b-a3b` 预约 | 51,000 MiB | 默认模型（2026-12-04 起），开机预加载，空闲不卸载 |
+| **Qwen4 旁边剩余** | **31,032 MiB** | 其他入口的预约之和不超过这个数才能与它同驻 |
+| 聊天模型 `qwen3.8-flash-next` 预约 | 69,500 MiB | 12-04 前的默认模型，现在按需（ttl 600）；旁边只剩 12,532 MiB，与 Qwen4 互斥 |
 
 规则（llama-swap 容量路由，`platform/llama-swap/config.yaml`）：
 
 - 每个入口声明 `capacities.gpu`（实测 wired 峰值 + 余量）。新请求的模型放不下时，llama-swap 卸下“损失最小”的一组模型
   （`evict_cost` 之和最小）再加载；卸载前等在途请求结束。
-- `evict_cost`：Flash-Next 100、Flash-Next Uncensored 50、`hy4-flash`／ASR／TTS／人声分离／`fish-drama-3`／PE 扩写器 10、其余 0（图片 `-pe` 为 1）。
+- `evict_cost`：`qwen4-35b-a3b` 100、Flash-Next 与 Flash-Next Uncensored 50（12-04 前 Flash-Next 为 100）、`hy4-flash`／ASR／TTS／人声分离／`fish-drama-3`／PE 扩写器 10、其余 0（图片 `-pe` 为 1）。
   所以位置不够时先卸图片、嵌入、重排、决策，聊天模型最后才卸。
 - **独占入口**（`minimax-h3-video`、`fish-drama-3`）预约等于整个池：加载时卸下所有其他入口（常驻嵌入除外）。
-- `ttl`：空闲多久后自动卸下。Flash-Next 与常驻嵌入不卸；嵌入／重排／决策 1800 s；多数其他入口 600 s；PE 扩写器 300 s；视频 120 s。
-  会挤掉 Flash-Next 的入口（`hy4-flash`、`mammoth-1`、`fish-drama-3`、`minimax-h3-image-pe`）都用 600 s 或更短，空出来后 Flash-Next 在下一次请求时重载。
+- `ttl`：空闲多久后自动卸下。`qwen4-35b-a3b` 与常驻嵌入不卸；Flash-Next 600 s；嵌入／重排／决策 1800 s；多数其他入口 600 s；PE 扩写器 300 s；视频 120 s。
+  会挤掉常驻模型的入口（Flash-Next 两个、`hy4-flash`、`mammoth-1`、`fish-drama-3`、`minimax-h3-image-pe`）都用 600 s 或更短，空出来后常驻模型在下一次请求时重载。
 - 预约只是调度用的账，不等于整机内存：零拷贝映射的权重还占页缓存。实测同驻时出现过压缩内存（几 GB），没有失败，见第 3 节。
 
 ## 2. 模型总表
 
 加载方式：**常驻** = 永不卸载；**按需** = 第一次请求时加载、空闲 ttl 后卸下；**独占** = 加载时卸下其他所有入口；
 **归档** = 权重在另一台机器的归档盘上，第一次请求时由 `bin/archive-restore` 拷回并校验 SHA-256 后再启动。
-“同驻 FN” = 能否与已加载的 Flash-Next 同时驻留（只看预约，≤ 12,532 MiB 即可）。
+“同驻 FN” = 能否与已加载的 Flash-Next 同时驻留（只看预约，≤ 12,532 MiB 即可）。2026-12-04 起常驻的是 `qwen4-35b-a3b`（51,000），与它同驻只要 ≤ 31,032 MiB。
 
 | 模型 ID | 用途 | 引擎 | 权重精度 | 预约 MiB | 实测 wired 峰值 | 加载方式 | 同驻 FN |
 | --- | --- | --- | --- | ---: | --- | --- | :---: |
-| `qwen3.8-flash-next` **（默认）** | 聊天、视觉、工具，262K × 2 路 | Strata Metal | AD-4.27 混合（专家 IQ4_NL／IQ3_S／IQ2_S，dense Q8_0，主体约 3.57 bpw），MTP Q2_0，KV INT8 | 69,500 | +68,468–68,489 MiB（11-24） | 常驻（预加载） | — |
+| `qwen3.8-flash-next`（12-04 前默认，现按需） | 聊天、视觉、工具，262K × 2 路 | Strata Metal | AD-4.27 混合（专家 IQ4_NL／IQ3_S／IQ2_S，dense Q8_0，主体约 3.57 bpw），MTP Q2_0，KV INT8 | 69,500 | +68,468–68,489 MiB（11-24） | 按需（ttl 600，12-04 起；之前常驻） | — |
 | `qwen3.8-flash-next-uncensored` | 同上，去审查权重 | 同上 | 同上 | 69,500 | +65,684 MiB（11-22，chunk 2048 之前） | 按需，**本机常驻权重**（用户 11-28：永不归档） | 否（互斥） |
 | `hy4-flash` | 按需聊天、视觉，128K，一次一个请求 | Strata Hy4 Metal | SQ-64（路由专家约 3.0 bpw）+ Engram Q8（页缓存，不 wired），KV fp16 MLA | 71,000 | +68,037 MiB（服务峰值，11-23） | 按需，**归档**（122 GB，11-30） | **否**（分时切换） |
+| `qwen4-35b-a3b` | 按需聊天、视觉、工具、思考档位 off/low/high/xhigh，原生 1M（1,048,576）× 1 路 | Strata Metal（上游 v0.2.27，`QWEN4_RELEASE`） | unsloth UD-Q6_K_XL：路由专家 Q6_K（6.56 bpw），dense Q8_0；n-gram 表 Q8_0（页缓存，不 wired）；MTP 草稿头 q8_0；KV INT8 | 51,000 | +48,325 MiB（917K token 请求，12-04）；+48,904（195K 测试会话） | **常驻（预加载，默认，12-04 起）**；本机权重约 51 GiB，主干另有归档副本 | **否**（分时切换） |
 | `embeddinggemma-2` | 文本嵌入（RAG） | MLX | BF16 权重，FP32 激活 | 不占池（预留 3,160） | +2,680 MiB | **常驻** | 是 |
 | `embeddinggemma-2-multimodal` | 图片／音频／视频嵌入 | llama.cpp | BF16 | 3,500 | +2,996 MiB | 按需 | 是 |
 | `qwen3-embedding-0.6b`／`4b`／`8b` | 文本嵌入，32K 输入 | MLX | FP16／FP16／按层类 W8A8 | 3,500／12,000／10,500 | +2,729／+11,218／9,983 MiB（32K 输入） | 按需，**归档**（16 GB，11-28） | 是 |
@@ -78,6 +80,8 @@
 - `:worker` 后缀（`qwen3.8-flash-next:worker`）是同一个已加载模型的别名，不另占内存，不在 `/v1/models` 里。
 
 ## 3. 能否并存
+
+**2026-12-04 起常驻的是 `qwen4-35b-a3b`（51,000，剩余 31,032 MiB）**：下表能与 Flash-Next 同驻的组合都能与它同驻；按预约，`moss-audio-8b-*`／`moss-music-8b-*`（29,000）、`mammoth-1`（28,500）、`fireredasr2-aed-lid`（14,000）也放得下（未实测同驻）。改写类图片流程仍会卸下 Qwen4：`qwen-image-2.1-turbo-pe` 用 Flash-Next 改写，`minimax-h3-image-pe` 需扩写器 30,000 + 图片 10,000。Flash-Next、`hy4-flash`、视频、`fish-drama-3` 与它互斥。
 
 **与 Flash-Next 同驻**（剩余 12,532 MiB）：
 
@@ -133,6 +137,7 @@
 
 | 模型 | 设置 | prefill tok/s | decode tok/s | 出处 |
 | --- | --- | --- | --- | --- |
+| `qwen4-35b-a3b` | 单路，1M ctx，MTP q8_0 | 4K 5,044；26K 4,806；116K 4,650；195K 4,486；917K 3,188 | 165–172（短提示）；156（116K）；108（917K）；无 MTP 136–142 | 12-04 上线会话 |
 | `qwen3.8-flash-next` | 单路 | 2K 约 2,150；8K 约 2,850；26–32K 约 3,105；104–128K 约 3,050 | 154.0–154.4 | 11-24 `a21ef5378`；11-23 chunk 2048 |
 | 同上 | 2 路同时 | 两路各约 258K 合计 2,891 | 合计 172.6–180.5 | 11-24 |
 | 同上 | 4 路（2 路运行、2 路排队） | — | 合计 175.6–180.3 | 11-24 |

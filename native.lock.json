@@ -6,6 +6,11 @@
       "revision": "d0e0f3115d2181a943b5e05a15e5e9ab9c3fccd4",
       "license": "MIT"
     },
+    "strata-qwen4": {
+      "url": "https://github.com/ain-soph/Strata.git",
+      "revision": "117c554a849ee34b46be7055de552d32fb1aa2b1",
+      "license": "MIT"
+    },
     "h3": {
       "url": "https://github.com/ain-soph/h3.c.git",
       "revision": "684921d1091e7a31d2eb800962b207d3dd0eb142",

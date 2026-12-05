@@ -1,0 +1,40 @@
+# Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B rev 849378c8, Apache-2.0, released 2026-12-03): the RESIDENT default chat model (preloaded, config.yaml hooks; user 2026-12-04 「常驻模型换成qwen 4」).
+# Engine: Strata Metal = upstream v0.2.27 (ain-soph/Strata branch qwen4, 117c554a8; geometry q4_lite) built in
+# ${env.QWEN4_RELEASE}/build-metal-q4lite (+ build-vision/bin/strata-vision), behind that release's server.py.
+# Engine config services/text/qwen4-35b-a3b/configs/qwen4-35b-a3b-q6-c1m.json(.in):
+#   weights unsloth UD-Q6_K_XL trunk (routed experts Q6_K 6.56 bpw, dense/attention/GDN/HC Q8_0; ~/models/qwen4-35b-a3b-ud-q6kxl,
+#   wrapped as one Metal buffer = wired), PLE n-gram table Q8_0 21.8 GB (direct reads through the page cache, NOT wired),
+#   mmproj-BF16 vision tower, MTP drafter q8_0 (STRATA_METAL_MTP_GGUF; without it Metal loads the q2_0 drafter) with
+#   --spec 3 --spec-min-p 0.5 (sweep 2026-12-04: +5 % over q2_0, greedy output identical to no-MTP).
+#   Native 1,048,576 ctx (official config: max_position_embeddings 1048576, rope default, no YaRN); --yarn-orig-ctx 1048576
+#   only silences the engine's generic "trained context 262144" warning (rope type none: no numeric effect).
+#   KV int8 (Metal window), allocated for the full context at load: ~11.9 KB/token (12.49 GB per 1M slot).
+#   ONE slot: upstream v0.2.27 Metal runs batch windows slot by slot and turns MTP off with >1 active slot, so more slots
+#   give no throughput (cap1 2026-12-04: 1M x2 -> 25-28 tok/s per stream, wired peak 73.5 GB; 262K x4 -> ~38 tok/s per stream,
+#   peak 63.9 GB). Further requests queue in the server. server.py parks up to 4 conversations (host RAM, sized from free RAM).
+# Memory (M5 Ultra, exclusive, vm_stat wired delta above the idle baseline; deploy/cap in the run dir): loaded +43,084 MiB;
+#   917,591-token request (needle found, prefill 3,188 tok/s, decode 108 tok/s) peak +48,325 MiB (abs 51,817).
+#   Capacity 51000 = delta peak + ~2.7 GB. Does not fit beside Flash-Next (69500; pool ~82 GB): llama-swap swaps them.
+#   Resident since 2026-12-04 (was on demand, ttl 600, evict_cost 10): no ttl (never unloaded on idle) and evict_cost 100,
+#   the highest of the chat entries, so smaller on-demand models evict others first; ~31 GB of pool stays for neighbours.
+#   A Flash-Next / hy4 / uncensored request still unloads it (capacity); it comes back on its next request (~15-20 s), and
+#   at llama-swap start (preload). After an exclusive gpu-lock llama-swap resumes with nothing loaded (as before).
+# Error vs FP32 reference (5 x 1000 tokens): top-1 93.49 %, KL 0.046 (reports/qwen4-35b-a3b.md).
+# Weights: ~/models/qwen4-35b-a3b-ud-q6kxl is archived to the model archive (manifest ~/models/qwen4-35b-a3b-ud-q6kxl.archive);
+# archive-restore copies it back on demand when evicted.
+models:
+  "qwen4-35b-a3b":
+    name: "Qwen4-35B-A3B"
+    description: "Qwen4-35B-A3B UD-Q6_K_XL on Strata Metal, 1M ctx, MTP, text + images, reasoning_effort off/low/high/xhigh; resident default chat model"
+    cmd: >
+      ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model qwen4-35b-a3b --model qwen4-35b-a3b-ud-q6kxl --
+      ${env.LLM_SERVING}/.venv/bin/python ${env.QWEN4_RELEASE}/terminal/serve/server.py
+      --engine strata --config ${env.LLM_SERVING}/services/text/qwen4-35b-a3b/configs/qwen4-35b-a3b-q6-c1m.json
+      --host 127.0.0.1 --port ${PORT}
+    env:
+      - "XDG_CONFIG_HOME=${env.LLM_SERVING}/services/text/qwen4-35b-a3b/config"
+    checkEndpoint: /health
+    concurrencyLimit: 8
+    capacities:
+      gpu: 51000
+    evict_cost: 100

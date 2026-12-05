@@ -32,7 +32,8 @@ class InstallServingTests(unittest.TestCase):
         self.values = self.home / "values.json"
         self.values.write_text(json.dumps({"MODELS": "~/weights", "STRATA_RELEASE": "~/strata",
                                            "STRATA_EXE": "~/strata/build/strata",
-                                           "STRATA_VISION_EXE": "/opt/vision/strata-vision"}))
+                                           "STRATA_VISION_EXE": "/opt/vision/strata-vision",
+                                           "QWEN4_RELEASE": "~/strata-qwen4"}))
         self.root = self.home / "llm-serving"
         self.key = self.home / inst.KEY
 
@@ -102,6 +103,18 @@ class InstallServingTests(unittest.TestCase):
         self.assertIn("${env.HY4_RELEASE}/terminal/serve/server.py", cmd)
         self.assertEqual(cmd[cmd.index("--config") + 1],
                          "${env.LLM_SERVING}/services/text/hy4-flash/configs/hy4-flash-sq64-c128k.json")
+        # Qwen4-35B-A3B: its own release (QWEN4_RELEASE), engine build-metal-q4lite + build-vision of that release
+        self.assertEqual(env["QWEN4_RELEASE"], str(self.home / "strata-qwen4"))
+        q4 = json.loads((self.root / "services/text/qwen4-35b-a3b/configs/qwen4-35b-a3b-q6-c1m.json").read_text())
+        self.assertEqual(q4["exe"], str(self.home / "strata-qwen4/build-metal-q4lite/strata"))
+        self.assertEqual(q4["vision"]["exe"], str(self.home / "strata-qwen4/build-vision/bin/strata-vision"))
+        self.assertEqual(q4["cwd"], str(self.home / "strata-qwen4"))
+        self.assertTrue(q4["tokenizer"].startswith(str(self.home / "weights") + "/qwen4-35b-a3b-ud-q6kxl/"))
+        conf = yaml.safe_load((self.root / "platform/llama-swap/conf.d/qwen4.yaml").read_text())
+        cmd = conf["models"]["qwen4-35b-a3b"]["cmd"].split()
+        self.assertIn("${env.QWEN4_RELEASE}/terminal/serve/server.py", cmd)
+        self.assertEqual(cmd[cmd.index("--config") + 1],
+                         "${env.LLM_SERVING}/services/text/qwen4-35b-a3b/configs/qwen4-35b-a3b-q6-c1m.json")
         ink = json.loads((self.root / "services/text/inkling-2-mini/configs/inkling-2-mini-sq20-c128k-p2.json").read_text())
         self.assertEqual(ink["exe"], str(self.home / "strata/build-inkling-serving/strata-inkling"))
         self.assertEqual(ink["cwd"], str(self.home / "strata"))
@@ -150,6 +163,8 @@ class InstallServingTests(unittest.TestCase):
         self.assertEqual(v["MODELS"], str(self.home / "models"))
         self.assertEqual(v["SERVING_ROOT"], str(self.root))
         self.assertEqual(v["HY4_RELEASE"], v["STRATA_RELEASE"])
+        q4rev = lock["sources"]["strata-qwen4"]["revision"][:12]
+        self.assertEqual(v["QWEN4_RELEASE"], str(ROOT / ".local/src" / f"strata-qwen4-{q4rev}"))
         own = self.home / "own.json"
         own.write_text(json.dumps({"HY4_RELEASE": "~/hy4-release"}))
         self.assertEqual(inst.load_values(self.home, own)["HY4_RELEASE"], str(self.home / "hy4-release"))

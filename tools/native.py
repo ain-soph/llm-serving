@@ -62,9 +62,9 @@ def metal_headers():
     return dest
 
 
-def cmake(source, build, flags, targets, jobs):
-    run(["cmake", "-S", source, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", *flags])
-    run(["cmake", "--build", build, "--parallel", jobs, "--target", *targets])
+def cmake(source, build, flags, targets, jobs, env=None):
+    run(["cmake", "-S", source, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", *flags], env=env)
+    run(["cmake", "--build", build, "--parallel", jobs, "--target", *targets], env=env)
 
 
 def build(name, jobs):
@@ -94,6 +94,18 @@ def build(name, jobs):
                     ["cmake", "-S", "engine/src/inkling2", "-B", "build-inkling-serving", "-G", "Ninja",
                      "-DCMAKE_BUILD_TYPE=Release"],
                     ["cmake", "--build", "build-inkling-serving", "--target", "strata-inkling"]]
+    elif name == "strata-qwen4":
+        # Qwen4-35B-A3B entry (conf.d/qwen4.yaml): ain-soph/Strata branch qwen4 (upstream v0.2.27+), engine built for
+        # the q4_lite geometry (qwen4exp) into build-metal-q4lite, own vision tower into build-vision
+        xcode = Path("/Applications/Xcode.app/Contents/Developer")
+        if xcode.is_dir():
+            env.setdefault("DEVELOPER_DIR", str(xcode))
+        flags = [f"-DMETAL_CPP_DIR={metal_headers()}", "-DSTRATA_OWN_CPU_QUANT=ON", "-DSTRATA_GEOMETRY=q4_lite"]
+        cmake(src / "engine/metal", src / "build-metal-q4lite", flags, ["strata"], jobs, env)
+        vision_flags = ["-DSTRATA_VISION_CUDA=OFF", "-DSTRATA_VISION_METAL=ON", "-DSTRATA_PORTABLE=OFF"]
+        cmake(src / "terminal/tools/vision", src / "build-vision", vision_flags, ["strata-vision"], jobs, env)
+        products = [src / "build-metal-q4lite/strata", src / "build-vision/bin/strata-vision"]
+        commands = [flags, vision_flags]
     elif name == "h3":
         run(["make", "-j", jobs, "h3", "h3_pack_int8"], src)
         products = [src / "h3", src / "h3_pack_int8"]
@@ -139,7 +151,7 @@ def build(name, jobs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("component", choices=["strata", "h3", "indextts", "nemo", "all"])
+    parser.add_argument("component", choices=["strata", "strata-qwen4", "h3", "indextts", "nemo", "all"])
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 12))
     a = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
@@ -151,7 +163,7 @@ def main():
             parser.error(f"Missing {tool}; run bootstrap.sh and install Apple Command Line Tools")
     run(["xcrun", "--find", "clang"])
     # "all" = the engines in service; nemo (Nemotron ASR, retired 2026-11-18) and indextts (retired 2026-11-30) only when named
-    for name in (["strata", "h3"] if a.component == "all" else [a.component]):
+    for name in (["strata", "strata-qwen4", "h3"] if a.component == "all" else [a.component]):
         build(name, a.jobs)
 
 
