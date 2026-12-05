@@ -59,10 +59,15 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 ## Codex 可执行文件
 
 `codex-select` 的顺序：环境变量 `LLM_COLLAB_CODEX_BIN`（写在 `llm-collab.local.env`）→ Codex app-server daemon 在
-`~/.codex/packages/app-server-daemon/releases/<版本>-*/bin/codex` 装的同版本副本 → `PATH` 上的 `codex`。
-原因：Homebrew Caskroom 里那份 `codex-code-mode-host` 曾卡在 `_dyld_start`（去掉 quarantine 也没用，复制一份同一文件就能启动），
-委派 Codex 的每次工具调用都以 “gRPC code-mode host timed out waiting for session opening response” 超时。
-daemon 副本与 Homebrew 版本号相同、内容一致，所以优先用它没有副作用；`brew reinstall --cask codex` 修好后两者等价。
+`~/.codex/packages/app-server-daemon/releases/<版本>-*/bin/codex` 装的与 Homebrew 同版本的副本 → daemon 的当前版本
+`~/.codex/packages/app-server-daemon/current/bin/codex`（版本可以不同）→ daemon 里版本最新的 release → `PATH` 上的 `codex`。
+原因：Homebrew Caskroom 里那份 `codex-code-mode-host` 卡在 `_dyld_start`（去掉 quarantine 也没用，复制一份同一文件就能启动），
+委派 Codex 的每次工具调用都以 “gRPC code-mode host timed out waiting for session opening response” 超时，Codex 打不开 shell。
+2026-12-04 复发：daemon 自动升到 0.174.0 并删了旧版本，Homebrew 还是 0.172.0，没有同版本副本，旧脚本退回了 Caskroom 那份
+（bridge-be2c983e 两个回合都没有 shell）。现在只要装了 daemon 就不会再用 Caskroom 的二进制；版本与 Homebrew 不同没有影响
+（每回合新起 `codex app-server --stdio`，协议由同一个二进制两端提供）。核对：`<bridge>/codex-select --version`，
+`get_collaboration` 的 `preflight` 里 `provider:codex` 的 `version` 也是这个版本。回滚：
+`cp -p ~/llm-serving/.backup/platform/agent-bridge/codex-select.20261204-daemon-current ~/llm-serving/platform/agent-bridge/codex-select`（立即生效，无需重连）。
 
 ## Codex 委派：app-server（2026-11-30 起）
 

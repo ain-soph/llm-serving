@@ -262,11 +262,25 @@ class TemplateTests(unittest.TestCase):
                                       capture_output=True, text=True).stdout.strip()
 
             self.assertEqual(run(), "cask")
+            # The daemon auto-updated past the Homebrew version and pruned the same-version copy: newest release.
+            releases = base / "home/.codex/packages/app-server-daemon/releases"
+            for name in ("9.9.0-test-arch", "9.10.0-test-arch"):
+                (releases / name / "bin").mkdir(parents=True)
+                (releases / name / "bin/codex").write_text(f"#!/bin/sh\necho {name}\n")
+                (releases / name / "bin/codex").chmod(0o755)
+            self.assertEqual(run(), "9.10.0-test-arch")
+            # The daemon's current release wins over the newest directory.
+            (releases.parent / "current").symlink_to(releases / "9.9.0-test-arch")
+            self.assertEqual(run(), "9.9.0-test-arch")
+            # A same-version copy still wins over both.
             daemon.mkdir(parents=True)
             (daemon / "codex").write_text("#!/bin/sh\necho daemon\n")
             (daemon / "codex").chmod(0o755)
             self.assertEqual(run(), "daemon")
             self.assertEqual(run(LLM_COLLAB_CODEX_BIN=str(cask / "codex")), "cask")
+            # No codex on PATH: the daemon copy is still used.
+            (base / "bin/codex").unlink()
+            self.assertEqual(run(), "9.9.0-test-arch")
 
 
 class InstallAgentsCliTests(unittest.TestCase):

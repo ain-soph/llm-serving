@@ -2,25 +2,34 @@
 # Codex CLI used for bridge-delegated turns and quota checks (llm-collab.json providers.codex).
 # Tracked as platform/agent-bridge/codex-select (the bridge directory; tools/install_agents.py).
 #
-# Order: LLM_COLLAB_CODEX_BIN if set, else the Codex app-server daemon's copy of the same version as the `codex`
-# on PATH, else that `codex`. Reason: Homebrew's Caskroom copy of codex-code-mode-host hung in _dyld_start even
-# after the quarantine was removed (a fresh copy of the same file started fine), so every delegated Codex tool
-# call timed out with "gRPC code-mode host timed out waiting for session opening response". The daemon installs a
-# byte-identical build of the same version under ~/.codex/packages; prefer it when present. Harmless once
-# `brew reinstall --cask codex` fixes the Caskroom host: both copies are the same build.
+# Order: LLM_COLLAB_CODEX_BIN if set; else the Codex app-server daemon's copy of the same version as the `codex`
+# on PATH; else the daemon's current release (any version); else the newest daemon release; else that `codex`.
+# Reason: Homebrew's Caskroom copy of codex-code-mode-host hangs in _dyld_start (quarantined cask install; a fresh
+# copy of the same file starts fine), so every delegated Codex tool call times out with "gRPC code-mode host timed
+# out waiting for session opening response". The daemon keeps its own working copies under ~/.codex/packages but
+# auto-updates and prunes old releases, so a same-version copy disappears as soon as the daemon moves past the
+# Homebrew version (2026-12-04: Homebrew 0.172.0, daemon 0.173.0/0.174.0 -> fell through to the hanging cask
+# copy). Falling back to the daemon's current release keeps the bridge off the Caskroom binaries whenever the daemon
+# is installed; the PATH `codex` is used only when no daemon copy exists at all.
 set -eu
 if [ -n "${LLM_COLLAB_CODEX_BIN:-}" ]; then exec "$LLM_COLLAB_CODEX_BIN" "$@"; fi
+daemon_root="${HOME:-}/.codex/packages/app-server-daemon"
 codex=$(command -v codex || true)
-if [ -z "$codex" ]; then echo "codex-select: codex not found on PATH" >&2; exit 127; fi
-# Homebrew cask layout: <prefix>/Caskroom/codex/<version>/bin/codex (or .../<version>/codex).
-real=$(realpath "$codex" 2>/dev/null || printf '%s\n' "$codex")
-dir=$(dirname -- "$real")
-case "$dir" in */bin) dir=$(dirname -- "$dir") ;; esac
-version=$(basename -- "$dir")
-case "$version" in
-  [0-9]*.[0-9]*)
-    for daemon in "${HOME:-}/.codex/packages/app-server-daemon/releases/$version"-*/bin/codex; do
-      if [ -x "$daemon" ]; then exec "$daemon" "$@"; fi
-    done ;;
-esac
+if [ -n "$codex" ]; then
+  # Homebrew cask layout: <prefix>/Caskroom/codex/<version>/bin/codex (or .../<version>/codex).
+  real=$(realpath "$codex" 2>/dev/null || printf '%s\n' "$codex")
+  dir=$(dirname -- "$real")
+  case "$dir" in */bin) dir=$(dirname -- "$dir") ;; esac
+  version=$(basename -- "$dir")
+  case "$version" in
+    [0-9]*.[0-9]*)
+      for daemon in "$daemon_root/releases/$version"-*/bin/codex; do
+        if [ -x "$daemon" ]; then exec "$daemon" "$@"; fi
+      done ;;
+  esac
+fi
+if [ -x "$daemon_root/current/bin/codex" ]; then exec "$daemon_root/current/bin/codex" "$@"; fi
+newest=$(ls -d "$daemon_root"/releases/*/bin/codex 2>/dev/null | sort -t/ -V | tail -n 1 || true)
+if [ -n "$newest" ] && [ -x "$newest" ]; then exec "$newest" "$@"; fi
+if [ -z "$codex" ]; then echo "codex-select: codex not found on PATH or in the app-server daemon" >&2; exit 127; fi
 exec "$codex" "$@"
