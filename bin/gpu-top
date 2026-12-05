@@ -384,6 +384,9 @@ def build(locks=LOCKS, swap=True, now=None, procs=None, clock=time.time):
     q = [(a, n, mb_of(t, pool)) for a, n, t, _ in tickets if n not in stale_names]
     yielding = {n for _, n, _ in q if priority[n]["yielding"]}
     dead = grow_deadlock(pool, live, q)
+    preload, preload_mb = resident_models(locks)
+    ballast_mb = sum(h["mb"] for h in holders if not h["stale"] and not h["exclusive"] and not h["via_swap"])
+    other_mb = sum(live.values()) - ballast_mb
     waiting = waiting_procs(procs)
     queue = []
     for pos, (arrived, name, text, mt) in enumerate(tickets, 1):
@@ -399,6 +402,15 @@ def build(locks=LOCKS, swap=True, now=None, procs=None, clock=time.time):
                     refused = True
         ok, why, backfill_in = (False, "stale: dropped on the next gpu-lock call", None) if stale else \
             may_take(name, pool, live, q, turns, now, yielding)
+        # gpu-lock 2026-12-05: shared shares with placeholders leave room for the resident (preloaded) models
+        if preload_mb and mb < pool and not re.search(r"(?m)^ballast: no$", text):
+            if (mb + 999) // 1000 * 1000 + preload_mb > pool:
+                refused = True
+            elif ok:
+                own = next((h["mb"] for h in holders if h["name"] == name and not h["via_swap"]), 0)
+                if (ballast_mb - own + mb + 999) // 1000 * 1000 + other_mb + preload_mb > pool:
+                    ok, why = False, (f"waits for room beside the resident model(s) {', '.join(preload)} "
+                                      f"(shared shares beside them: at most {(pool - preload_mb) // 1000 * 1000} MB)")
         estimate = re.search(r"(?m)^estimate_s: ([1-9][0-9]{0,7})$", text)
         turn_s = int(now - turns[name]) if name in turns else None
         status = "deadlock" if refused else "stale" if stale else "ready" if ok else "waiting"
@@ -455,6 +467,17 @@ def placeholders(locks, procs):
         out["slots"][int(m[1])] = {"pid": pid, "alive": alive(pid, procs), "live": (d / f"slot-{m[1]}.live").exists()}
     out["held_mb"] = sum(k for k, v in out["slots"].items() if v["alive"])
     return out
+
+
+def resident_models(locks):
+    """([ids], MB): llama-swap's preloaded models with a GPU capacity (gpu-lock keeps room for them beside shared
+    shares), from the lsw-capacities cache; ([], 0) when it is missing."""
+    try:
+        d = json.loads((locks / "lsw-capacities.json").read_text())
+        ids = [m for m in d.get("preload") or [] if (d["models"].get(m) or {}).get("gpu")]
+        return ids, sum(d["models"][m]["gpu"] for m in ids)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return [], 0
 
 
 def lock_allowance(snap, locks, pool):

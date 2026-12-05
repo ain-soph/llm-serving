@@ -51,7 +51,8 @@ llama-swap 配置改动。调研、下载、编译、写文件和只用 CPU 的�
 - 把 GPU 工作集中在一个会话里（最长约 90 分钟；每 ≤20 分钟 `gpu-lock heartbeat NAME`；60 分钟没有心跳的份额会被丢弃），
   安排测试顺序以减少模型重复加载。
 - **llama-swap 怎么配合（2026-12-02 起，用户批准；设计见 `reports/gpu-lock-budget-admission.md`）**：
-  - **共享份额（MB < 池）不再暂停 llama-swap。** gpu-lock 在 llama-swap 里加载"占位模型" `gpu-reserve-<MB>`
+  - **共享份额（MB < 池）不再暂停 llama-swap**，也不挤掉常驻模型：带占位的共享份额合计不超过 池 − 常驻模型
+    （见[常驻模型保留](#常驻模型保留2026-12-05)；现在 31000 MB）。 gpu-lock 在 llama-swap 里加载"占位模型" `gpu-reserve-<MB>`
     （`platform/llama-swap/conf.d/gpu-reserve.yaml`，大小 1000/2000/…/64000 MB），合计 = 所有共享份额之和向上取整到
     1000 MB 的二进制分解（例如 34000 = 32000 + 2000），并给每个占位挂一个一直不结束的请求（`bin/lsw-ballast` 的
     hold 进程）。llama-swap 不会逐出有在途请求的模型，所以它自己的容量路由器替你守住这块内存：放得下的模型照常
@@ -124,6 +125,32 @@ lsw-apply，gpu-lock 当时只等用户请求 120 s，23:38:56 打出 "pausing a
 二进制路径）连同 pid 写进 `.locks/lsw-config.started`；`lsw-apply NAME` 发现正在运行的 llama-swap 就是用这份配置
 启动的，就不重启（`--force` 照样重启）。2026-12-04 23:39 那次 apply 本身是需要的（23:28 改了常驻预加载和
 conf.d/qwen4.yaml、strata.yaml），qwen4 也不是被它重启的：23:38:56 的暂停已经卸载了全部模型。
+
+### 常驻模型保留（2026-12-05）
+
+起因：2026-12-05 凌晨，llama-swap 为加载 `gpu-reserve-32000` 逐出了常驻的 qwen4-35b-a3b（51000 MB），用户下一次聊天要
+冷加载。当时一个低优先级共享份额持有 28000 MB（占位 16000 + 8000 + 4000），队列里还有一个 16000 MB 的共享请求；它进场时
+占位目标变成 44000 = 32000 + 8000 + 4000，和 Qwen4 合计 95000 MB 超过池 82032 MB，旧规则只看份额之和 ≤ 池，就放行了。
+32000 不是 28000 被取整放大：占位取整最多多 999 MB；调整份额时"先加后卸"只在新旧槽合计放得进池时才这样做，
+上限以内用到的槽都 ≤ 16000（合计 ≤ 31000），不会挤掉常驻模型。
+
+现在的规则：
+
+- **常驻模型** = llama-swap 配置 `config.yaml` 的 `hooks.on_startup.preload`（`bin/lsw-capacities` 输出的 `preload`），
+  按它们的 `capacities.gpu` 计（2026-12-04 起 qwen4-35b-a3b 51000 MB；embeddinggemma-2 没有 capacities，已在池外）。
+  不写死模型名：改了预加载，规则跟着变。
+- **共享份额（带占位）给常驻模型留地方**：只有当 所有占位（向上取整到 1000 MB）+ 其他份额 + 常驻模型 ≤ 池 时才发放。
+  现在 qwen4 旁边共享份额合计最多 **82032 − 51000 = 31032 → 31000 MB**（占位按 1000 MB 取整）。放不下的请求照常排队
+  （"waiting for shared shares to leave room for the resident model(s) …"）；单个请求本身就放不下（> 31000 MB）时
+  **exit 4** 拒绝：改小，或者申请独占份额（`all`，暂停 llama-swap，仍先等用户回答结束）。持有者扩容同理。
+- `make-room`（gpu-lock 自己卸载模型）不卸载常驻模型。只有独占份额（暂停）或 llama-swap 自己（`--via-swap` 份额要用的
+  大模型，例如 local-worker 的 Flash-Next；用户请求别的大模型）会把它换出；`--via-swap` 份额不受上面的上限限制。
+- **恢复**：每次 gpu-lock 调用（acquire/try/heartbeat/status/sync/release，health-check 的 sync 也算）检查常驻模型：
+  llama-swap 在运行、没暂停、常驻模型既没加载也不在加载、放得下（占位 + `--via-swap` 份额 + 已加载模型 + 它 ≤ 池，
+  即不逐出任何东西），且队列里没有等着的独占请求，就在后台发 `GET /upstream/<model>/`（和 llama-swap 界面的 Load 按钮
+  一样）把它加载回来。一次只发一个（`.locks/resident-warm.pid` 防重复），写进 `.locks/resident.log`，stderr 上提示
+  "gpu-lock: loading the resident model …"。独占份额释放、llama-swap 恢复后同样加载。
+- gpu-top 的队列状态按同一规则推算（读 `.locks/lsw-capacities.json` 里的 `preload`）。
 
 ### 模板：脱离启动的长任务
 

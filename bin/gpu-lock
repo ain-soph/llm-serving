@@ -51,6 +51,13 @@
 #     2026-12-04); it is resumed, with nothing preloaded, when the last holder leaves, unless the next queued request
 #     is exclusive.
 #   - every call repairs the placeholders (dead hold, llama-swap restart); `gpu-lock sync` does only that.
+#   - resident models (2026-12-05): the models llama-swap preloads (config.yaml hooks.on_startup.preload, read by
+#     bin/lsw-capacities; qwen4-35b-a3b since 2026-12-04) keep their room. A shared share with placeholders is granted
+#     only while its placeholders (rounded up to 1000 MB) + the other shares + the resident models' capacities fit the
+#     pool, so placeholders never make llama-swap evict them; a larger shared request is refused (exit 4: ask for less,
+#     or take an exclusive share). make-room never unloads them. Only an exclusive share (pause) or llama-swap itself
+#     (a --via-swap share's model, a user's request for a big model) unloads them, and every call puts them back when
+#     they fit again (GET /upstream/<model>/, detached, logged in .locks/resident.log).
 set -u
 DIR=${GPU_LOCK_DIR:-$HOME/llm-serving/.locks}   # override only for tests
 HOLDERS=$DIR/holders
@@ -338,34 +345,83 @@ consume_age() {
   done
 }
 
+# ---- resident (preloaded) models: PRELOAD_MB (sum of their capacities.gpu), PRELOAD_CAPS ("model:MB ...")
+PRELOAD_MB=; PRELOAD_CAPS=
+preload_info() {
+  [[ -n $PRELOAD_MB ]] && return 0
+  PRELOAD_MB=0 PRELOAD_CAPS=
+  local out helper
+  if [[ -n ${GPU_LOCK_PRELOAD:-} ]]; then out=$GPU_LOCK_PRELOAD    # tests: "model:MB ..."
+  else
+    noswap && return 0
+    helper=$HERE/lsw-capacities; [[ -x $helper ]] || helper=$HOME/llm-serving/bin/lsw-capacities
+    out=$(GPU_LOCK_DIR=$DIR $helper 2>/dev/null | /usr/bin/python3 -I -c '
+import json, sys
+d = json.load(sys.stdin); m = d["models"]
+print(" ".join(f"{x}:{m[x][\"gpu\"]}" for x in d.get("preload") or [] if (m.get(x) or {}).get("gpu")))' 2>/dev/null)
+  fi
+  local w
+  for w in ${=out}; do
+    [[ ${w##*:} == <-> ]] || continue
+    PRELOAD_CAPS+="${PRELOAD_CAPS:+ }$w"; (( PRELOAD_MB += ${w##*:} ))
+  done
+  return 0
+}
+preload_models() { local w; for w in ${=PRELOAD_CAPS}; do echo -n "${w%:*},"; done; }
+# beside_resident BALLAST_MB OTHER_MB: 0 if shared shares of that size leave room for the resident models
+# (placeholders are loaded in 1000 MB steps, so their total is rounded up)
+beside_resident() {
+  (( PRELOAD_MB )) || return 0
+  (( ($1 + 999) / 1000 * 1000 + $2 + PRELOAD_MB <= POOL ))
+}
+resident_limit() { echo $(( (POOL - PRELOAD_MB) / 1000 * 1000 )); }
+
 # 0 if NAME's request fits now and nobody ahead of it has a better claim.
 # A holder asking to grow goes first: it keeps its share while waiting, so making it wait behind a request that
 # needs that share would deadlock both. Its own current share counts as free room for it.
 may_take() {
   local me=$1 free=$(( POOL - $(used) )) initial_free own=0 t n mb arrived stamp=$(now) seq=$(grant_seq) mark yielding=0 ordered
+  local bacc=$(ballast_held_mb) vacc bm grow
+  vacc=$(( $(used) - bacc ))    # shares without placeholders (--via-swap, exclusive)
+  preload_info
   decision_at=$stamp
   initial_free=$free
   if [[ -e $HOLDERS/$me ]]; then
     own=$(mb_of $HOLDERS/$me)
-    mb=$(mb_of $(ticket_of $me)); (( mb <= free + own )); return
+    t=$(ticket_of $me); mb=$(mb_of $t); bm=$(ballast_mb_of $t)
+    (( mb <= free + own )) || return 1
+    if (( bm )) && ! beside_resident $(( bacc - $(ballast_mb_of $HOLDERS/$me) + bm )) $vacc; then
+      wait_reason="growing to $mb MB would not leave room for the resident model(s) $(preload_models | sed 's/,$//') (shared shares beside them: at most $(resident_limit) MB in all)"
+      return 1
+    fi
+    return 0
   fi
   mark=$(field "$(ticket_of "$me")" yield_after)
   [[ $mark == <-> ]] && (( seq <= mark )) && yielding=1
   ordered=$(queue_order "$stamp" "$seq") || { echo "could not sort the GPU queue" >&2; exit 3; }
   for t in ${(f)ordered}; do
-    n=${t#*-}; arrived=${t%%-*}; t=$QUEUE/$t; mb=$(mb_of "$t")
+    n=${t#*-}; arrived=${t%%-*}; t=$QUEUE/$t; mb=$(mb_of "$t"); bm=$(ballast_mb_of "$t")
     if [[ $n == $me ]]; then
-      (( mb <= free )) && return 0
+      if (( mb <= free )); then
+        (( bm )) && ! beside_resident $(( bacc + bm )) $vacc && {
+          wait_reason="waiting for shared shares to leave room for the resident model(s) $(preload_models | sed 's/,$//') (shared shares beside them: at most $(resident_limit) MB in all, $(( $(resident_limit) - bacc - vacc > 0 ? $(resident_limit) - bacc - vacc : 0 )) MB free now)"
+          return 1; }
+        return 0
+      fi
       if (( free < initial_free )); then
         wait_reason="earlier requests have priority; $(( free > 0 ? free : 0 )) MB available for $me"
       fi
       return 1
     fi
     if [[ -e $HOLDERS/$n ]]; then
-      (( mb - $(mb_of $HOLDERS/$n) <= free )) && (( free -= mb - $(mb_of $HOLDERS/$n) ))   # a growing holder: room for its growth
+      grow=$(( mb - $(mb_of $HOLDERS/$n) ))
+      if (( grow <= free )) && { (( ! bm )) || beside_resident $(( bacc - $(ballast_mb_of $HOLDERS/$n) + bm )) $vacc; }; then
+        (( free -= grow ))   # a growing holder: room for its growth
+        if (( bm )); then (( bacc += bm - $(ballast_mb_of $HOLDERS/$n) )); else (( vacc += grow )); fi
+      fi
       continue
     fi
-    if (( mb <= free )); then
+    if (( mb <= free )) && { (( ! bm )) || beside_resident $(( bacc + bm )) $vacc; }; then
       # it fits and came first: its turn. Leave room for it, unless it has let the turn pass for TURN_MAX
       [[ -f $TURNS/$n ]] || now > $TURNS/$n
       (( $(now) - $(<$TURNS/$n) > TURN_MAX )) && continue
@@ -374,6 +430,7 @@ may_take() {
         return 1
       fi
       (( free -= mb ))
+      if (( bm )); then (( bacc += bm )); else (( vacc += mb )); fi
     elif (( $(now) - arrived > BACKFILL_MAX )); then
       wait_reason="backfill blocked by $n (waiting > $(( BACKFILL_MAX / 60 )) min; needs $(( mb - free )) MB more)"
       return 1
@@ -428,7 +485,7 @@ bsync() {
 # llama-swap restart, drop the room of shares that are gone). A pause by someone else while shares are held is kept
 # (paused mode) until they have left, as before.
 ballast_repair() {
-  noswap && return 0
+  noswap && { resident_restore "${1:-repair}"; return 0; }
   local target=0
   paused_mode || target=$(ballast_target)
   if ! bsync $target 0; then echo "WARNING: could not sync the gpu-lock placeholders in llama-swap: $b_error" >&2; return 1; fi
@@ -437,6 +494,42 @@ ballast_repair() {
     echo "llama-swap was paused under the holders: keeping it paused until they leave" >&2
   fi
   [[ -n $b_actions ]] && echo "gpu-lock placeholders: $b_actions (now $b_held MB held)" >&2
+  resident_restore "${1:-repair}"
+  return 0
+}
+# resident_restore REASON: load the resident models again when llama-swap runs, has none of them loaded or starting,
+# and they fit beside the placeholders, the --via-swap shares and the models it has loaded (never evicts anything).
+# Skipped while an exclusive request waits (it would pause llama-swap right after). Detached GET /upstream/<model>/
+# (what llama-swap's own UI "Load" button does); idempotent (.locks/resident-warm.pid); logged in .locks/resident.log.
+resident_restore() {
+  local w m cap st t pidf=$DIR/resident-warm.pid vs=0 cmd
+  [[ -n ${GPU_LOCK_WARM_CMD:-} ]] || ! noswap || return 0
+  preload_info
+  [[ -n $PRELOAD_CAPS ]] || return 0
+  (( b_ok && b_paused == 0 )) || return 0
+  paused_mode && return 0
+  for t in $QUEUE/*(N); do (( $(mb_of $t) >= POOL )) && return 0; done
+  [[ -f $pidf ]] && alive "$(<$pidf)" && return 0
+  for t in $HOLDERS/*(N); do (( $(ballast_mb_of $t) )) || (( vs += $(mb_of $t) )); done
+  local models=${GPU_LOCK_TEST_SWAP_MODELS-$b_models} other=${GPU_LOCK_TEST_OTHER_CAP-$b_other_cap}
+  for w in ${=PRELOAD_CAPS}; do
+    m=${w%:*}; cap=${w##*:}
+    st=${${(M)${=models}:#$m:*}#$m:}
+    [[ $st == (ready|starting) ]] && continue
+    if (( (b_held > b_want ? b_held : b_want) + vs + other + cap > POOL )); then
+      echo "resident model $m is not loaded; it does not fit yet beside placeholders $(( b_held > b_want ? b_held : b_want )) MB, --via-swap shares $vs MB and loaded models $other MB" >&2
+      continue
+    fi
+    echo "$(date '+%F %T') loading resident $m again (${1}; it was ${st:-not loaded})" >> $DIR/resident.log
+    echo "gpu-lock: loading the resident model $m again (${st:-not loaded}; ${1})" >&2
+    cmd=${GPU_LOCK_WARM_CMD:-curl -s -m 900 -o /dev/null -H @$DIR/.warm-auth}
+    if [[ -z ${GPU_LOCK_WARM_CMD:-} ]]; then
+      ( umask 077; print -r -- "Authorization: Bearer $(key)" > $DIR/.warm-auth )
+    fi
+    ${=cmd} "$SWAP_URL/upstream/$m/" </dev/null >/dev/null 2>&1 &!
+    echo $! > $pidf
+    return 0              # one model per call; the next call loads the next
+  done
   return 0
 }
 swap_line() {   # one status line about llama-swap from the last bsync
@@ -551,8 +644,9 @@ phys_ok_ballast() {
     # never one that serves a user's answer: those it keeps (make-room --keep), and it waits for them, however long
     users_check
     if (( elapsed < DRAIN_S + 60 || u_active )); then
-      bsync $target 0 make-room "$u_models" || { phys_fallback "llama-swap API error ($b_error)"; return; }
-      [[ -n $b_unloaded ]] && echo "llama-swap did not make room within ${DRAIN_S} s: unloaded $b_unloaded (agents' requests on them were cut off; models serving users kept: ${u_models:-none})"
+      preload_info
+      bsync $target 0 make-room "$(preload_models)$u_models" || { phys_fallback "llama-swap API error ($b_error)"; return; }
+      [[ -n $b_unloaded ]] && echo "llama-swap did not make room within ${DRAIN_S} s: unloaded $b_unloaded (agents' requests on them were cut off; kept: resident $(preload_models | sed 's/,$//'), serving users ${u_models:-none})"
       [[ -n $b_unloaded ]] && (( u_stuck + u_queued )) && log_cutoffs "unloading $b_unloaded"
       bsync $target 5 || { phys_fallback "llama-swap API error ($b_error)"; return; }
     fi
@@ -617,6 +711,18 @@ update_holder() {  # NAME [new MB] [remaining seconds]; preserve the original ac
   ' "$f" > "$tmp" && mv "$tmp" "$f" || { echo "could not update holder $1" >&2; exit 3; }
 }
 
+# never_beside_resident NAME MB: exit 4 for a shared request with placeholders that could never leave room for the
+# resident models (only an exclusive share may unload them)
+never_beside_resident() {
+  (( $2 < POOL )) && [[ -z $via_swap ]] || return 0
+  preload_info
+  beside_resident $2 0 && return 0
+  echo "REFUSED: a shared share of $2 MB does not fit beside the resident model(s) $(preload_models | sed 's/,$//') ($PRELOAD_MB MB, config.yaml hooks.on_startup.preload):"
+  echo "  shared shares beside them can be at most $(resident_limit) MB in all (pool $POOL MB). Ask for less, or take an"
+  echo "  exclusive share (gpu-lock acquire $1 all; it pauses llama-swap once no user's answer is streaming)."
+  rm -f $(ticket_of $1); exit 4
+}
+
 take() {  # take NAME MB: 0 and a share if possible
   local cur duration=$estimate_s tmp=$HOLDERS/.$1.tmp stamp seq base
   wait_reason=
@@ -627,6 +733,7 @@ take() {  # take NAME MB: 0 and a share if possible
     if [[ -n $explicit ]] && (( $2 != cur )); then
       if (( $2 > cur )); then
         [[ $(field $HOLDERS/$1 ballast) == no ]] && via_swap=1 || via_swap=   # a share keeps its kind
+        never_beside_resident $1 $2
         deadlock_check $1 $2
         join_queue $1 $2
         may_take $1 || { clear_room $1; echo "cannot grow $1 from $cur to $2 MB yet: free $(( POOL - $(used) )) MB; queued, you keep $cur MB meanwhile"; return 1; }
@@ -640,6 +747,7 @@ take() {  # take NAME MB: 0 and a share if possible
     if [[ -n $duration ]]; then update_holder "$1" "" "$duration"; fi
     echo "you already hold a share ($cur MB)"; return 0
   fi
+  never_beside_resident $1 $2
   deadlock_check $1 $2
   join_queue $1 $2
   rm -f $TURNS/$1                                       # polling shows it is here: its turn clock restarts
@@ -735,12 +843,14 @@ release_holder() {
     clear_paused_mode
     bsync $(ballast_target) 0 >/dev/null 2>&1
     swap_resume
+    bsync $(ballast_target) 0 >/dev/null 2>&1 && resident_restore "after $name released its share"
     echo "gpu share released by $name; no holders${head:+, queue: $(queue_list)}"; return
   fi
   # kill the holds and unload the placeholders that are no longer needed (an idle placeholder could stay loaded and
   # be picked over another one by llama-swap's planner: reports/gpu-lock-budget-admission.md T2/T2b)
   bsync $(ballast_target) 0 || echo "WARNING: could not update the placeholders in llama-swap: $b_error (next gpu-lock call retries)"
-  if (( b_paused == 1 && $(nholders) == 0 )); then swap_resume; fi
+  if (( b_paused == 1 && $(nholders) == 0 )); then swap_resume; bsync $(ballast_target) 0 >/dev/null 2>&1; fi
+  (( b_ok )) && resident_restore "after $name released its share"
   if (( $(nholders) > 0 )); then
     echo "gpu share released by $name; still held by: $(holder_list)(placeholders now $b_held MB)"
   else

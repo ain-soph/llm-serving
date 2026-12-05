@@ -552,6 +552,72 @@ class GpuTopTests(unittest.TestCase):
         self.assertIn("waiting for 1 user request(s) on llama-swap [qwen4] to finish before restarting", out)
         self.assertIn("kickstart -k", restarted.read_text())
 
+    # ---- resident (preloaded) models keep their room; only exclusive shares unload them (2026-12-05)
+    def test_shared_shares_leave_room_for_the_resident_model(self):
+        env = dict(GPU_LOCK_PRELOAD="res:5000")                            # pool 10000: shared shares <= 5000 in all
+        lock = lambda *a, **e: subprocess.run([str(LOCK_SCRIPT), *a], env=self.lock_env(**env, **e),  # noqa: E731
+                                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(lock("try", "a", "3000").returncode, 0)
+        r = lock("try", "b", "2500")                                       # 3000 + 2500 -> 6000 MB of placeholders
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("room for the resident model(s) res", r.stdout)
+        self.assertEqual(lock("cancel", "b").returncode, 0)
+        self.assertEqual(lock("try", "b", "2000").returncode, 0)          # exactly 5000: fits
+        r = lock("try", "c", "6000")
+        self.assertEqual(r.returncode, 4, r.stdout)                        # could never fit beside it
+        self.assertIn("at most 5000 MB", r.stdout)
+        self.assertEqual(list((self.locks / "queue").glob("*-c")), [])
+        r = lock("try", "a", "4000")                                       # growing past the limit waits
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(lock("cancel", "a").returncode, 0)               # (gives the growth up)
+        for n in ("a", "b"):
+            lock("release", n)
+        self.assertEqual(lock("try", "v", "6000", "--via-swap").returncode, 0)   # llama-swap's own model: no limit
+        lock("release", "v")
+        r = lock("try", "x")                                               # exclusive may unload it
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_resident_model_is_loaded_again_after_a_release(self):
+        marker = self.home / "warm.log"
+        warm = self.home / "warm"
+        warm.write_text(f"#!/bin/sh\necho \"$@\" >> {marker}\nsleep 5\n")
+        warm.chmod(0o755)
+        env = dict(GPU_LOCK_PRELOAD="res:5000 emb:0", GPU_LOCK_WARM_CMD=str(warm), GPU_LOCK_TEST_SWAP_MODELS="other:ready",
+                   GPU_LOCK_TEST_OTHER_CAP="1000")
+        lock = lambda *a, **e: subprocess.run([str(LOCK_SCRIPT), *a], env=self.lock_env(**dict(env, **e)),  # noqa: E731
+                                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(lock("try", "a", "3000", GPU_LOCK_TEST_OTHER_CAP="7000").returncode, 0)  # does not fit yet
+        self.assertFalse(marker.exists())
+        r = lock("release", "a")
+        self.wait_for(marker.exists)
+        self.assertIn("/upstream/res/", marker.read_text())
+        self.assertIn("loading resident res again (after a released its share", (self.locks / "resident.log").read_text())
+        self.assertIn("loading the resident model res", r.stderr)
+        lock("status")                                                     # a load in progress: not started twice
+        self.assertEqual(len(marker.read_text().splitlines()), 1)
+        self.wait_for(lambda: subprocess.run(["/bin/kill", "-0", (self.locks / "resident-warm.pid").read_text().strip()],
+                                             capture_output=True).returncode != 0, timeout=15)
+        lock("status", GPU_LOCK_TEST_SWAP_MODELS="res:ready other:ready")  # loaded: nothing to do
+        self.ticket("ex", POOL)                                            # an exclusive request waits: no load
+        lock("status")
+        self.assertEqual(len(marker.read_text().splitlines()), 1)
+
+    def test_capacities_report_the_preload_list(self):
+        live = Path.home() / "llm-serving"
+        if not (live / ".venv/bin/python").exists():
+            self.skipTest("needs the deployment's .venv (PyYAML)")
+        d = self.home / "cfg"
+        (d / "conf.d").mkdir(parents=True)
+        (d / "config.yaml").write_text("models:\n  big: {cmd: x, capacities: {gpu: 51000}}\n"
+                                       "hooks:\n  on_startup:\n    preload: [big, emb]\n")
+        (d / "conf.d/e.yaml").write_text("models:\n  emb: {cmd: x}\n")
+        out = subprocess.run([str(ROOT / "bin/lsw-capacities"), "--config", str(d / "config.yaml"), "--config-dir",
+                              str(d / "conf.d")], env=dict(os.environ, LLM_SERVING=str(live), GPU_LOCK_DIR=str(self.locks)),
+                             capture_output=True, text=True, timeout=60)
+        got = json.loads(out.stdout)
+        self.assertEqual(got["preload"], ["big", "emb"])
+        self.assertEqual(got["models"]["big"]["gpu"], 51000)
+
     def test_inflight_progress_rules(self):
         inf = load(ROOT / "bin/lsw-inflight", "lsw_inflight")
         models = {"m": "ready"}

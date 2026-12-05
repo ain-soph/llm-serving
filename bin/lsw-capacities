@@ -1,6 +1,8 @@
 #!/bin/zsh
 # lsw-capacities: capacities.gpu and evict_cost of every llama-swap model, as JSON on stdout:
-#   {"pool": MB, "models": {"<id>": {"gpu": MB or null, "evict_cost": N}, ...}}
+#   {"pool": MB, "models": {"<id>": {"gpu": MB or null, "evict_cost": N}, ...}, "preload": [ids]}
+# "preload" = hooks.on_startup.preload: the resident models (gpu-lock keeps room for them beside shared shares and loads
+# them again after a share released, 2026-12-05).
 # llama-swap's API does not report capacities, so gpu-lock reads them from the config itself (config.yaml + conf.d/*.yaml,
 # ${env.NAME} macros filled from env.sh as llama-swap does). Cached in $GPU_LOCK_DIR/lsw-capacities.json until a config
 # file changes (path, size and mtime of every source).
@@ -29,14 +31,14 @@ sig = [[f, os.stat(f).st_size, os.stat(f).st_mtime_ns] for f in files] + [os.env
 try:
     with open(cache) as fh:
         old = json.load(fh)
-    if old.get("signature") == sig:
-        print(json.dumps({"pool": old["pool"], "models": old["models"]}))
+    if old.get("signature") == sig and "preload" in old:
+        print(json.dumps({"pool": old["pool"], "models": old["models"], "preload": old["preload"]}))
         sys.exit(0)
 except (OSError, ValueError, KeyError):
     pass
 import yaml
 env = re.compile(r"\$\{env\.([A-Za-z_][A-Za-z0-9_]*)\}")
-models, pool = {}, None
+models, pool, preload = {}, None, []
 for f in files:
     with open(f) as fh:
         doc = yaml.safe_load(env.sub(lambda m: os.environ.get(m.group(1), ""), fh.read())) or {}
@@ -47,7 +49,9 @@ for f in files:
     pools = (((((doc.get("routing") or {}).get("router") or {}).get("settings") or {}).get("capacity") or {}).get("pools") or {})
     if pools.get("gpu") not in (None, ""):
         pool = int(pools["gpu"])
-out = {"pool": pool, "models": models}
+    pre = (((doc.get("hooks") or {}).get("on_startup") or {}).get("preload")) or []
+    preload += [str(m) for m in pre if str(m) not in preload]
+out = {"pool": pool, "models": models, "preload": preload}
 try:
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cache), prefix=".lsw-capacities.")
