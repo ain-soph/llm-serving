@@ -115,5 +115,33 @@ class BallastTests(unittest.TestCase):
             self.assertTrue(out["ready"])
 
 
+    def test_sync_no_hole_keeps_old_slots_while_a_request_waits(self):
+        # 2026-12-05 01:12 drill: 70000 -> 43000 freed the 64000 slot before the 32000 hold was in, and the returning
+        # user's Qwen4 request (queued in llama-swap) loaded into that gap beside 43000 MB of jobs
+        fake = Fake()
+        fake.install(self)
+        with tempfile.TemporaryDirectory() as d:
+            lb.STATE_DIR = d
+            lb.sync(70000, POOL, 0)
+            fake.log.clear()
+            out = lb.sync(43000, POOL, 0, no_hole=True)   # 64+4+2 -> 32+8+2+1 needs the gap: only 4 goes, 64+2 stay
+            self.assertEqual(sorted(fake.holds), [2000, 64000])
+            self.assertEqual([a for a in fake.log if a[0] in "+-"], ["-4000"])
+            self.assertFalse(out["ready"])
+            self.assertIn("kept (no gap while a request waits)", out["actions"])
+            self.assertGreaterEqual(sum(fake.holds), 43000)
+            fake.log.clear()
+            lb.sync(5000, POOL, 0, no_hole=True)           # 4+1 fits beside: the change needs no gap, so it is made
+            self.assertEqual(sorted(fake.holds), [1000, 4000])
+            self.assertLess(fake.log.index("+1000"), fake.log.index("-64000"))
+            fake.log.clear()
+            lb.sync(0, POOL, 0, no_hole=True)              # releasing everything never needs a gap
+            self.assertEqual(fake.holds, {})
+            lb.sync(70000, POOL, 0)
+            out = lb.sync(43000, POOL, 0)                  # without a waiting request: as before
+            self.assertEqual(sorted(fake.holds), [1000, 2000, 8000, 32000])
+            self.assertTrue(out["ready"])
+
+
 if __name__ == "__main__":
     unittest.main()

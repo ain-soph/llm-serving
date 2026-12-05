@@ -8,8 +8,13 @@ detached `lsw-ballast hold MB` process. A placeholder with a request in flight i
 serving whatever fits beside the reservation and queues the rest. Only bin/gpu-lock calls this, inside its state mutex.
 
   lsw-ballast state                      JSON: paused, running models, placeholder slots, cap of the other models
-  lsw-ballast sync --target MB [--wait S]  move the placeholders to the set for MB (0 = none), repair dead holds;
-                                         JSON as state plus "ready" (every wanted slot loaded and held)
+  lsw-ballast sync --target MB [--wait S] [--no-hole]
+                                         move the placeholders to the set for MB (0 = none), repair dead holds;
+                                         JSON as state plus "ready" (every wanted slot loaded and held).
+                                         --no-hole: never hold less than MB on the way (keep old slots instead,
+                                         over-reserving, until the change can be made without a gap; gpu-lock
+                                         passes it while a user's request waits in llama-swap's queue, which
+                                         would take the gap: 2026-12-05 drill)
   lsw-ballast make-room --target MB [--keep M1,M2]
                                          unload non-placeholder models, cheapest evict_cost first (then largest),
                                          until their capacities + MB fit the pool; cuts their requests off. Never
@@ -305,7 +310,7 @@ def snapshot(pool, caps=None, need_caps=True):
             "ready_mb": sum(k for k, v in slots.items() if v["hold"] and v["live"] and v["loaded"] == "ready")}
 
 
-def sync(target, pool, wait):
+def sync(target, pool, wait, no_hole=False):
     want = set(decompose(target, pool))
     have = held()
     log = []
@@ -337,7 +342,14 @@ def sync(target, pool, wait):
     for size in sorted(drop):
         if total - size >= floor:
             drop_one(size)
-    # 2. adds that fit the pool beside what is still held (load before unload)
+    # 2. adds that fit the pool beside what is still held (load before unload).
+    #    --no-hole: only when all of them fit (no step 4), else nothing changes beyond step 1: the old slots stay held,
+    #    at least the target stays reserved, and adding some would only reserve more. Step 4's gap would go at once
+    #    to a model queued in llama-swap (2026-12-05 01:12: a returning user's Qwen4 request loaded into the freed
+    #    64000 slot beside 43000 MB of running jobs, 94000 MB > pool).
+    if no_hole and total + sum(add) > pool:
+        add, drop, wait = [], [], 0
+        log.append("kept (no gap while a request waits)")
     for size in list(add):
         if total + size <= pool:
             start_hold(size)
@@ -363,8 +375,10 @@ def sync(target, pool, wait):
     for size in list(drop):
         drop_one(size)
     # 5. placeholders loaded without a wanted hold (killed hold, old state): unload so they stop taking room
+    kept = set(held())               # --no-hole: old slots still held on purpose
     for m, state in running().items():
-        if m.startswith(PREFIX) and int(m[len(PREFIX):] or 0) not in want and state in ("ready", "starting"):
+        if (m.startswith(PREFIX) and int(m[len(PREFIX):] or 0) not in want and int(m[len(PREFIX):] or 0) not in kept
+                and state in ("ready", "starting")):
             unload(m)
             log.append(f"unload {m}")
     # 6. wait for the wanted slots to be loaded and held
@@ -424,7 +438,7 @@ def main(argv):
     if len(argv) >= 2 and argv[0] == "hold":
         hold_loop(int(argv[1]))
         return 0
-    cmd, target, wait, pool, sh, keep = (argv[0] if argv else "state"), 0, 0.0, None, False, ()
+    cmd, target, wait, pool, sh, keep, no_hole = (argv[0] if argv else "state"), 0, 0.0, None, False, (), False
     i = 1
     while i < len(argv):
         if argv[i] == "--sh":
@@ -435,6 +449,8 @@ def main(argv):
             wait = float(argv[i + 1]); i += 2
         elif argv[i] == "--pool":
             pool = int(argv[i + 1]); i += 2
+        elif argv[i] == "--no-hole":
+            no_hole = True; i += 1
         elif argv[i] == "--keep":
             keep = tuple(m for m in argv[i + 1].split(",") if m); i += 2
         else:
@@ -445,7 +461,7 @@ def main(argv):
         if cmd == "state":
             out = snapshot(pool)
         elif cmd == "sync":
-            out = sync(target, pool, wait)
+            out = sync(target, pool, wait, no_hole)
         elif cmd == "make-room":
             out = make_room(target, pool, keep)
         else:

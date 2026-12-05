@@ -684,6 +684,42 @@ class GpuTopTests(unittest.TestCase):
         self.assertFalse((self.locks / "resident-evicted").exists())
         self.assertEqual(list((self.locks / "yield").iterdir()), [])       # requests withdrawn
 
+    def test_no_placeholder_gap_while_a_user_waits_for_a_model_that_does_not_fit(self):
+        # 2026-12-05 01:12 drill: the gap of a placeholder change let the user's Qwen4 load beside 43000 MB of jobs
+        lock = self.resident_lock()
+        queued = lambda m: self.users(self.req(7, 0, 40, model=m), models=[{"id": m, "state": "stopped"}])  # noqa: E731
+        self.assertEqual(lock("_no_gap", "6000").returncode, 1)                                # nobody waits
+        self.assertEqual(lock("_no_gap", "6000", GPU_LOCK_INFLIGHT_CMD=queued("res")).returncode, 0)  # res: 5000 + 6000
+        self.assertEqual(lock("_no_gap", "5000", GPU_LOCK_INFLIGHT_CMD=queued("res")).returncode, 1)  # fits beside: its room
+        self.assertEqual(lock("_no_gap", "1000", GPU_LOCK_INFLIGHT_CMD=queued("other")).returncode, 0)  # not resident
+        self.assertEqual(lock("try", "v", "1000", "--via-swap").returncode, 0)                 # --via-swap counts too
+        self.assertEqual(lock("_no_gap", "5000", GPU_LOCK_INFLIGHT_CMD=queued("res")).returncode, 0)
+        self.assertEqual(lock("_no_gap", "4000", GPU_LOCK_INFLIGHT_CMD=queued("res")).returncode, 1)
+
+    def test_resident_is_back_when_ready_not_when_starting_and_is_watched_while_out(self):
+        marker = self.home / "warm.log"
+        warm = self.home / "warm"
+        warm.write_text(f"#!/bin/sh\necho \"$@\" >> {marker}\n")
+        warm.chmod(0o755)
+        busy = self.activity((60, "res", "9.9.9.9", 10))
+        lock = self.resident_lock(GPU_LOCK_ACTIVITY_DB=busy, GPU_LOCK_WARM_CMD=str(warm), GPU_LOCK_TEST_OTHER_CAP="0")
+        self.assertEqual(lock("try", "a", "6000", "--priority", "low", GPU_LOCK_TEST_SWAP_MODELS="",
+                              GPU_LOCK_ACTIVITY_DB=self.activity((3600, "res", "9.9.9.9", 10))).returncode, 0)
+        (self.locks / "resident-evicted").unlink()       # as if llama-swap put it out again after a user's answer
+        lock("status", GPU_LOCK_TEST_SWAP_MODELS="")      # out while a share is held: watched again
+        self.assertTrue((self.locks / "resident-evicted").exists())
+        self.assertIn("out while shares are held", (self.locks / "resident.log").read_text())
+        user = self.users(self.req(7, 0, 40, model="res"), models=[{"id": "res", "state": "stopped"}])
+        lock("status", GPU_LOCK_TEST_SWAP_MODELS="", GPU_LOCK_INFLIGHT_CMD=user)
+        self.assertTrue((self.locks / "yield/a").exists())
+        lock("status", GPU_LOCK_TEST_SWAP_MODELS="res:starting")     # loading: the room is there, not back yet
+        self.assertFalse((self.locks / "yield/a").exists())
+        self.assertNotIn("model(s) back", (self.locks / "resident.log").read_text())
+        self.assertTrue((self.locks / "resident-evicted").exists())
+        lock("status", GPU_LOCK_TEST_SWAP_MODELS="res:ready")
+        self.assertRegex((self.locks / "resident.log").read_text(), r"resident model\(s\) back \(repair\); the returning user waited 4\d s")
+        self.assertFalse((self.locks / "resident-evicted").exists())
+
     def test_resident_reload_order_has_no_circular_wait(self):
         marker = self.home / "warm.log"
         warm = self.home / "warm"

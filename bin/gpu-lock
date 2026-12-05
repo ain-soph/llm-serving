@@ -544,15 +544,32 @@ ballast_target() {
   (( s > POOL )) && s=$POOL
   echo $s
 }
+# no_gap TARGET: 0 when a placeholder change towards TARGET MB must not leave a moment with less held (lsw-ballast
+# --no-hole): a user's request waits in llama-swap's queue for a model that may not load beside TARGET, and llama-swap
+# would load it into that gap at once, beside the jobs still running in their shares (2026-12-05 01:12 drill: Qwen4
+# loaded into the freed 64000 slot beside 43000 MB of jobs: 94000 MB > pool). A resident model that fits beside
+# TARGET and the --via-swap shares may take it (that is its room anyway).
+no_gap() {
+  users_check
+  (( u_queued )) || return 1
+  preload_info
+  local m vs=$(( $(used) - $(ballast_held_mb) ))
+  for m in ${(s:,:)u_queued_models}; do
+    [[ " $PRELOAD_CAPS" == *" $m:"* ]] || return 0
+  done
+  beside_resident $1 $vs && return 1
+  return 0
+}
 # bsync TARGET [WAIT_S [sync|make-room [KEEP]]]: move the placeholders to TARGET MB (bin/lsw-ballast) and read llama-swap's state into b_*
 # (b_ok b_ready b_paused b_other_cap b_resident b_held b_ready_mb b_want b_actions b_error b_models b_slots b_unloaded).
 bsync() {
   b_ok=0 b_ready=0 b_paused=-1 b_other_cap=0 b_resident=0 b_held=0 b_ready_mb=0 b_want=0 b_actions= b_error= b_models= b_slots= b_unloaded= b_blocked=
   if noswap; then b_ok=1 b_ready=1 b_paused=0; return 0; fi
-  local out helper=$HERE/lsw-ballast
+  local out helper=$HERE/lsw-ballast nohole=
   [[ -x $helper ]] || helper=$HOME/llm-serving/bin/lsw-ballast
+  [[ ${3:-sync} == sync ]] && no_gap $1 && nohole=--no-hole
   out=$(GPU_LOCK_DIR=$DIR GPU_LOCK_SWAP_URL=$SWAP_URL GPU_LOCK_KEY_FILE=$KEY_FILE $helper ${3:-sync} --target $1 \
-        --wait ${2:-0} --pool $POOL ${4:+--keep $4} --sh 2>&1)
+        --wait ${2:-0} --pool $POOL ${4:+--keep $4} $nohole --sh 2>&1)
   if [[ $out == b_ok=* ]]; then eval "$out"; else b_error="lsw-ballast: ${out[1,300]}"; fi
   (( b_ok ))
 }
@@ -584,7 +601,7 @@ ballast_repair() {
 # long the user waited once the model is back. llama-swap never evicts a placeholder (its hold request is in flight),
 # so the user's request waits in llama-swap's queue until the holders free real memory: no OOM.
 resident_restore() {
-  local w m cap st t pidf=$DIR/resident-warm.pid vs=0 cmd out=() since
+  local w m cap st t pidf=$DIR/resident-warm.pid vs=0 cmd out=() since starting=0
   [[ -n ${GPU_LOCK_WARM_CMD:-} ]] || ! noswap || return 0
   preload_info
   [[ -n $PRELOAD_CAPS ]] || return 0
@@ -594,14 +611,26 @@ resident_restore() {
   for w in ${=PRELOAD_CAPS}; do
     m=${w%:*}; st=${${(M)${=models}:#$m:*}#$m:}
     [[ $st == (ready|starting) ]] || out+=($w)
+    [[ $st == starting ]] && starting=1
   done
   if (( ! ${#out} )); then
+    rm -f $DIR/yield/*(N)                      # the room is there: holders need not stop
+    # back = ready (2026-12-05 drill: logged at "starting", the user's first token came 19 s later); the watcher
+    # keeps going until then
+    (( starting )) && return 0
     if [[ -f $DIR/resident-evicted || -f $DIR/user-wait ]]; then
       since=$(<$DIR/user-wait 2>/dev/null)
       echo "$(date '+%F %T') resident model(s) back ($1)$([[ $since == <-> ]] && echo "; the returning user waited $(( $(now) - since )) s")" >> $DIR/resident.log
-      rm -f $DIR/resident-evicted $DIR/user-wait $DIR/yield/*(N)
+      rm -f $DIR/resident-evicted $DIR/user-wait
     fi
     return 0
+  fi
+  # out while shares are held (not only after an idle eviction: an exclusive share left llama-swap empty, or llama-swap
+  # put it out again after serving a user): watch, so a returning user is noticed within 10 s
+  if [[ ! -f $DIR/resident-evicted ]] && (( $(nholders) )); then
+    echo "$(date '+%F %T') resident model(s) $(preload_models | sed 's/,$//') out while shares are held ($1); watching for users" >> $DIR/resident.log
+    touch $DIR/resident-evicted
+    resident_watch_start
   fi
   users_check
   if (( u_queued )); then user_back; fi
@@ -653,9 +682,13 @@ evicts_resident() {   # 0 when the shares held now leave no room for the residen
 # resident_evicting NAME: a grant that does not leave room for the resident models (users idle): log it and start the
 # watcher that notices a returning user and reloads them (it ends once they are back)
 resident_evicting() {
-  local pidf=$DIR/resident-watch.pid idle=$(resident_idle_s)
+  local idle=$(resident_idle_s)
   echo "$(date '+%F %T') idle eviction: $1 granted $(mb_of $HOLDERS/$1) MB; resident model(s) $(preload_models | sed 's/,$//') may be unloaded (no user request for $(( idle >= 999999999 ? -1 : idle / 60 )) min)" >> $DIR/resident.log
   touch $DIR/resident-evicted
+  resident_watch_start
+}
+resident_watch_start() {   # the watcher (`gpu-lock _resident_watch`), once
+  local pidf=$DIR/resident-watch.pid
   [[ -f $pidf ]] && alive "$(<$pidf)" && return 0
   [[ -n ${GPU_LOCK_NO_WATCH:-} ]] && return 0
   nohup $HERE/gpu-lock _resident_watch </dev/null >/dev/null 2>&1 &!
@@ -1044,6 +1077,9 @@ case $cmd in
     t=$(ticket_of $name)
     [[ -n $t ]] || { echo "not queued: $name (queue: $(queue_list))"; ballast_repair; exit 1; }
     rm -f $t; echo "queue ticket removed: $name"; ballast_repair ;;
+  _no_gap)
+    # (tests) exit 0 when a placeholder change to MB must not leave a gap now (lsw-ballast --no-hole)
+    lock_state; no_gap ${2:-0} ;;
   _resident_watch)
     # started by an idle eviction: every 10 s a sync (notices a returning user, asks holders to yield, reloads the
     # resident models when they fit); ends once they are back (resident-evicted removed) or after 24 h

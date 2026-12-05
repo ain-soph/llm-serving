@@ -154,15 +154,29 @@ conf.d/qwen4.yaml、strata.yaml），qwen4 也不是被它重启的：23:38:56 �
      `GPU_LOCK_YIELD_FILE` 拿到这个路径，**在安全点检查它：存好检查点、exit 0，这一片提前结束**，下一片重新排队；
      直接 acquire 的持有者在 `gpu-lock heartbeat` 的 stderr 上看到 "YIELD requested"。gpu-lock 从不在任务中途杀它，
      最晚由租约到期结束一片；
-  3. 能放下就立刻加载常驻模型（`GET /upstream/<model>/`），回来后在 resident.log 记 "the returning user waited N s"，
-     撤销所有 yield。
+  3. 能放下就立刻加载常驻模型（`GET /upstream/<model>/`）；开始加载（starting）就撤销所有 yield，**加载完成（ready）**
+     才在 resident.log 记 "resident model(s) back …; the returning user waited N s"（2026-12-05 起；之前在 starting
+     就记，少算了加载时间）。
   llama-swap 不会为加载 Qwen4 去逐出占位模型（占位有一直在途的 hold 请求），用户请求在 llama-swap 队列里等真内存
-  腾出来，不会 OOM。
+  腾出来，不会 OOM。**占位调整不留空档**（2026-12-05 演练发现并修复）：份额变小时，占位要从一组槽换成另一组
+  （如 64000+4000+2000 → 32000+8000+2000+1000），靠近池上限时 lsw-ballast 原本要先放掉大槽再补小槽，中间有一瞬间
+  占位不足；用户请求正在 llama-swap 排队时，它会立刻占掉这个空档——01:12 演练中 Qwen4 就这样装进了被放掉的 64000
+  槽，旁边还有 43000 MB 的任务在跑（合计 94000 MB > 池，实际 wired 峰值 66.8 GB，没有 OOM 但没有余量）。现在
+  有用户请求在排队、而它要的模型放不进新目标旁边时，gpu-lock 让 `lsw-ballast sync --no-hole`：留着旧槽（多占，
+  至少不少于目标），等持有者继续离开、调整不再需要空档（或排队的模型放得下）时再换。
+- **常驻模型不在时一直有 watcher**：只要常驻模型没加载、又有份额在持有（不只是闲置换出之后：独占份额走后
+  llama-swap 是空的，或者 llama-swap 服务完用户后又把它换出），gpu-lock 就写 `.locks/resident-evicted`、记
+  "out while shares are held"，起 watcher，用户回来 10 s 内就会发现。
 - **用户最多等多久**：持有者让出的时间 + 发现间隔（watcher 10 s）+ Qwen4 加载（页缓存热时约 10 s，冷读 SSD 约
   20–30 s）。让出的时间取决于任务：遵守 `GPU_LOCK_YIELD_FILE` 的任务是到下一个安全点（建议 ≤ 1–2 分钟一个）；
   不遵守的 `gpu-lock run` 任务最多到这一片租约结束——**低优先级任务的片长默认 15 分钟**（`--priority low` 时
-  `--lease-min` 默认 15，建议不要更长）；直接 acquire 的持有者没有上限，所以长时间的低优先级 GPU 工作请用
-  `gpu-lock run --priority low`。最坏情况约 15 分钟 + 30 s；遵守 yield 时通常 1–2 分钟内。客户端（Open WebUI）
+  `--lease-min` 默认 15，建议不要更长；但调用方可以显式设到 60，2026-12-05 就有 `--lease-min 30/45/50` 的低优先级
+  任务，那时最坏就是它们的租约）；直接 acquire 的持有者没有上限，所以长时间的低优先级 GPU 工作请用
+  `gpu-lock run --priority low`。最坏情况约 15 分钟 + 30 s（默认片长）；遵守 yield 时通常 1–2 分钟内。
+  **实测（2026-12-05 01:11 演练，经 SWAG 的短对话）**：发送后 4 s 记 "user is back"（watcher 发现），遵守 yield 的
+  sq_xvclong 9 s 后看到 yield 文件，存好 step 3190 的检查点、exit 0，31 s 后让出份额；Qwen4 加载约 19 s（页缓存热），
+  首 token 54 s。这次 Qwen4 能这么快回来，是因为上面说的占位空档（另外三个不遵守 yield 的任务还占着 43000 MB），
+  修复后要等它们中的一个结束（这次是 ~9 分钟）。客户端（Open WebUI）
   在这期间等着，不报错（除非它自己的超时更短）。
 - **恢复**：每次 gpu-lock 调用（包括 watcher 和 health-check 的 sync）检查常驻模型：llama-swap 在运行、没暂停、
   它既没加载也不在加载、放得下（占位 + `--via-swap` 份额 + 它 ≤ 池；没有份额的残留模型可以让 llama-swap 按
