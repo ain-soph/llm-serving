@@ -14,6 +14,10 @@ Differences from upstream (each one a flag or a documented choice):
   - atomic single-copy --resume and GPU_LOCK_DEADLINE_EPOCH_S slice deadline exits (0 = yield, 10 = complete);
     GPU_LOCK_YIELD_FILE is checked after every optimizer step (exists -> resume save + exit 0); --resume-inplace replaces
     the resume state without a second copy on disk (an INCOMPLETE marker guards the write);
+  - memory options for small CUDA cards that keep the math (PC lane, L22): --grad-checkpointing (recompute layer
+    activations), --micro-split K (each micro-batch is run as K smaller ones with the same token-weighted denominators),
+    --optim-offload-mb N (AdamW state + an fp32 master copy of ~N MB of moments on the CPU; same AdamW update, run on the
+    CPU in chunks and copied back), --ema-device cpu, --cuda-mem-fraction F; TF32 is always off on CUDA;
   - optional --ema-decay D: fp32 EMA shadow of the trainable params (no feedback into training), saved beside each
     saved epoch as checkpoint-epoch-N-ema (same format as the raw save) and kept in the resume state;
   - step/event log (accumulated loss, lr, grad norm, frames/s, MPS memory, resume/save/deadline events) to --log.
@@ -317,6 +321,8 @@ def mels(wav: np.ndarray) -> torch.Tensor:
 
 
 def mem_mb():
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        return round(torch.cuda.max_memory_reserved() / 2**20), round(torch.cuda.memory_allocated() / 2**20)
     if torch.backends.mps.is_available():
         return round(torch.mps.driver_allocated_memory() / 2**20), round(torch.mps.current_allocated_memory() / 2**20)
     return None, None
@@ -754,6 +760,7 @@ def _capture_rng_state(dev: torch.device) -> dict:
         "numpy": [np_st[0], np_st[1].tolist(), int(np_st[2]), int(np_st[3]), float(np_st[4])],
         "torch": torch.get_rng_state(),
         "mps": torch.mps.get_rng_state() if dev.type == "mps" else None,
+        "cuda": torch.cuda.get_rng_state(dev) if dev.type == "cuda" else None,
     }
 
 
@@ -764,6 +771,8 @@ def _restore_rng_state(rng: dict, dev: torch.device):
     torch.set_rng_state(rng["torch"])
     if dev.type == "mps" and rng.get("mps") is not None:
         torch.mps.set_rng_state(rng["mps"])
+    if dev.type == "cuda" and rng.get("cuda") is not None:
+        torch.cuda.set_rng_state(rng["cuda"], dev)
 
 
 def save_resume_state(
@@ -868,6 +877,127 @@ def load_resume_state(resume_dir: Path, trainable, opt, sched, dev: torch.device
     return ckpt
 
 
+class SplitAdamW:
+    """torch.optim.AdamW with the state of `cpu_ids` params on the CPU (L22, PC lane). For those params an fp32 master copy,
+    exp_avg and exp_avg_sq live in host memory; step() copies their (already clipped) grads to the host in chunks of
+    ~chunk_mb, runs the same torch.optim.AdamW update there (decoupled weight decay, same hyper-parameters and per-param
+    step counts; one call per chunk updates each param exactly once) and copies the new values back. The other params use
+    a normal device AdamW. Rounding may differ from an all-device AdamW (different kernels); the math is the same."""
+
+    def __init__(self, groups, lr, cpu_ids: set, chunk_mb: int = 256):
+        dev_groups, cpu_groups, self.pairs = [], [], []
+        for g in groups:
+            dp = [p for p in g["params"] if id(p) not in cpu_ids]
+            cp = [p for p in g["params"] if id(p) in cpu_ids]
+            if dp:
+                dev_groups.append({**g, "params": dp})
+            if cp:
+                ms = [p.detach().to("cpu", torch.float32, copy=True) for p in cp]
+                self.pairs += list(zip(cp, ms))
+                cpu_groups.append({**g, "params": ms})
+        self.dev = torch.optim.AdamW(dev_groups, lr=lr) if dev_groups else None
+        self.cpu = torch.optim.AdamW(cpu_groups, lr=lr, foreach=False) if cpu_groups else None
+        self.opts = [o for o in (self.dev, self.cpu) if o is not None]
+        self.chunks, cur, size = [], [], 0
+        for pm in self.pairs:
+            cur.append(pm)
+            size += pm[0].numel() * 4
+            if size >= chunk_mb * 2**20:
+                self.chunks.append(cur)
+                cur, size = [], 0
+        if cur:
+            self.chunks.append(cur)
+        mx = max((p.numel() for p, _ in self.pairs), default=0)
+        self._stage = torch.empty(mx, dtype=torch.float32, pin_memory=torch.cuda.is_available()) if mx else None
+
+    @property
+    def param_groups(self):
+        return [g for o in self.opts for g in o.param_groups]
+
+    def step(self):
+        if self.dev is not None:
+            self.dev.step()
+        if self.cpu is None:
+            return
+        for chunk in self.chunks:
+            for p, m in chunk:
+                if p.grad is None:
+                    continue
+                st = self._stage[:p.numel()].view_as(p)
+                st.copy_(p.grad.detach())
+                m.grad = st.clone()
+            self.cpu.step()
+            for p, m in chunk:
+                if m.grad is None:
+                    continue
+                st = self._stage[:p.numel()].view_as(p)
+                st.copy_(m)
+                p.data.copy_(st)
+                m.grad = None
+
+    def zero_grad(self, set_to_none: bool = True):
+        for o in self.opts:
+            o.zero_grad(set_to_none=set_to_none)
+        for p, _ in self.pairs:
+            p.grad = None
+
+    def state_dict(self):
+        return {"split_adamw": 1, "dev": self.dev.state_dict() if self.dev else None,
+                "cpu": self.cpu.state_dict() if self.cpu else None}
+
+    def load_state_dict(self, sd):
+        if not isinstance(sd, dict) or sd.get("split_adamw") != 1:
+            raise ValueError("resume optimizer state is not a SplitAdamW state (offload layout changed?)")
+        if self.dev:
+            self.dev.load_state_dict(sd["dev"])
+        if self.cpu:
+            self.cpu.load_state_dict(sd["cpu"])
+        with torch.no_grad():                  # masters follow the params just loaded from the resume state
+            for p, m in self.pairs:
+                m.copy_(p.detach().to("cpu", torch.float32))
+
+
+class MultiLambdaLR:
+    """LambdaLR over each optimizer of a SplitAdamW (same lambda -> same lr everywhere)."""
+
+    def __init__(self, split: SplitAdamW, fn):
+        self.s = [torch.optim.lr_scheduler.LambdaLR(o, fn) for o in split.opts]
+
+    def step(self):
+        for s in self.s:
+            s.step()
+
+    def state_dict(self):
+        return {"multi": [s.state_dict() for s in self.s]}
+
+    def load_state_dict(self, sd):
+        for s, d in zip(self.s, sd["multi"]):
+            s.load_state_dict(d)
+
+
+def pick_offload(params_named: list, mb: float) -> set:
+    """ids of params whose AdamW moments (8 bytes/element) go to the CPU: largest first (name order breaks ties) until
+    >= mb MB of moments are offloaded."""
+    if mb <= 0:
+        return set()
+    out, acc = set(), 0.0
+    for n, p in sorted(params_named, key=lambda x: (-x[1].numel(), x[0])):
+        if acc >= mb:
+            break
+        out.add(id(p))
+        acc += p.numel() * 8 / 2**20
+    return out
+
+
+def split_micro(idxs: list, k: int) -> list:
+    """Split one micro-batch's row indices into k contiguous chunks (sizes differ by at most one; empty chunks dropped)."""
+    if k <= 1:
+        return [idxs]
+    n = len(idxs)
+    b = [round(i * n / k) for i in range(k + 1)]
+    return [idxs[b[i]:b[i + 1]] for i in range(k) if b[i + 1] > b[i]]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--init-model", required=True, type=Path)
@@ -924,6 +1054,14 @@ def main(argv=None):
     ap.add_argument("--ema-decay", type=float, default=0.0,
                     help=">0: keep an fp32 EMA of the trainable params (updated after every optimizer step, no feedback "
                          "into training); saved as checkpoint-epoch-N-ema beside each saved epoch and kept in the resume state")
+    ap.add_argument("--grad-checkpointing", action="store_true",
+                    help="recompute talker / code-predictor layer activations in backward (non-reentrant; dropout is 0)")
+    ap.add_argument("--micro-split", type=int, default=1,
+                    help="run each micro-batch as K smaller ones (same rows, same token-weighted denominators)")
+    ap.add_argument("--optim-offload-mb", type=float, default=0.0,
+                    help="move ~N MB of AdamW moments (+ fp32 master copies) to the CPU; the update runs there (SplitAdamW)")
+    ap.add_argument("--ema-device", choices=("same", "cpu"), default="same", help="where the EMA shadow lives")
+    ap.add_argument("--cuda-mem-fraction", type=float, default=0.0, help="torch.cuda.set_per_process_memory_fraction")
     ap.add_argument("--resume-inplace", action="store_true",
                     help="write the resume state in place (one copy on disk; INCOMPLETE marker guards the write)")
     ap.add_argument("--yield-file", default=os.environ.get("GPU_LOCK_YIELD_FILE", ""),
@@ -948,6 +1086,10 @@ def main(argv=None):
         ap.error("--ema-decay must be in [0, 1)")
     if a.ema_decay and a.lora_r:
         ap.error("--ema-decay is for full fine-tunes")
+    if a.micro_split < 1:
+        ap.error("--micro-split must be >= 1")
+    if a.optim_offload_mb and a.lora_r:
+        ap.error("--optim-offload-mb is for full fine-tunes")
 
     if a.log:
         a.log.parent.mkdir(parents=True, exist_ok=True)
@@ -982,6 +1124,12 @@ def main(argv=None):
         random.seed(a.seed)
         np.random.seed(a.seed)
         dev = torch.device(a.device)
+        if dev.type == "cuda":   # hard rule: fp32 means IEEE fp32 (no TF32) on CUDA
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+            torch.set_float32_matmul_precision("highest")
+            if a.cuda_mem_fraction:
+                torch.cuda.set_per_process_memory_fraction(a.cuda_mem_fraction, dev)
         load_dtype = torch.bfloat16 if a.precision == "bf16" else torch.float32
         amp = torch.bfloat16 if a.precision == "fp32-autocast" else None
 
@@ -1014,17 +1162,26 @@ def main(argv=None):
             tk = (trainable.get_base_model() if hasattr(trainable, "get_base_model") else trainable).talker
             for layer in list(tk.model.layers) + list(tk.code_predictor.model.layers):
                 layer.compile(dynamic=True)
+        if a.grad_checkpointing:
+            tk = (trainable.get_base_model() if hasattr(trainable, "get_base_model") else trainable).talker
+            for m in (tk.model, tk.code_predictor.model):
+                m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         param_groups = build_param_groups(trainable, a.weight_decay)
         params = [p for g in param_groups for p in g["params"]]
         n_train = sum(p.numel() for p in params)
-        opt = torch.optim.AdamW(param_groups, lr=a.lr)
-        ema = None   # {name: fp32 device tensor}, same order as params
+        p2n = {id(p): n for n, p in trainable.named_parameters()}
+        off_ids = pick_offload([(p2n[id(p)], p) for p in params], a.optim_offload_mb)
+        opt = SplitAdamW(param_groups, a.lr, off_ids) if off_ids else torch.optim.AdamW(param_groups, lr=a.lr)
+        ema = None   # {name: fp32 tensor on the device (or the CPU with --ema-device cpu)}, same order as params
         if a.ema_decay:
-            p2n = {id(p): n for n, p in trainable.named_parameters()}
             with torch.no_grad():
-                ema = {p2n[id(p)]: p.detach().to(torch.float32).clone() for p in params}
+                ema = {p2n[id(p)]: p.detach().to("cpu" if a.ema_device == "cpu" else p.device, torch.float32, copy=True)
+                       for p in params}
             ema_list = list(ema.values())
             ema_override = {p.data_ptr(): e for p, e in zip(params, ema_list)}
+            # --ema-device cpu: offloaded params read their CPU master (== the param after every step), others are copied
+            masters = {id(p): m for p, m in opt.pairs} if isinstance(opt, SplitAdamW) else {}
+            ema_src = [masters.get(id(p), p) for p in params]
 
         train_rows = expand_nick_oversample(rows, a.nick_oversample)
         ds = CodesDataset(train_rows, q.processor, config, instruct_dropout=a.instruct_dropout, instruct_seed=a.seed)
@@ -1044,7 +1201,7 @@ def main(argv=None):
                 return a.cosine_min + (1 - a.cosine_min) * 0.5 * (1 + math.cos(math.pi * p))
             return 1.0
 
-        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
+        sched = MultiLambdaLR(opt, lr_at) if isinstance(opt, SplitAdamW) else torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
 
         start_ep = 0
         start_batch_pos = 0
@@ -1101,6 +1258,12 @@ def main(argv=None):
             "rows_loss_weighted": sum(1 for r in rows if r.get("loss_weight", 1.0) != 1.0),
             "keep_preset_speakers": a.keep_preset_speakers,
             "ema_decay": a.ema_decay,
+            "ema_device": a.ema_device,
+            "grad_checkpointing": a.grad_checkpointing,
+            "micro_split": a.micro_split,
+            "optim_offload_params": len(off_ids),
+            "optim_offload_mb": round(sum(p.numel() for p in params if id(p) in off_ids) * 8 / 2**20),
+            "device": str(dev),
             "resume_inplace": a.resume_inplace,
             "yield_file": a.yield_file,
             "steps_planned": total,
@@ -1184,7 +1347,8 @@ def main(argv=None):
 
             while batch_pos < num_batches and not done:
                 group_indices = epoch_batches[batch_pos:batch_pos + a.accum]
-                micro_batches = [ds.collate_fn([ds[idx] for idx in idxs]) for idxs in group_indices]
+                micro_batches = [ds.collate_fn([ds[idx] for idx in sub]) for idxs in group_indices
+                                 for sub in split_micro(idxs, a.micro_split)]
                 acc_loss, acc_l0, acc_l1, frames = accumulate_step(
                     trainable, micro_batches, dev, amp, a.sync_free, a.lazy, **fwd_opts)
                 gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -1192,7 +1356,11 @@ def main(argv=None):
                 opt.step()
                 if ema is not None:
                     with torch.no_grad():
-                        torch._foreach_lerp_(ema_list, params, 1.0 - a.ema_decay)
+                        if a.ema_device == "cpu":
+                            for e, p in zip(ema_list, ema_src):
+                                e.lerp_(p.detach().to("cpu"), 1.0 - a.ema_decay)
+                        else:
+                            torch._foreach_lerp_(ema_list, params, 1.0 - a.ema_decay)
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 step += 1

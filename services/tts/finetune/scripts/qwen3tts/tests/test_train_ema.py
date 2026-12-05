@@ -149,3 +149,52 @@ class TestEmaYieldInplace(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPcLaneOptions(TestEmaYieldInplace):
+    """--micro-split, --optim-offload-mb (SplitAdamW), --ema-device cpu (L22 PC lane). On the CPU device every path
+    must reproduce the default run (offload: bit-identical, same single-tensor AdamW on the CPU)."""
+
+    def test_offload_bit_identical_and_resume(self):
+        base = ["--save-epochs", "2,3", "--ema-decay", "0.9"]
+        _, o0, e0 = self.run_main("ref", base)
+        _, o1, e1 = self.run_main("offall", base + ["--optim-offload-mb", "1e9", "--ema-device", "cpu"])
+        _, o2, e2 = self.run_main("offpart", base + ["--optim-offload-mb", "0.2"])
+        st = [e for e in e2 if e.get("event") == "start"][0]
+        self.assertGreater(st["optim_offload_params"], 0)
+        self.assertEqual(self.steps(e0), self.steps(e1))
+        self.assertEqual(self.steps(e0), self.steps(e2))
+        for ep in ("checkpoint-epoch-3", "checkpoint-epoch-3-ema"):
+            self.assertTrue(self.same_sd(o0 / ep, o1 / ep), ep)
+            self.assertTrue(self.same_sd(o0 / ep, o2 / ep), ep)
+        # yield + in-place resume with SplitAdamW == uninterrupted
+        yf = self.t / "y3.flag"
+        yf.write_text("x")
+        res = self.t / "offy" / "resume"
+        extra = base + ["--optim-offload-mb", "0.2", "--resume", str(res), "--resume-inplace", "--yield-file", str(yf)]
+        rc1, _, _ = self.run_main("offy", extra)
+        self.assertEqual(rc1, train.EXIT_DEADLINE)
+        yf.unlink()
+        rc2, o3, e3 = self.run_main("offy", extra)
+        self.assertEqual(rc2, train.EXIT_COMPLETE)
+        self.assertEqual(self.steps(e0), self.steps(e3))
+        for ep in ("checkpoint-epoch-3", "checkpoint-epoch-3-ema"):
+            self.assertTrue(self.same_sd(o0 / ep, o3 / ep), ep)
+
+    def test_micro_split_matches(self):
+        _, o0, e0 = self.run_main("ms1", ["--save-epochs", "3"])
+        _, o1, e1 = self.run_main("ms2", ["--save-epochs", "3", "--micro-split", "2"])
+        s0, s1 = self.steps(e0), self.steps(e1)
+        self.assertEqual(len(s0), len(s1))
+        for a, b in zip(s0, s1):
+            self.assertEqual(a[:2], b[:2])
+            self.assertAlmostEqual(a[2], b[2], delta=1e-5 * max(1.0, abs(a[2])))
+        a = load_file(str(o0 / "checkpoint-epoch-3" / "model.safetensors"))
+        b = load_file(str(o1 / "checkpoint-epoch-3" / "model.safetensors"))
+        for k in a:
+            self.assertTrue(torch.allclose(a[k].float(), b[k].float(), rtol=1e-2, atol=1e-3), k)
+
+    def test_split_micro_helper(self):
+        self.assertEqual(train.split_micro([1, 2, 3, 4, 5, 6, 7, 8], 4), [[1, 2], [3, 4], [5, 6], [7, 8]])
+        self.assertEqual(train.split_micro([1, 2, 3], 2), [[1, 2], [3]])
+        self.assertEqual(train.split_micro([1], 4), [[1]])
