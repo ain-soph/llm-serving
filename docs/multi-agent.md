@@ -14,6 +14,9 @@
   阶段边界写 checkpoint，上下文约 300k token 时换新 agent 读 checkpoint 接着做；交接 checkpoint 列出所有还在运行的进程/任务
   （pid、命令、标记文件、gpu-lock 名字），新 agent 接手这些等待，旧 agent 不再拥有任何东西，编排者确认后停掉它。
   同一条等待规则也在生产 `AGENTS.md` 规则 1 和 [gpu-lock.md](gpu-lock.md)（含脱离启动模板）。
+- 模型和推理等级的默认值在 `platform/agent-bridge/llm-collab.env`（Codex L1 打杂 gpt-6.2-sol medium）。单个任务要更高等级时
+  不改 env，在 `start_collaboration` 上传 `models` + `reasoningEffort`（如设计评审用 `models.codex: "gpt-6.2-astra"`、
+  `reasoningEffort.codex: "xhigh"`），只作用于该任务及其续接；见 [bridge README](../platform/agent-bridge/README.md)。
 - 同一套角色规则也写在 [llm-collab](https://github.com/ain-soph/llm-collab) 的 MCP 策略里，每个 bridge 任务都会带上，
   所以 Codex 和 agy 即使不读 CLAUDE.md 也会收到。
 

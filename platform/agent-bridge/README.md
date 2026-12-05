@@ -32,6 +32,29 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 | `BRIDGE_CODEX_MODEL` / `BRIDGE_CODEX_REASONING_EFFORT` | `gpt-6.2-sol` / `medium` | `llm-collab.env`（Bridge 每次启动 Codex 时写入 `state/codex/config.toml`） |
 | 完全控制、Codex 无沙箱 | `fullControl: true`、`codexYolo: true` | `llm-collab.json` |
 | 任意目录可作工作区 | `workspaceRoot: "/"` | `llm-collab.json` |
+| 单个任务的推理等级（可选） | `start_collaboration` 的 `reasoningEffort`：`codex` ∈ low/medium/high/xhigh，`claude` ∈ low/medium/high/xhigh/max | 存在任务状态里（见下） |
+
+### 单个任务的推理等级 `reasoningEffort`（2026-12-04 起）
+
+上表 env 里的等级是所有任务的默认值；某个任务需要更高等级时（例如推理优化设计评审用 Codex gpt-6.2-astra xhigh），
+不改 env，在该任务上传：
+
+```json
+{ "agents": ["codex"], "mode": "review",
+  "models": { "codex": "gpt-6.2-astra" }, "reasoningEffort": { "codex": "xhigh" } }
+```
+
+- Codex：在 app-server 的 `thread/start` / `thread/resume` 上带 config 覆盖 `model_reasoning_effort`，覆盖
+  `state/codex/config.toml` 里的默认值；`modelFallbacks` 的每次尝试都带上。Claude：`--effort`（并把该次调用的
+  `CLAUDE_CODE_EFFORT_LEVEL` 设成同一值）。agy 的等级在模型路由里（`models.antigravity`，如 `-xhigh` 后缀），不走这个字段。
+- 存在任务里：`continue_collaboration` 不传就沿用；传了按 provider 合并（只改传的那个）。不传这个字段 = 行为与以前完全一样。
+  非法值（如 Codex `max`）在 schema 校验时直接报错。
+- 核对：`get_collaboration`（`detail: "full"`）的 `turns[].metadata.modelRouting.reasoningEffort` = `{ requested, effective }`；
+  `effective` 是 Codex 为该 thread 报告的等级（Claude 为传入的 `--effort`）。codex-bridge 的 stderr 也打一行
+  `Codex thread … started: model …, reasoning effort …`，进度里有 `Codex session started (model …, reasoning effort …)`。
+- 代码在 fork local-agent-bridge `serving`（见 fork README 差异表）；llm-collab 原样转发，无改动。schema 由客户端的
+  llm-collab MCP 进程启动时加载，部署后要在客户端重连 llm-collab（Claude Code：`/mcp` → llm-collab → Reconnect）才能看到并传这个字段；
+  重连前传的值会被旧 schema 丢弃（按默认等级执行）。worker、codex-bridge、claude-bridge 每回合从磁盘加载，立即生效。
 
 ## Codex 可执行文件
 
@@ -94,6 +117,9 @@ daemon 副本与 Homebrew 版本号相同、内容一致，所以优先用它没
 - 注册：Claude Code（user scope）、Codex（`$CODEX_HOME` 或 `~/.codex`）、Antigravity（`~/.gemini/config/mcp_config.json`），
   都通过各自的 CLI 写入，已指向 `<bridge>/mcp` 时不动。委派 Codex 的 `state/codex/config.toml` 由 Bridge 每次按白名单重写，
   不能也不应该在那里注册（否则委派回合会递归调用 llm-collab）。在委派会话里运行安装器时，继承来的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 若指向 bridge 目录内部会被忽略，改用 `<home>` 下的默认位置。`--no-register` 跳过注册，`--no-bridge` 跳过整个 bridge。
+- 回滚 2026-12-04 单任务推理等级（local-agent-bridge `e5d6013`）：`pins.json` 的 local-agent-bridge 恢复为
+  `e392e636c54e3768ff8411427ed48a7eb0f1ecad`（备份 `.backup/platform/agent-bridge/pins.json.20261204-effort`），再跑安装器并重连客户端的
+  llm-collab。旧版本忽略任务里存的 `reasoningEffort`（回到 env 默认）。
 - 回滚 2026-12-01 等待/交接规则（llm-collab `ca9df3f`：跨交接的长任务脱离启动 + 标记文件，交接列出运行中的任务）：
   `pins.json` 的 llm-collab 恢复为 `6049e4753d7b8579690d7cdc4ab3084b846003c5`，再跑安装器并重启客户端的 MCP 服务。
 - 回滚 2026-11-30 四项改进（额度沿用、Codex token、steer、验证命令匹配）：`pins.json` 恢复为 llm-collab
