@@ -634,8 +634,13 @@ resident_restore() {
   fi
   users_check
   if (( u_queued )); then user_back; fi
+  local wants=0
+  for m in ${(s:,:)u_queued_models}; do [[ " $PRELOAD_CAPS" == *" $m:"* ]] && wants=1; done
   for t in $QUEUE/*(N); do
-    (( $(mb_of $t) >= POOL )) && return 0
+    # a queued exclusive request holds the reload off (it pauses llama-swap next), except for a user waiting for the
+    # resident model: the pause would turn that request away ("inference is paused"); loaded, it is an answer in
+    # flight, which the exclusive waits for (2026-12-05 drill 2: claude_q4s7/q4s8 were queued while users came back)
+    (( $(mb_of $t) >= POOL && ! wants )) && return 0
     (( ! u_queued )) && (( $(mb_of $t) < POOL )) && evict_ok && return 0
   done
   [[ -f $pidf ]] && alive "$(<$pidf)" && return 0

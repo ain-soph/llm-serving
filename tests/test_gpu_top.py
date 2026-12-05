@@ -720,6 +720,24 @@ class GpuTopTests(unittest.TestCase):
         self.assertRegex((self.locks / "resident.log").read_text(), r"resident model\(s\) back \(repair\); the returning user waited 4\d s")
         self.assertFalse((self.locks / "resident-evicted").exists())
 
+    def test_user_waiting_for_the_resident_model_goes_before_a_queued_exclusive(self):
+        marker = self.home / "warm.log"
+        warm = self.home / "warm"
+        warm.write_text(f"#!/bin/sh\necho \"$@\" >> {marker}\n")
+        warm.chmod(0o755)
+        lock = self.resident_lock(GPU_LOCK_WARM_CMD=str(warm), GPU_LOCK_TEST_SWAP_MODELS="", GPU_LOCK_TEST_OTHER_CAP="0",
+                                  GPU_LOCK_ACTIVITY_DB=self.activity((60, "res", "9.9.9.9", 10)))
+        self.ticket("x", POOL)                                             # an exclusive request waits
+        lock("status")                                                     # nobody waits for res: it may pause soon
+        self.assertFalse(marker.exists())
+        other = self.users(self.req(7, 0, 40, model="other"), models=[{"id": "other", "state": "stopped"}])
+        lock("status", GPU_LOCK_INFLIGHT_CMD=other)                        # a user waits, but not for res
+        self.assertFalse(marker.exists())
+        user = self.users(self.req(8, 0, 40, model="res"), models=[{"id": "res", "state": "stopped"}])
+        lock("status", GPU_LOCK_INFLIGHT_CMD=user)                         # a user waits for res: load it
+        self.wait_for(marker.exists)
+        self.assertIn("/upstream/res/", marker.read_text())
+
     def test_resident_reload_order_has_no_circular_wait(self):
         marker = self.home / "warm.log"
         warm = self.home / "warm"
