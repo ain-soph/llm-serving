@@ -223,6 +223,16 @@ def cases():
     out = []
     chat = {"messages": [{"role": "user", "content": "In one short sentence: what is the capital of France?"}],
             "temperature": 0, "seed": 1, "max_tokens": 64}
+    # Qwen4-35B-A3B (2026-12-04, the resident default chat model): thinking off through the top-level reasoning_effort
+    # (off/low/high/xhigh), temperature 0; the full mode adds the thinking path (default high); vision as for Flash-Next
+    q4 = "qwen4-35b-a3b"
+    out.append(case(f"chat-{q4}", "chat", q4, {**chat, "reasoning_effort": "off"}, order=0))
+    out.append(case(f"chatlong-{q4}", "chat", q4, {**chat, "max_tokens": 1024}, quick=False, order=0))
+    out.append(case(f"vision-{q4}", "chat", q4,
+                    {"messages": [{"role": "user", "content": [
+                        {"type": "text", "text": "What number is written in the image, and what color is the circle?"},
+                        {"type": "image_url", "image_url": {"url": strata_image()}}]}],
+                     "temperature": 0, "seed": 1, "max_tokens": 40, "reasoning_effort": "off"}, order=0))
     for m in ("qwen3.8-flash-next", "qwen3.8-flash-next-uncensored"):
         order = 0 if m == "qwen3.8-flash-next" else 2
         # 64 tokens can end inside the thinking part (the compared text is then the reasoning alone); the full mode
