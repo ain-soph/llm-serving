@@ -42,11 +42,14 @@
 #     request open on each, so llama-swap's own capacity router keeps that room free: models that fit beside the
 #     reservations keep serving, requests that do not fit queue until the placeholders go. A new share waits until
 #     llama-swap has made room (it waits for requests on the models it evicts); after GPU_LOCK_DRAIN_S (120 s) gpu-lock
-#     unloads models itself, cheapest evict_cost first, and 60 s later (or when the llama-swap API fails) it falls back
-#     to pausing llama-swap until the holders have left. Release kills the hold and unloads the placeholder.
+#     unloads models itself, cheapest evict_cost first, but never a model serving a user's request from outside this
+#     machine (it waits for those with no time limit, see users_check), and 60 s later (or when the llama-swap API fails)
+#     it falls back to pausing llama-swap until the holders have left (again only once no user request would be cut).
+#     Release kills the hold and unloads the placeholder.
 #     --via-swap: the share is for models served by llama-swap itself (local-worker): no placeholder for it.
-#   - exclusive shares (no MB / all) pause llama-swap as before; it is resumed, with nothing preloaded, when the last
-#     holder leaves, unless the next queued request is exclusive.
+#   - exclusive shares (no MB / all) pause llama-swap as before, once no user's answer is streaming (no time limit;
+#     2026-12-04); it is resumed, with nothing preloaded, when the last holder leaves, unless the next queued request
+#     is exclusive.
 #   - every call repairs the placeholders (dead hold, llama-swap restart); `gpu-lock sync` does only that.
 set -u
 DIR=${GPU_LOCK_DIR:-$HOME/llm-serving/.locks}   # override only for tests
@@ -124,7 +127,9 @@ priority_rank() {
 }
 
 # The caller's shell chain (scripts and shells between this tool and the agent) and the agent process itself:
-# sets CHAIN (pids) and AGENT ("pid name"). Wrappers like tee/nohup/env count as part of the chain.
+# sets CHAIN (pids) and AGENT ("pid name"). Wrappers like tee/nohup/env count as part of the chain, and so do Python and
+# perl scripts (2026-12-04: bin/regress, run from a session script that held an exclusive share, queued for a second
+# exclusive share and waited for itself unnoticed).
 CHAIN=(); AGENT=
 ancestry() {
   local p=$PPID c pp
@@ -133,7 +138,7 @@ ancestry() {
     [[ -n $c ]] || break
     if [[ $p == $run_pid ]]; then CHAIN+=($p); p=$pp; continue; fi
     case ${c:t} in
-      zsh|-zsh|bash|-bash|sh|dash|fish|env|nohup|timeout|tee|xargs|time) CHAIN+=($p); p=$pp ;;
+      zsh|-zsh|bash|-bash|sh|dash|fish|env|nohup|timeout|tee|xargs|time|python*|Python|perl) CHAIN+=($p); p=$pp ;;
       *) AGENT="$p ${c:t}"; break ;;
     esac
   done
@@ -152,6 +157,9 @@ deadlock_check() {
     hmb=$(mb_of $t)
     # only the shell that called gpu-lock to take the share counts: the caller runs inside it = it waits for this call
     p=${${=$(chain_of $t)}[1]:-}
+    # a Python/perl caller is walked through (it may run inside a holding script) but is never itself "the script that
+    # took the share": a Python program may hold one share and ask for another without waiting for it in between
+    [[ -n $p && ${$(ps -o comm= -p $p 2>/dev/null):t} == (python*|Python|perl) ]] && p=
     if [[ -n $p ]] && alive $p && (( ${CHAIN[(Ie)$p]} )) && (( mb + hmb > POOL )); then
         echo "REFUSED (deadlock): this request comes from inside the script that holds '$h' ($hmb MB, shell pid $p);"
         echo "  $mb + $hmb MB > $POOL MB, so it could only be granted after '$h' is released, which waits for this call."
@@ -404,15 +412,15 @@ ballast_target() {
   (( s > POOL )) && s=$POOL
   echo $s
 }
-# bsync TARGET [WAIT_S]: move the placeholders to TARGET MB (bin/lsw-ballast) and read llama-swap's state into b_*
+# bsync TARGET [WAIT_S [sync|make-room [KEEP]]]: move the placeholders to TARGET MB (bin/lsw-ballast) and read llama-swap's state into b_*
 # (b_ok b_ready b_paused b_other_cap b_resident b_held b_ready_mb b_want b_actions b_error b_models b_slots b_unloaded).
 bsync() {
-  b_ok=0 b_ready=0 b_paused=-1 b_other_cap=0 b_resident=0 b_held=0 b_ready_mb=0 b_want=0 b_actions= b_error= b_models= b_slots= b_unloaded=
+  b_ok=0 b_ready=0 b_paused=-1 b_other_cap=0 b_resident=0 b_held=0 b_ready_mb=0 b_want=0 b_actions= b_error= b_models= b_slots= b_unloaded= b_blocked=
   if noswap; then b_ok=1 b_ready=1 b_paused=0; return 0; fi
   local out helper=$HERE/lsw-ballast
   [[ -x $helper ]] || helper=$HOME/llm-serving/bin/lsw-ballast
   out=$(GPU_LOCK_DIR=$DIR GPU_LOCK_SWAP_URL=$SWAP_URL GPU_LOCK_KEY_FILE=$KEY_FILE $helper ${3:-sync} --target $1 \
-        --wait ${2:-0} --pool $POOL --sh 2>&1)
+        --wait ${2:-0} --pool $POOL ${4:+--keep $4} --sh 2>&1)
   if [[ $out == b_ok=* ]]; then eval "$out"; else b_error="lsw-ballast: ${out[1,300]}"; fi
   (( b_ok ))
 }
@@ -440,25 +448,53 @@ swap_line() {   # one status line about llama-swap from the last bsync
 
 wired_mb() { [[ -n ${GPU_LOCK_FAKE_WIRED:-} ]] && { echo $GPU_LOCK_FAKE_WIRED; return; }
   vm_stat | awk '/Pages wired down/ {gsub(/\./,"",$4); print int($4*16384/1048576)}'; }
-# A pause unloads every model at once and cuts off answers still streaming (2026-11-18 02:07: a user's chat ended in
-# "I/O operation on closed file."). So before pausing, gpu-lock waits, up to GPU_LOCK_DRAIN_S (default 120 s, counted
-# from the first time it saw them), for requests from outside this machine (the Mac mini's users) to finish. It returns 1
-# meanwhile like any other wait, so acquire keeps polling and try says "still waiting".
-DRAIN_S=${GPU_LOCK_DRAIN_S:-120}
-users_done() {
+# Users' requests are never cut off by agent work (2026-12-04, after a Qwen4 thinking answer was cut at 23:38 by the
+# old 120 s drain limit; 2026-11-18 02:07 "I/O operation on closed file."). A pause unloads every model at once, and
+# make-room unloads models, so before either gpu-lock waits, with no time limit, for requests from outside this machine
+# (the Mac mini's users; bin/lsw-inflight) that are still streaming or in prefill. It returns 1 meanwhile like any other
+# wait: acquire keeps polling (every 5 s, to catch the gap between two answers) and try says "still waiting".
+# Safety valve only for a stuck request: no new response bytes for GPU_LOCK_USER_STALL_S (default 1800 s; 0 = never),
+# or older than GPU_LOCK_USER_MAX_S (default 0 = no ceiling). A request queued in llama-swap for a model that is not
+# loaded (it may wait for room a reservation keeps: waiting for it could deadlock) does not hold agents up either.
+# Every request cut that way is logged in .locks/user-cutoffs.log.
+DRAIN_S=${GPU_LOCK_DRAIN_S:-120}     # agents' (local) requests: how long llama-swap may take to make room by itself
+USER_STALL_S=${GPU_LOCK_USER_STALL_S:-1800}
+USER_MAX_S=${GPU_LOCK_USER_MAX_S:-0}
+[[ $USER_STALL_S == <-> ]] || USER_STALL_S=1800
+[[ $USER_MAX_S == <-> ]] || USER_MAX_S=0
+# users_check: read the users' requests into u_ok u_active u_stuck u_queued u_models u_detail (bin/lsw-inflight --sh)
+users_check() {
+  u_ok=0 u_active=0 u_stuck=0 u_queued=0 u_models= u_detail=
   [[ -n ${GPU_LOCK_NOSWAP:-} && -z ${GPU_LOCK_INFLIGHT_CMD:-} ]] && return 0   # tests set the command to test this
-  local n since now f=$DIR/drain-since
-  n=$(${=GPU_LOCK_INFLIGHT_CMD:-$HOME/llm-serving/bin/lsw-inflight} 2>/dev/null) || return 0   # no answer: nothing to wait for
-  (( n == 0 )) && { rm -f $f; return 0; }
-  now=$(date +%s)
-  [[ -s $f ]] || echo $now > $f
-  since=$(<$f)
-  (( now - since > DRAIN_S + 600 )) && { since=$now; echo $now > $f; }   # left by an acquire that gave up long ago
-  if (( now - since >= DRAIN_S )); then
-    echo "llama-swap still serves $n user request(s) after ${DRAIN_S} s: pausing anyway"; rm -f $f; return 0
-  fi
-  echo "waiting for $n user request(s) on llama-swap to finish before pausing it ($(( now - since )) of ${DRAIN_S} s)"
-  return 1
+  local out cmd=${GPU_LOCK_INFLIGHT_CMD:-}
+  if [[ -z $cmd ]]; then cmd=$HERE/lsw-inflight; [[ -x $cmd ]] || cmd=$HOME/llm-serving/bin/lsw-inflight; fi
+  out=$(${=cmd} --sh --state $DIR/user-requests.json --stall-s $USER_STALL_S --max-s $USER_MAX_S 2>/dev/null)
+  [[ $out == *u_ok=1* ]] || { u_ok=0 u_active=0; return 0; }   # llama-swap cannot be asked: nothing to wait for
+  eval "$out"
+}
+user_wait_msg() {   # WHAT: the waiting line for the users' requests found by users_check
+  local since f=$DIR/drain-since
+  (( $(now) - $(mtime $f) > TICKET_STALE )) && rm -f $f   # left by a waiter that gave up long ago
+  [[ -s $f ]] || now > $f
+  touch $f; since=$(<$f)
+  echo "waiting for $u_active user request(s) on llama-swap [${u_models//,/, }] to finish before $1 ($(( ($(now) - since) / 60 )) min so far; users' answers are never cut off: agent jobs wait as long as they stream)"
+}
+log_cutoffs() {     # WHAT: record the stuck/queued users' requests that WHAT is about to cut
+  (( u_stuck + u_queued )) || return 0
+  local line
+  echo "$1 although llama-swap still has $(( u_stuck + u_queued )) user request(s) (safety valve):"
+  for line in ${(f)u_detail}; do
+    [[ $line == active:* ]] && continue
+    echo "  $line"
+    echo "$(date '+%F %T') ${name:-?}: $1: $line" >> $DIR/user-cutoffs.log
+  done
+}
+users_done() {      # 0 when no user request would be cut by a pause (or only stuck/queued ones)
+  users_check
+  if (( u_active )); then user_wait_msg "pausing it"; MAKING_ROOM=1; return 1; fi
+  rm -f $DIR/drain-since
+  log_cutoffs "pausing llama-swap"
+  return 0
 }
 wired_check() {   # LIMIT WHAT [SETTLE]: 0 if wired <= LIMIT (with SETTLE, give it up to 20 s to drop)
   local w i
@@ -478,12 +514,12 @@ phys_ok() {
   fi
   phys_ok_ballast "$@"
 }
-# Paused mode (exclusive shares; fallback): the first holder drains outside users' requests and pauses llama-swap,
-# which then holds nothing; wired must stay <= BASE_TOL + reserved. $1 = skip the drain (fallback after making room).
+# Paused mode (exclusive shares; fallback): the first holder waits for outside users' requests (users_done; also on the
+# fallback after making room) and pauses llama-swap, which then holds nothing; wired must stay <= BASE_TOL + reserved.
 phys_ok_paused() {
   local limit=$(( BASE_TOL + $(used) ))
   if (( $(nholders) == 0 )) || ! paused_mode; then
-    [[ -n ${1:-} ]] || users_done || return 1
+    users_done || return 1
     bsync 0 0 >/dev/null 2>&1   # placeholders go (the pause unloads them anyway)
     swap_pause; PAUSED=1; set_paused_mode
     wired_check $limit "baseline allowance $BASE_TOL + $(used) MB reserved" settle; return
@@ -504,16 +540,30 @@ phys_ok_ballast() {
   bsync $target 3 || { phys_fallback "llama-swap API error ($b_error)"; return; }
   if (( b_paused == 1 )); then
     if (( $(nholders) )); then          # paused by someone else under the holders: join them (paused mode)
-      set_paused_mode; phys_ok_paused skip; return
+      set_paused_mode; phys_ok_paused; return
     fi
     swap_resume                         # left over (an old gpu-lock copy, a pause by hand): nobody holds a share
     bsync $target 3 || { phys_fallback "llama-swap API error ($b_error)"; return; }
   fi
   elapsed=$(( $(now) - since ))
-  if (( ! b_ready && elapsed >= DRAIN_S && elapsed < DRAIN_S + 60 )); then
-    bsync $target 0 make-room || { phys_fallback "llama-swap API error ($b_error)"; return; }
-    echo "llama-swap did not make room within ${DRAIN_S} s: unloaded ${b_unloaded:-nothing} (their requests were cut off)"
-    bsync $target 5 || { phys_fallback "llama-swap API error ($b_error)"; return; }
+  if (( ! b_ready && elapsed >= DRAIN_S )); then
+    # llama-swap waits for every request on the models it evicts; after DRAIN_S gpu-lock unloads models itself, but
+    # never one that serves a user's answer: those it keeps (make-room --keep), and it waits for them, however long
+    users_check
+    if (( elapsed < DRAIN_S + 60 || u_active )); then
+      bsync $target 0 make-room "$u_models" || { phys_fallback "llama-swap API error ($b_error)"; return; }
+      [[ -n $b_unloaded ]] && echo "llama-swap did not make room within ${DRAIN_S} s: unloaded $b_unloaded (agents' requests on them were cut off; models serving users kept: ${u_models:-none})"
+      [[ -n $b_unloaded ]] && (( u_stuck + u_queued )) && log_cutoffs "unloading $b_unloaded"
+      bsync $target 5 || { phys_fallback "llama-swap API error ($b_error)"; return; }
+    fi
+    if (( ! b_ready && u_active )); then
+      # restart the 60 s fallback clock: the pause fallback may only come DRAIN_S + 60 s after the users are done
+      grep -v '^making_room_since: ' "$t" > $QUEUE/.$me.room && echo "making_room_since: $(( $(now) - DRAIN_S ))" >> $QUEUE/.$me.room \
+        && mv $QUEUE/.$me.room "$t"
+      MAKING_ROOM=1
+      wait_reason="making room in llama-swap: placeholders ${b_ready_mb} of $b_want MB loaded; $(user_wait_msg "unloading their model")"
+      return 1
+    fi
   fi
   if (( ! b_ready )); then
     if (( elapsed < DRAIN_S + 60 )); then
@@ -540,7 +590,7 @@ phys_fallback() {   # REASON: pause llama-swap instead (paused mode until the ho
     return 1
   fi
   echo "$1: falling back to pausing llama-swap until the holders have left"
-  phys_ok_paused skip
+  phys_ok_paused
 }
 swap_pause() {
   [[ -n ${GPU_LOCK_NOSWAP:-} ]] && { echo "(test) would pause llama-swap"; return; }

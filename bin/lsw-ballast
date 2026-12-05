@@ -10,8 +10,11 @@ serving whatever fits beside the reservation and queues the rest. Only bin/gpu-l
   lsw-ballast state                      JSON: paused, running models, placeholder slots, cap of the other models
   lsw-ballast sync --target MB [--wait S]  move the placeholders to the set for MB (0 = none), repair dead holds;
                                          JSON as state plus "ready" (every wanted slot loaded and held)
-  lsw-ballast make-room --target MB      unload non-placeholder models, cheapest evict_cost first (then largest),
-                                         until their capacities + MB fit the pool; cuts their requests off
+  lsw-ballast make-room --target MB [--keep M1,M2]
+                                         unload non-placeholder models, cheapest evict_cost first (then largest),
+                                         until their capacities + MB fit the pool; cuts their requests off. Never
+                                         unloads a --keep model (gpu-lock passes those serving users' answers): when
+                                         the room cannot be made without them it unloads nothing ("blocked")
   lsw-ballast hold MB                    (internal) the detached hold loop for one slot
 Options/env: --pool MB (default bin/gpu-pool), GPU_LOCK_DIR (state: $GPU_LOCK_DIR/ballast/slot-<MB> = hold pid),
 GPU_LOCK_SWAP_URL (default http://127.0.0.1:8081), GPU_LOCK_KEY_FILE, LSW_CONFIG / LSW_CONFIG_DIR (for lsw-capacities).
@@ -377,19 +380,24 @@ def sync(target, pool, wait):
     return snap
 
 
-def make_room(target, pool):
+def make_room(target, pool, keep=()):
     """Unload the cheapest set of non-placeholder models (llama-swap's own order: least total evict_cost, then fewest,
-    then by ID) whose capacities leave room for the placeholders of target. Cuts off their requests."""
+    then by ID) whose capacities leave room for the placeholders of target. Cuts off their requests. Models in keep
+    are never unloaded; if the room needs one of them, nothing is unloaded and "blocked" lists them."""
     caps = capacities()
     if caps is None:
         raise SwapError("cannot read model capacities (bin/lsw-capacities)")
     run = running()
-    cands = sorted((m, caps[m]["gpu"], caps[m].get("evict_cost", 0)) for m in run
-                   if not m.startswith(PREFIX) and (caps.get(m) or {}).get("gpu"))
+    loaded = sorted((m, caps[m]["gpu"], caps[m].get("evict_cost", 0)) for m in run
+                    if not m.startswith(PREFIX) and (caps.get(m) or {}).get("gpu"))
+    cands = [x for x in loaded if x[0] not in keep]
     budget = pool - sum(decompose(target, pool))
-    load = sum(c for _, c, _ in cands)
+    load = sum(c for _, c, _ in loaded)
     need = load - budget
     best = None
+    if need > sum(c for _, c, _ in cands):      # only with a kept model: unload nothing, wait for its users
+        return {"ok": True, "unloaded": [], "other_cap": load, "budget": budget,
+                "blocked": sorted(m for m, _, _ in loaded if m in keep)}
     if need > 0:
         if len(cands) <= 14:
             from itertools import combinations
@@ -409,14 +417,14 @@ def make_room(target, pool):
     for m in gone:
         unload(m)
     return {"ok": True, "unloaded": gone, "other_cap": load - sum(c for m, c, _ in cands if m in gone),
-            "budget": budget}
+            "budget": budget, "blocked": []}
 
 
 def main(argv):
     if len(argv) >= 2 and argv[0] == "hold":
         hold_loop(int(argv[1]))
         return 0
-    cmd, target, wait, pool, sh = (argv[0] if argv else "state"), 0, 0.0, None, False
+    cmd, target, wait, pool, sh, keep = (argv[0] if argv else "state"), 0, 0.0, None, False, ()
     i = 1
     while i < len(argv):
         if argv[i] == "--sh":
@@ -427,6 +435,8 @@ def main(argv):
             wait = float(argv[i + 1]); i += 2
         elif argv[i] == "--pool":
             pool = int(argv[i + 1]); i += 2
+        elif argv[i] == "--keep":
+            keep = tuple(m for m in argv[i + 1].split(",") if m); i += 2
         else:
             print(__doc__, file=sys.stderr)
             return 2
@@ -437,7 +447,7 @@ def main(argv):
         elif cmd == "sync":
             out = sync(target, pool, wait)
         elif cmd == "make-room":
-            out = make_room(target, pool)
+            out = make_room(target, pool, keep)
         else:
             print(__doc__, file=sys.stderr)
             return 2
@@ -459,7 +469,7 @@ def shell(out):
         "other_cap": out.get("other_cap", 0), "resident": len(out.get("resident") or []),
         "held": out.get("held_mb", 0), "ready_mb": out.get("ready_mb", 0), "want": out.get("want_mb", 0),
         "actions": " ".join(out.get("actions") or []), "error": out.get("error", ""),
-        "unloaded": " ".join(out.get("unloaded") or []),
+        "unloaded": " ".join(out.get("unloaded") or []), "blocked": " ".join(out.get("blocked") or []),
         "models": " ".join(f"{m}:{st}" for m, st in sorted(run.items()) if not m.startswith(PREFIX)),
         "slots": " ".join(f"{k}:{v['loaded'] or '-'}{'' if v['hold'] else '(no hold)'}{'' if v.get('live') or not v['hold'] else '(hold waiting)'}"
                           for k, v in sorted((out.get("slots") or {}).items(), key=lambda kv: -int(kv[0]))),

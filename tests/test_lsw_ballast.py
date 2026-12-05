@@ -73,6 +73,21 @@ class BallastTests(unittest.TestCase):
         out = lb.make_room(4000, POOL)             # 85500 + 4000: img (cost 0) is enough
         self.assertEqual(out["unloaded"], ["img"])
 
+    def test_make_room_never_unloads_a_model_serving_users(self):
+        # 2026-12-04: gpu-lock passes the models with users' answers in flight as --keep
+        caps = {"flash": {"gpu": 64000, "evict_cost": 100}, "asr": {"gpu": 8000, "evict_cost": 10},
+                "img": {"gpu": 10000, "evict_cost": 0}}
+        fake = Fake({"img": "ready", "asr": "ready", "flash": "ready"}, caps)
+        fake.install(self)
+        out = lb.make_room(8000, POOL, keep=("img",))      # 82000 + 8000: img (cost 0) would do; asr instead
+        self.assertEqual((out["unloaded"], out["blocked"]), (["asr"], []))
+        fake = Fake({"flash": "ready", "asr": "ready"}, caps)
+        fake.install(self)
+        out = lb.make_room(20000, POOL, keep=("flash",))   # only flash frees enough: unload nothing, wait for its users
+        self.assertEqual((out["unloaded"], out["blocked"]), ([], ["flash"]))
+        self.assertEqual(fake.log, [])
+        self.assertIn("b_blocked=flash", lb.shell(out))
+
     def test_sync_loads_before_unloading(self):
         fake = Fake()
         fake.install(self)

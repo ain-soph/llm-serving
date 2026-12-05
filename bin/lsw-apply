@@ -1,22 +1,82 @@
 #!/bin/zsh
 # Validates llama-swap's config (config.yaml + conf.d/*.yaml), restarts the service, and waits until
 # the preloaded resident model (qwen4-35b-a3b since 2026-12-04; config.yaml hooks.on_startup.preload) is ready again. Only an exclusive gpu-lock holder may run it: gpu-lock acquire NAME first.
-#   lsw-apply NAME
+#   lsw-apply NAME [--force]   apply; --force restarts even when the config is unchanged
+#   lsw-apply --config-hash    print the hash of the effective config (serve.sh records it at every start)
+# 2026-12-04 (a user's Qwen4 answer was cut at 23:38; docs/gpu-lock.md):
+#   - no restart when the effective config (config.yaml, conf.d/*.yaml, the ${env.*} values they use, the API key and
+#     the llama-swap binary) is what the running llama-swap started with: a restart, like llama-swap's own reload
+#     (SIGHUP / -watch-config), stops every model, changed or not, so the only restart that can be saved is a no-op one.
+#   - never restarts while a user's request from outside this machine is streaming (llama-swap is running again after
+#     an earlier lsw-apply or a regress resume): it waits, with no time limit, heartbeating NAME, and restarts in the
+#     gap. Same safety valve as gpu-lock for a stuck request (GPU_LOCK_USER_STALL_S, default 1800 s without output;
+#     GPU_LOCK_USER_MAX_S, default 0 = no ceiling); requests cut that way are logged in .locks/user-cutoffs.log.
 set -u
-name=${1:-}; DIR=$HOME/llm-serving/platform/llama-swap
-[[ -n $name ]] || { echo "usage: lsw-apply NAME"; exit 2; }
-# gpu-lock v2: a restart unloads everything and preloads the resident chat model (Qwen4, 51 GB; Flash-Next ~70 GB before 2026-12-04) plus the always-loaded embedding model, so NAME must hold the whole pool
-# (gpu-lock acquire NAME, without MB) and be the only holder.
-H=$HOME/llm-serving/.locks/holders
+DIR=$HOME/llm-serving/platform/llama-swap
 export LLM_SERVING=${LLM_SERVING:-${0:A:h:h}}
 source $DIR/env.sh     # machine values + LSW_GPU_POOL / LSW_GPU_EXCLUSIVE, as serve.sh exports them
+
+config_hash() {
+  local f v
+  {
+    for f in $DIR/config.yaml $DIR/conf.d/*.yaml(N); do print -r -- "== ${f:t}"; cat $f; done
+    for v in ${(u)${(f)"$(cat $DIR/config.yaml $DIR/conf.d/*.yaml(N) | grep -o '\${env\.[A-Za-z0-9_]*}' | sed 's/^\${env\.//; s/}$//' | sort -u)"}}; do
+      [[ $v == LLAMA_API_KEY ]] && continue
+      print -r -- "env $v=${(P)v-}"
+    done
+    print -r -- "key $(shasum -a 256 < $DIR/.api_key 2>/dev/null | cut -c1-64)"
+    print -r -- "bin ${$(command -v llama-swap):A}"
+  } | shasum -a 256 | cut -c1-64
+}
+[[ ${1:-} == --config-hash ]] && { config_hash; exit 0; }
+
+name=${1:-}; force=; [[ ${2:-} == --force ]] && force=1
+[[ -n $name && $name != -* ]] || { echo "usage: lsw-apply NAME [--force] | lsw-apply --config-hash"; exit 2; }
+# gpu-lock v2: a restart unloads everything and preloads the resident chat model (Qwen4, 51 GB; Flash-Next ~70 GB before 2026-12-04) plus the always-loaded embedding model, so NAME must hold the whole pool
+# (gpu-lock acquire NAME, without MB) and be the only holder.
+LOCKS=${GPU_LOCK_DIR:-$HOME/llm-serving/.locks}; H=$LOCKS/holders
+GL=$LLM_SERVING/bin/gpu-lock
 others=(${${(f)"$(ls $H 2>/dev/null)"}:#$name})
 [[ -f $H/$name ]] || { echo "refusing: $name holds no gpu share (gpu-lock acquire $name, exclusive)"; exit 1; }
 (( $(awk 'NR==1{print $1}' $H/$name) >= LSW_GPU_POOL )) || { echo "refusing: $name holds only $(awk 'NR==1{print $1}' $H/$name) MB; lsw-apply needs an exclusive share (gpu-lock acquire $name without MB)"; exit 1; }
 (( ${#others} == 0 )) || { echo "refusing: other holders present: ${others[*]}"; exit 1; }
 LLAMA_API_KEY=x llama-swap -config $DIR/config.yaml -config-dir $DIR/conf.d -validate || exit 1
-launchctl kickstart -k gui/$UID/com.local.llama-server
 key=$(<$DIR/.api_key)
+running() { curl -s -m 10 -H "Authorization: Bearer $key" http://127.0.0.1:8081/running; }
+
+# 1. nothing changed since the running llama-swap started (serve.sh wrote "hash pid epoch" before exec): no restart
+want=$(config_hash); had= spid= sstart=; [[ -r $LOCKS/lsw-config.started ]] && read -r had spid sstart < $LOCKS/lsw-config.started
+if [[ -z $force && $want == ${had:-x} && ${spid:-} == <-> ]] && [[ $(ps -o args= -p $spid 2>/dev/null) == *llama-swap* ]] \
+   && [[ $(running) == *'"running"'* ]]; then
+  echo "config unchanged since llama-swap (pid $spid) started $(date -r ${sstart:-0} '+%F %T'): nothing to apply, not restarting (lsw-apply $name --force to restart anyway)"
+  running | python3 -I -c "import json,sys; print('running:', [(m['model'], m['state']) for m in json.load(sys.stdin)['running']])"
+  exit 0
+fi
+[[ -n ${had:-} ]] || echo "(no record of the config the running llama-swap started with: restarting)"
+
+# 2. wait until no user's answer would be cut by the restart
+INFLIGHT=${GPU_LOCK_INFLIGHT_CMD:-$LLM_SERVING/bin/lsw-inflight}
+STALL=${GPU_LOCK_USER_STALL_S:-1800}; MAX=${GPU_LOCK_USER_MAX_S:-0}
+waited=0 beat=$(date +%s)
+while true; do
+  u_ok=0 u_active=0 u_stuck=0 u_queued=0 u_models= u_detail=
+  out=$(${=INFLIGHT} --sh --state $LOCKS/lsw-apply-users.json --stall-s $STALL --max-s $MAX 2>/dev/null)
+  [[ $out == *u_ok=1* ]] && eval "$out"
+  (( u_active )) || break
+  (( waited % 60 == 0 )) && echo "$(date +%T) waiting for $u_active user request(s) on llama-swap [${u_models//,/, }] to finish before restarting it ($(( waited / 60 )) min so far)"
+  if (( $(date +%s) - beat >= 600 )); then $GL heartbeat $name >/dev/null 2>&1; beat=$(date +%s); fi
+  sleep 5; (( waited += 5 ))
+done
+if (( u_stuck + u_queued )); then
+  echo "restarting although llama-swap still has $(( u_stuck + u_queued )) user request(s) (safety valve):"
+  for line in ${(f)u_detail}; do
+    [[ $line == active:* ]] && continue
+    echo "  $line"; echo "$(date '+%F %T') $name: lsw-apply restart: $line" >> $LOCKS/user-cutoffs.log
+  done
+fi
+
+# 3. restart and wait for the preloaded models
+launchctl kickstart -k gui/$UID/com.local.llama-server
 for i in $(seq 1 120); do
   sleep 3
   curl -s -H "Authorization: Bearer $key" http://127.0.0.1:8080/running | grep -q '"ready"' && break

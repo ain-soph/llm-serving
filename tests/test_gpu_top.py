@@ -99,8 +99,10 @@ class GpuTopTests(unittest.TestCase):
         return subprocess.run([str(LOCK_SCRIPT), *args], env=self.lock_env(), capture_output=True, text=True, timeout=15)
 
     def lock_env(self, **extra):
-        return dict(os.environ, HOME=str(self.home), GPU_LOCK_DIR=str(self.locks), GPU_LOCK_NOSWAP="1",
-                    GPU_LOCK_FAKE_WIRED="5000", GPU_LOCK_INFLIGHT_CMD="", GPU_LOCK_TEST_POLL_S="0.1", **extra)
+        env = dict(os.environ, HOME=str(self.home), GPU_LOCK_DIR=str(self.locks), GPU_LOCK_NOSWAP="1",
+                   GPU_LOCK_FAKE_WIRED="5000", GPU_LOCK_INFLIGHT_CMD="", GPU_LOCK_TEST_POLL_S="0.1")
+        env.update(extra)
+        return env
 
     def wait_for(self, predicate, timeout=10):
         deadline = time.monotonic() + timeout
@@ -420,6 +422,166 @@ class GpuTopTests(unittest.TestCase):
         self.assertEqual(gt.LOCAL, inflight.LOCAL)
         for r in reqs + [{"remote_ip": "1.1.1.1"}, {"req_headers": {"X-Real-Ip": "8.8.4.4"}}, {}]:
             self.assertEqual(gt.client(r), inflight.client(r))
+
+    # ---- users' requests are never cut off by agent work (2026-12-04)
+    def users(self, *reqs, models=None):
+        """A llama-swap snapshot for bin/lsw-inflight --snapshot-file; returns the GPU_LOCK_INFLIGHT_CMD using it."""
+        f = self.home / "snapshot.json"
+        f.write_text(json.dumps({"requests": list(reqs), "models": models}))
+        return f"{ROOT / 'bin/lsw-inflight'} --snapshot-file {f}"
+
+    @staticmethod
+    def req(rid, nbytes, elapsed_s, model="qwen4", ip="9.9.9.9"):
+        return {"id": str(rid), "timestamp": f"t{rid}", "model": model, "req_path": "/v1/chat/completions",
+                "remote_ip": "127.0.0.1", "req_headers": {"X-Forwarded-For": ip}, "resp_bytes": nbytes,
+                "elapsed_ms": elapsed_s * 1000}
+
+    def run_users_lock(self, cmd, *args, **env):
+        return subprocess.run([str(LOCK_SCRIPT), *args], env=self.lock_env(GPU_LOCK_INFLIGHT_CMD=cmd, **env),
+                              capture_output=True, text=True, timeout=30)
+
+    def test_exclusive_waits_for_a_streaming_user_answer_without_time_limit(self):
+        ready = [{"id": "qwen4", "state": "ready"}]
+        cmd = self.users(self.req(1, 52000, 1500), models=ready)          # a 25-minute thinking answer, streaming
+        (self.locks / "drain-since").write_text(str(int(time.time()) - 3600))   # the old limit (120 s) long passed
+        for nbytes in (52000, 60000, 61000):
+            cmd = self.users(self.req(1, nbytes, 1500), models=ready)
+            r = self.run_users_lock(cmd, "try", "x")
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("waiting for 1 user request(s) on llama-swap [qwen4]", r.stdout)
+            self.assertNotIn("would pause", r.stdout)
+            self.assertFalse((self.locks / "holders/x").exists())
+        r = self.run_users_lock(self.users(self.req(2, 0, 30, ip="127.0.0.1"), models=ready), "try", "x")
+        self.assertEqual(r.returncode, 0, r.stdout)                        # the answer ended (agents' own: no wait)
+        self.assertIn("(test) would pause llama-swap", r.stdout)
+        self.assertFalse((self.locks / "user-cutoffs.log").exists())
+        self.assertFalse((self.locks / "drain-since").exists())
+
+    def test_acquire_keeps_queueing_while_a_user_streams_then_gets_the_gap(self):
+        ready = [{"id": "qwen4", "state": "ready"}]
+        cmd = self.users(self.req(1, 100, 60), models=ready)
+        p = subprocess.Popen([str(LOCK_SCRIPT), "acquire", "x"], stdout=subprocess.PIPE, text=True,
+                             env=self.lock_env(GPU_LOCK_INFLIGHT_CMD=cmd))
+        self.procs.append(p)
+        self.wait_for(lambda: list((self.locks / "queue").glob("*-x")))
+        time.sleep(1)
+        self.assertIsNone(p.poll())                                        # still waiting, nothing granted
+        self.assertFalse((self.locks / "holders/x").exists())
+        self.users(models=ready)                                           # the answer has finished
+        out, _ = p.communicate(timeout=20)                                 # next poll (5 s while users stream)
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn("waiting for 1 user request(s)", out)
+        self.assertIn("(test) would pause llama-swap", out)
+
+    def test_stuck_user_request_safety_valve_is_logged(self):
+        ready = [{"id": "qwen4", "state": "ready"}]
+        state = self.locks / "user-requests.json"
+        state.write_text(json.dumps({"1@t1": [500, time.time() - 4000]}))   # no new bytes for 66 min
+        cmd = self.users(self.req(1, 500, 5000), models=ready)
+        r = self.run_users_lock(cmd, "try", "x")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("safety valve", r.stdout)
+        self.assertIn("stuck: qwen4", r.stdout)
+        self.assertIn("no response bytes for 67 min", (self.locks / "user-cutoffs.log").read_text())
+        self.run_lock("release", "x")
+        state.write_text(json.dumps({"1@t1": [500, time.time() - 4000]}))
+        r = self.run_users_lock(cmd, "try", "y", GPU_LOCK_USER_STALL_S="0")   # 0 = never treat a stall as stuck
+        self.assertEqual(r.returncode, 1, r.stdout)
+        r = self.run_users_lock(cmd, "try", "y", GPU_LOCK_USER_STALL_S="0", GPU_LOCK_USER_MAX_S="3600")
+        self.assertEqual(r.returncode, 0, r.stdout)                        # optional hard ceiling
+        self.assertIn("ceiling 60 min", r.stdout)
+
+    def test_user_request_queued_for_an_unloaded_model_does_not_deadlock(self):
+        # e.g. it waits for room a growing holder's placeholders keep, while that holder waits to pause
+        cmd = self.users(self.req(1, 0, 400, model="big"), models=[{"id": "small", "state": "ready"}])
+        r = self.run_users_lock(cmd, "try", "x")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("queued: big", r.stdout)
+        # the same request while its model loads (or is in prefill) is waited for
+        self.run_lock("release", "x")
+        cmd = self.users(self.req(1, 0, 400, model="big"), models=[{"id": "big", "state": "starting"}])
+        self.assertEqual(self.run_users_lock(cmd, "try", "x").returncode, 1)
+
+    def lsw_apply_env(self):
+        """A fake llama-swap install for bin/lsw-apply: config dir, launchctl/curl/llama-swap stand-ins, a process
+        named llama-swap whose pid serve.sh would have recorded. Returns (env, marker of a restart)."""
+        lsw = self.home / "llm-serving/platform/llama-swap"
+        (lsw / "conf.d").mkdir(parents=True)
+        (lsw / "config.yaml").write_text("models: {}\nx: ${env.LLM_MODELS}\n")
+        (lsw / "conf.d/a.yaml").write_text("models: {}\n")
+        (lsw / ".api_key").write_text("k\n")
+        (lsw / "env.sh").write_text(f"export LSW_GPU_POOL={POOL} LLM_MODELS=/m\n")
+        fb = self.home / "fakebin"
+        fb.mkdir(exist_ok=True)
+        restarted = self.home / "restarted"
+        for name, body in {"launchctl": f'echo "$@" >> {restarted}',
+                           "curl": "echo '{\"running\": [{\"model\": \"m\", \"state\": \"ready\"}]}'",
+                           "llama-swap": "exit 0"}.items():
+            (fb / name).write_text(f"#!/bin/sh\n{body}\n")
+            (fb / name).chmod(0o755)
+        self.holder("ap", POOL)
+        env = self.lock_env(PATH=f"{fb}:/usr/bin:/bin:/usr/sbin:/sbin", GPU_LOCK_INFLIGHT_CMD=self.users(models=None))
+        return env, restarted
+
+    def test_lsw_apply_skips_a_no_op_restart_and_waits_for_users(self):
+        env, restarted = self.lsw_apply_env()
+        apply = [str(ROOT / "bin/lsw-apply")]
+        h = subprocess.run(apply + ["--config-hash"], env=env, capture_output=True, text=True).stdout.strip()
+        self.assertRegex(h, r"^[0-9a-f]{64}$")
+        run = self.home / "run"
+        run.mkdir()
+        (run / "llama-swap").write_text("#!/bin/sh\nsleep 60\n")
+        (run / "llama-swap").chmod(0o755)
+        swap = self.spawn(str(run / "llama-swap"))                      # "the running llama-swap"
+        (self.locks / "lsw-config.started").write_text(f"{h} {swap.pid} {int(time.time())}\n")
+        r = subprocess.run(apply + ["ap"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("config unchanged", r.stdout)
+        self.assertFalse(restarted.exists())
+        # a changed config restarts, but only after the user's answer has ended
+        (self.home / "llm-serving/platform/llama-swap/conf.d/a.yaml").write_text("models: {b: {}}\n")
+        env["GPU_LOCK_INFLIGHT_CMD"] = self.users(self.req(1, 900, 700), models=[{"id": "qwen4", "state": "ready"}])
+        p = subprocess.Popen(apply + ["ap"], env=env, stdout=subprocess.PIPE, text=True)
+        self.procs.append(p)
+        time.sleep(3)
+        self.assertIsNone(p.poll())
+        self.assertFalse(restarted.exists())
+        self.users(models=[{"id": "qwen4", "state": "ready"}])
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn("waiting for 1 user request(s) on llama-swap [qwen4] to finish before restarting", out)
+        self.assertIn("kickstart -k", restarted.read_text())
+
+    def test_inflight_progress_rules(self):
+        inf = load(ROOT / "bin/lsw-inflight", "lsw_inflight")
+        models = {"m": "ready"}
+        r = self.req(1, 0, 600, model="m")
+        rows, st = inf.classify([r], models, {}, 10000.0, 1800, 0)           # 10 min prefill, no bytes yet
+        self.assertEqual(rows[0][1], "active")
+        self.assertEqual(st["1@t1"], [0, 9400.0])
+        rows, st = inf.classify([dict(r, resp_bytes=10)], models, st, 12000.0, 1800, 0)
+        self.assertEqual(rows[0][1], "active")                               # bytes grew: stall clock restarts
+        self.assertEqual(st["1@t1"], [10, 12000.0])
+        rows, _ = inf.classify([dict(r, resp_bytes=10)], models, st, 13700.0, 1800, 0)
+        self.assertEqual(rows[0][1], "active")                               # 28 min without output: still waited for
+        rows, _ = inf.classify([dict(r, resp_bytes=10)], models, st, 13800.0, 1800, 0)
+        self.assertEqual(rows[0][1], "stuck")
+        rows, _ = inf.classify([dict(r, remote_ip="127.0.0.1", req_headers={})], models, {}, 0.0, 1800, 0)
+        self.assertEqual(rows, [])                                           # this machine's requests: not users
+        rows, _ = inf.classify([self.req(2, 0, 9999, model="x")], None, {}, 0.0, 0, 0)
+        self.assertEqual(rows[0][1], "active")                               # model states unknown: never "queued"
+
+    def test_python_script_inside_a_holding_script_is_refused(self):
+        # 2026-12-04: bin/regress (Python) run from a session script holding an exclusive share waited for itself
+        script = self.home / "session.zsh"
+        script.write_text(f"#!/bin/zsh\n{LOCK_SCRIPT} try outer\n"
+                          f"/usr/bin/python3 -c 'import subprocess,sys; "
+                          f"sys.exit(subprocess.run([\"{LOCK_SCRIPT}\", \"try\", \"inner\"]).returncode)'\n"
+                          "echo rc=$?\n")
+        script.chmod(0o755)
+        r = subprocess.run([str(script)], env=self.lock_env(), capture_output=True, text=True, timeout=30)
+        self.assertIn("REFUSED (deadlock)", r.stdout)
+        self.assertIn("rc=4", r.stdout)
 
     def test_constants_match_gpu_lock(self):
         src = (ROOT / "bin/gpu-lock").read_text()

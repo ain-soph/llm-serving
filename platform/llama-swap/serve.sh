@@ -14,6 +14,12 @@ export LLAMA_API_KEY="$(<"$DIR/.api_key")"
 # machine values and the capacity pool (config.yaml / conf.d use ${env.NAME}); see env.sh
 export LLM_SERVING="${LLM_SERVING:-${DIR:h:h}}"
 source "$DIR/env.sh"
+# record the effective config this llama-swap starts with ("hash pid epoch"; exec keeps the pid): bin/lsw-apply skips
+# a restart that would change nothing (2026-12-04). Never fatal.
+h="$("$LLM_SERVING/bin/lsw-apply" --config-hash 2>/dev/null)" || h=
+if [[ -n $h ]]; then
+  { mkdir -p "$LLM_SERVING/.locks" && print -r -- "$h $$ $(date +%s)" > "$LLM_SERVING/.locks/lsw-config.started"; } 2>/dev/null || true
+fi
 exec llama-swap \
   -config "$DIR/config.yaml" \
   -config-dir "$DIR/conf.d" \

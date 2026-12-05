@@ -58,17 +58,20 @@ llama-swap 配置改动。调研、下载、编译、写文件和只用 CPU 的�
     服务，放不下的请求**排队等待**，份额释放后立即加载。占位只是约 20 MB 的 HTTP stub，不占 GPU 内存。
   - 新的共享份额要等 llama-swap 腾出地方：它等被逐出模型的在途请求结束后才逐出（不切断回答）；
     acquire/try 期间报告 "making room in llama-swap …"（这时 acquire 每 5 s 轮询）。超过 120 s
-    （`GPU_LOCK_DRAIN_S`）gpu-lock 自己卸载模型（按 evict_cost 最便宜的组合），只切断这些模型的请求；再过 60 s
-    还不行，或 llama-swap API 出错，回退为暂停 llama-swap，直到持有者走光（有 `--via-swap` 持有者时不暂停，继续等）。
+    （`GPU_LOCK_DRAIN_S`）gpu-lock 自己卸载模型（按 evict_cost 最便宜的组合），只切断这些模型上 **agent 的**请求：
+    正在服务用户请求的模型不卸载（`lsw-ballast make-room --keep`），腾不出地方就一直等用户回答结束（见下面的
+    [用户请求优先](#用户请求优先2026-12-04)）；再过 60 s 还不行，或 llama-swap API 出错，回退为暂停 llama-swap
+    （同样先等用户请求结束），直到持有者走光（有 `--via-swap` 持有者时不暂停，继续等）。
   - **`--via-swap`**：份额给 llama-swap 自己加载的模型用时（如 local-worker 经 llama-swap 用 Flash-Next）加这个选项，
     gpu-lock 不为它放占位。**经 llama-swap（:8080）用模型的共享份额必须加它**：不加的话占位和你的模型抢同一块池，
     份额较大时你的请求会排在自己的占位后面一直等到释放。份额仍按模型的 capacities 申报。
     `acquire`、`try`、`run` 都接受它，例如 `gpu-lock run NAME 26000 --via-swap -- python eval.py`。训练、指标计算等
     自己加载模型（不经 :8080）的份额不要加。
-  - **独占份额（不写 MB / `all`）照旧暂停 llama-swap**：先最多等 120 s 让来自本机之外的用户请求（`bin/lsw-inflight`
-    统计）结束，再暂停（卸载全部模型，切断仍在输出的回答）。本机发出的请求（agent、regress）不等待。最后一个持有者
-    离开时恢复（不预加载）；队首是独占请求时保持暂停。`lsw-apply` 重启后 llama-swap 处于未暂停状态，会话期间用户
-    请求会恢复，可能被你下一次重启或测试引起的模型换出打断。
+  - **独占份额（不写 MB / `all`）照旧暂停 llama-swap**，但只在没有用户回答在输出时暂停：来自本机之外的用户请求
+    （`bin/lsw-inflight` 统计）还在输出或 prefill，就**不限时**等它结束（见[用户请求优先](#用户请求优先2026-12-04)）。
+    本机发出的请求（agent、regress）不等待。最后一个持有者离开时恢复（不预加载）；队首是独占请求时保持暂停。
+    `lsw-apply` 重启后 llama-swap 处于未暂停状态，会话期间用户可以再聊；`lsw-apply` 本身重启前也等用户回答结束，
+    你的测试引起的模型换出由 llama-swap 等请求结束后才做。
   - 释放时 gpu-lock 停掉 hold 并显式卸载多余的占位（空闲占位留在 llama-swap 里会被规划器错选，排队请求就一直等）。
     份额变化时先加载新占位再卸载旧的；只有接近池上限、新旧合计放不下时才先卸旧的（短暂少占，通常不到 1 s）。
   - **自愈**：每次调用 gpu-lock（包括 heartbeat、status）都检查占位，hold 死了就重挂，llama-swap 重启后 hold 自己
@@ -85,6 +88,42 @@ llama-swap 配置改动。调研、下载、编译、写文件和只用 CPU 的�
   警告表示你的 agent 进程还持有别的份额且这次请求现在放不下：不要一边持有那个份额一边在前台等待。排队前自己确认你持有
   或等待的东西不依赖这个请求。
 - `gpu-lock status` 显示持有者及其 MB、空闲 MB、队列和 llama-swap 的占位。共享运行时在 benchmark 日志里记下同时持有者。
+
+### 用户请求优先（2026-12-04）
+
+起因：2026-12-04 23:36 用户在 Open WebUI 里和 qwen4-35b-a3b 聊天，思考输出正长；另一个 agent 拿独占份额做
+lsw-apply，gpu-lock 当时只等用户请求 120 s，23:38:56 打出 "pausing anyway" 暂停了 llama-swap，回答被切断（Strata
+返回 "this instance is draining"）。推理模型一个回答能输出 10 分钟以上，任何固定的短时限都会再切断。
+
+现在的规则：**agent 的工作永远不切断用户正在输出的回答**。
+
+- "用户请求" = 客户端（`X-Forwarded-For`，否则 remote_ip）不是本机的在途请求（`bin/lsw-inflight`）。每次检查时它按
+  llama-swap `/api/events` 快照里每个请求的 `resp_bytes` 分三类：
+  - **active**：还在输出，或还没输出但它的模型已加载/正在加载（prefill、加载中）——等它，不限时；
+  - **stuck**（安全阀）：`GPU_LOCK_USER_STALL_S` 秒（默认 1800 = 30 分钟，0 = 永不）没有新的输出字节，或运行超过
+    `GPU_LOCK_USER_MAX_S` 秒（默认 0 = 不设上限）——不再等；
+  - **queued**：0 字节、模型既没加载也不在加载：llama-swap 正替它等地方（可能正是某个份额的占位占着），等它可能死锁，
+    所以不等；暂停时它收到 "inference is paused"，客户端可以重发。
+  每个请求的字节数和最后增长时间记在 `.locks/user-requests.json`（lsw-apply 用 `.locks/lsw-apply-users.json`）。
+  因安全阀被切断的请求逐条记进 `.locks/user-cutoffs.log`（时间、份额名、动作、模型、客户端、原因），输出里也会写明
+  "… although llama-swap still has N user request(s) (safety valve)"。
+- 用到这条规则的地方：独占份额暂停前（gpu-lock）、共享份额腾地方时 gpu-lock 自己卸载模型（`make-room --keep`）和
+  回退暂停前、`lsw-apply` 重启前、local-worker 结束时卸载 uncensored 模型前（有用户在用就不卸，交给 llama-swap
+  以后自己逐出）。llama-swap 自己的换出本来就等在途请求结束。
+- 等待时 `acquire`/`try` 照常 exit 1（"waiting for N user request(s) on llama-swap [模型] to finish before …"），
+  `acquire` 每 5 s 检查一次，回答一结束就在两轮对话之间拿到份额；排队位置和其他规则不变，已有的拿锁循环不用改。
+  `lsw-apply` 在持有独占份额时阻塞等待（每分钟一行进度，每 10 分钟替份额 heartbeat）。用户连续聊天时 agent 会一直等，
+  这是有意的。
+- `GPU_LOCK_DRAIN_S`（120 s）现在只管 agent 自己的请求：llama-swap 这么久还没腾出地方，gpu-lock 才卸载模型。
+- 顺带：gpu-lock 找调用链时把 Python/perl 脚本也当作链上的一环（之前 `bin/regress` 在一个持有独占份额的会话脚本里
+  再申请独占份额，自己等自己，没被识别成死锁；现在 exit 4）。Python 程序本身持有一个份额再申请另一个，仍只警告。
+
+**lsw-apply 不再做无用的重启**：llama-swap 的重启和它自己的热加载（SIGHUP / `-watch-config`）都会停掉**所有**模型，
+不管配置变没变（reload 建新的 server 再关旧的），不改 llama-swap 就做不到"只重启改了的模型"。能省的是什么都没变的
+重启：`serve.sh` 每次启动把生效配置的哈希（config.yaml、conf.d/*.yaml、它们引用的 `${env.*}` 值、API key、llama-swap
+二进制路径）连同 pid 写进 `.locks/lsw-config.started`；`lsw-apply NAME` 发现正在运行的 llama-swap 就是用这份配置
+启动的，就不重启（`--force` 照样重启）。2026-12-04 23:39 那次 apply 本身是需要的（23:28 改了常驻预加载和
+conf.d/qwen4.yaml、strata.yaml），qwen4 也不是被它重启的：23:38:56 的暂停已经卸载了全部模型。
 
 ### 模板：脱离启动的长任务
 

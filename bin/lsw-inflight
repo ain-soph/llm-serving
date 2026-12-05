@@ -1,45 +1,92 @@
 #!/usr/bin/python3
-"""Count llama-swap requests in flight that come from outside this machine (2026-11-18).
+"""Count llama-swap requests in flight that come from outside this machine (2026-11-18; progress rule 2026-12-04).
 
 Prints one number: the requests llama-swap is serving right now whose client (X-Forwarded-For, else remote_ip)
 is not this machine, i.e. people chatting through the Mac mini, not agents and scripts here. Each one is also
 listed on stderr. Exit 0 with the count; exit 2 when llama-swap cannot be asked (then the caller should not wait).
 
-gpu-lock waits for these before it pauses llama-swap, because a pause unloads every model at once and cuts a
-running answer off (the 02:07 chat that ended in "I/O operation on closed file.").
+gpu-lock waits for these before it pauses llama-swap, unloads a model or restarts it, because that cuts a running
+answer off (2026-11-18 02:07 "I/O operation on closed file."; 2026-12-04 23:38 a Qwen4 thinking answer cut after
+gpu-lock's old 120 s limit). Reasoning models stream for 10+ minutes, so there is no time limit for a request that
+is still producing output.
+
+  lsw-inflight                 the count (all requests from outside), details on stderr
+  lsw-inflight --sh --state F [--stall-s S] [--max-s M]
+      u_NAME=value lines for gpu-lock / lsw-apply (zsh eval). Each request from outside is classified:
+        active  - streaming, or waiting for its first bytes on a loaded/starting model (prefill): never cut off
+        stuck   - safety valve: no new response bytes for S seconds (default 1800; 0 = never), or running longer
+                  than M seconds (default 0 = no ceiling)
+        queued  - 0 bytes and its model is neither loaded nor starting: llama-swap is holding it until there is
+                  room (possibly room a gpu-lock reservation keeps), so waiting for it could deadlock; a pause
+                  turns it away with "inference is paused" and the client can retry
+      F keeps each request's response byte count and when it last grew (only the caller's own requests: gpu-lock
+      and lsw-apply pass different files). Prints u_ok u_active u_stuck u_queued u_models (models of active
+      requests, comma list) u_detail (one line per request).
+  --snapshot-file J   read the requests (and "models": [{id, state}]) from JSON instead of llama-swap (tests)
+  --now T             the current time (tests)
 """
 import json
 import os
+import shlex
 import socket
 import sys
+import time
 
 LOCAL = {"127.0.0.1", "::1", "localhost", ""}
 KEY_FILE = os.path.expanduser("~/llm-serving/platform/llama-swap/.api_key")
+LIVE = ("ready", "starting")   # model states in which a request with no bytes yet is being worked on
 
 
-def snapshot(timeout=5.0):
-    """The first "inflight" snapshot of llama-swap's /api/events stream (a list of requests)."""
+def _messages(buf):
+    for line in buf.split(b"\n"):
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            msg = json.loads(line[5:])
+            data = json.loads(msg["data"]) if isinstance(msg.get("data"), str) else msg.get("data")
+        except (ValueError, KeyError, TypeError):
+            continue
+        yield msg.get("type"), data
+
+
+def snapshot(timeout=5.0, want_models=False):
+    """(requests, models) from llama-swap's /api/events stream: the first "inflight" snapshot and, if asked, the
+    first "modelStatus" list ({id: state}; None when it did not arrive within a second after the snapshot)."""
     key = open(KEY_FILE).read().strip()
     s = socket.create_connection(("127.0.0.1", 8081), timeout=timeout)
     s.sendall(("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n"
                f"Authorization: Bearer {key}\r\nConnection: close\r\n\r\n").encode())
-    buf = b""
+    buf, reqs, models, got_at = b"", None, None, None
     try:
         while len(buf) < 4_000_000:
-            chunk = s.recv(65536)
+            if got_at is not None:
+                left = got_at + 1.0 - time.time()
+                if left <= 0:
+                    break
+                s.settimeout(left)
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                if reqs is not None:
+                    break
+                raise
             if not chunk:
                 break
             buf += chunk
-            for line in buf.split(b"\n"):
-                if not line.startswith(b"data:") or b'"inflight"' not in line:
-                    continue
-                msg = json.loads(line[5:])
-                data = json.loads(msg["data"])
-                if data.get("operation") == "snapshot":
-                    return data.get("requests") or []
+            for t, data in _messages(buf):
+                if t == "inflight" and isinstance(data, dict) and data.get("operation") == "snapshot" and reqs is None:
+                    reqs = data.get("requests") or []
+                elif t == "modelStatus" and isinstance(data, list) and models is None:
+                    models = {m.get("id"): m.get("state") for m in data if isinstance(m, dict)}
+            if reqs is not None and (models is not None or not want_models):
+                break
+            if reqs is not None and got_at is None:
+                got_at = time.time()
     finally:
         s.close()
-    raise RuntimeError("no inflight snapshot in the event stream")
+    if reqs is None:
+        raise RuntimeError("no inflight snapshot in the event stream")
+    return reqs, models
 
 
 def client(req):
@@ -48,19 +95,121 @@ def client(req):
     return xff.split(",")[0].strip() if xff else req.get("remote_ip", "")
 
 
-def main():
+def classify(reqs, models, state, now, stall_s, max_s):
+    """[(req, kind, reason)] for the requests from outside, and the new progress state {key: [bytes, changed]}.
+    models None = model states unknown: no request counts as queued."""
+    out, new = [], {}
+    for r in reqs:
+        if client(r) in LOCAL:
+            continue
+        key = f"{r.get('id')}@{r.get('timestamp')}"
+        nbytes = int(r.get("resp_bytes") or 0)
+        age = (r.get("elapsed_ms") or 0) / 1000
+        prev = state.get(key)
+        if prev is None:
+            changed = now - age if nbytes == 0 else now     # no bytes since it started / bytes seen first just now
+        elif nbytes != prev[0]:
+            changed = now
+        else:
+            changed = prev[1]
+        new[key] = [nbytes, changed]
+        idle = now - changed
+        model_state = None if models is None else models.get(r.get("model"))
+        if stall_s and idle >= stall_s:
+            kind, why = "stuck", f"no response bytes for {idle / 60:.0f} min (stall limit {stall_s / 60:.0f} min)"
+        elif max_s and age >= max_s:
+            kind, why = "stuck", f"running {age / 60:.0f} min (ceiling {max_s / 60:.0f} min)"
+        elif nbytes == 0 and models is not None and model_state not in LIVE:
+            kind, why = "queued", f"waiting for llama-swap to load {r.get('model')} (model {model_state or 'not loaded'})"
+        else:
+            kind = "active"
+            why = (f"streaming, {nbytes} bytes, last output {idle:.0f} s ago" if nbytes
+                   else f"no output yet (prefill or load), {idle:.0f} s")
+        out.append((r, kind, why))
+    return out, new
+
+
+def describe(r, kind, why):
+    return (f"{kind}: {r.get('model')} {r.get('req_path')} from {client(r)}, "
+            f"{(r.get('elapsed_ms') or 0) / 1000 / 60:.1f} min; {why}")
+
+
+def load_state(path):
     try:
-        reqs = snapshot()
+        with open(path) as fh:
+            data = json.load(fh)
+        return {k: v for k, v in data.items() if isinstance(v, list) and len(v) == 2}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_state(path, state):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"lsw-inflight: cannot write {path}: {e}", file=sys.stderr)
+
+
+def main(argv):
+    sh, state_path, stall_s, max_s, snap_file, now = False, None, 1800, 0, None, None
+    i = 0
+    try:
+        while i < len(argv):
+            a = argv[i]
+            if a == "--sh":
+                sh = True; i += 1; continue
+            v = argv[i + 1]
+            if a == "--state":
+                state_path = v
+            elif a == "--stall-s":
+                stall_s = int(v)
+            elif a == "--max-s":
+                max_s = int(v)
+            elif a == "--snapshot-file":
+                snap_file = v
+            elif a == "--now":
+                now = float(v)
+            else:
+                raise ValueError(a)
+            i += 2
+    except (IndexError, ValueError):
+        print(__doc__, file=sys.stderr)
+        return 2
+    now = time.time() if now is None else now
+    try:
+        if snap_file:
+            with open(snap_file) as fh:
+                data = json.load(fh)
+            reqs = data.get("requests") or []
+            models = ({m["id"]: m.get("state") for m in data["models"]} if data.get("models") is not None else None)
+        else:
+            reqs, models = snapshot(want_models=sh)
     except Exception as e:  # noqa: BLE001 - an unreachable llama-swap means nothing to wait for
         print(f"lsw-inflight: cannot read llama-swap events: {type(e).__name__}: {e}", file=sys.stderr)
+        if sh:
+            print("u_ok=0 u_active=0 u_stuck=0 u_queued=0 u_models='' u_detail=''")
         return 2
-    remote = [r for r in reqs if client(r) not in LOCAL]
-    for r in remote:
-        print(f"  {r.get('model')} {r.get('req_path')} from {client(r)}, {r.get('elapsed_ms', 0) / 1000:.0f} s",
-              file=sys.stderr)
-    print(len(remote))
+    if not sh:
+        remote = [r for r in reqs if client(r) not in LOCAL]
+        for r in remote:
+            print(f"  {r.get('model')} {r.get('req_path')} from {client(r)}, {(r.get('elapsed_ms') or 0) / 1000:.0f} s",
+                  file=sys.stderr)
+        print(len(remote))
+        return 0
+    state = load_state(state_path) if state_path else {}
+    rows, new = classify(reqs, models, state, now, max(stall_s, 0), max(max_s, 0))
+    if state_path:
+        save_state(state_path, new)
+    count = {k: sum(1 for _, kind, _ in rows if kind == k) for k in ("active", "stuck", "queued")}
+    active_models = sorted({str(r.get("model")) for r, kind, _ in rows if kind == "active"})
+    vals = {"ok": 1, "active": count["active"], "stuck": count["stuck"], "queued": count["queued"],
+            "models": ",".join(active_models), "detail": "\n".join(describe(*row) for row in rows)}
+    print("\n".join(f"u_{k}={shlex.quote(str(v))}" for k, v in vals.items()))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

@@ -88,8 +88,15 @@ cleanup() {
   [[ -n $proxy_pid ]] && kill $proxy_pid 2>/dev/null
   if (( held )); then
     if [[ $variant == uncensored ]]; then   # leave llama-swap's default (normal) resident state, not the other variant
-      curl -s -m 60 -X POST -H "Authorization: Bearer $(<$KEY_FILE)" $API_URL/api/models/unload/$MODEL >/dev/null \
-        && log "unloaded $MODEL"
+      # but never cut a user's answer on it (2026-12-04): then llama-swap evicts it later by itself, after the answer
+      u_active=0 u_models=
+      eval "$($SERVING/bin/lsw-inflight --sh --state $RUN_DIR/tmp/users.json 2>/dev/null | grep '^u_\(active\|models\)=')"
+      if [[ ,$u_models, == *,$MODEL,* ]]; then
+        log "not unloading $MODEL: a user's request on it is in flight"
+      else
+        curl -s -m 60 -X POST -H "Authorization: Bearer $(<$KEY_FILE)" $API_URL/api/models/unload/$MODEL >/dev/null \
+          && log "unloaded $MODEL"
+      fi
     fi
     log "$($GPU_LOCK release $LOCK_NAME 2>/dev/null | tail -1)"
     held=0
@@ -139,7 +146,7 @@ else
       log "other holders ($others); waiting"; sleep 30; continue
     fi
     (( rc == 4 )) && finish 75 busy "gpu-lock refused (deadlock check): $out"
-    if [[ $out == *"user request"* || $out == *"making room"* ]]; then   # llama-swap drains users' requests (<= 180 s): always wait
+    if [[ $out == *"user request"* || $out == *"making room"* ]]; then   # users' answers finish first (no time limit): always wait
       log "gpu-lock: ${out%%$'\n'*}"; sleep 10; continue
     fi
     if (( ! wait )); then
