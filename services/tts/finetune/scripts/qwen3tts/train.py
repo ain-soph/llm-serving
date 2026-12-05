@@ -12,6 +12,10 @@ Differences from upstream (each one a flag or a documented choice):
   - length-bucketed batching, sequence padding to multiple of 32, exact token-weighted grad accumulation across uneven
     tail micro-batches, non-destructive LoRA adapter merge/unmerge on save, and decoupled weight decay;
   - atomic single-copy --resume and GPU_LOCK_DEADLINE_EPOCH_S slice deadline exits (0 = yield, 10 = complete);
+    GPU_LOCK_YIELD_FILE is checked after every optimizer step (exists -> resume save + exit 0); --resume-inplace replaces
+    the resume state without a second copy on disk (an INCOMPLETE marker guards the write);
+  - optional --ema-decay D: fp32 EMA shadow of the trainable params (no feedback into training), saved beside each
+    saved epoch as checkpoint-epoch-N-ema (same format as the raw save) and kept in the resume state;
   - step/event log (accumulated loss, lr, grad norm, frames/s, MPS memory, resume/save/deadline events) to --log.
 
   train.py --init-model DIR --train-jsonl CODES.jsonl --out DIR [--val-jsonl CODES.jsonl] [--batch 4] [--accum 1]
@@ -639,14 +643,18 @@ def _link_or_copy(src: str, dst: str):
         shutil.copy2(src, dst)
 
 
-def extract_merged_state_dict(model, lora: bool, dtype=torch.bfloat16) -> dict[str, torch.Tensor]:
-    """Copy model state dict in `dtype` on CPU, temporarily merging LoRA adapters without unloading them."""
+def extract_merged_state_dict(model, lora: bool, dtype=torch.bfloat16, override=None) -> dict[str, torch.Tensor]:
+    """Copy model state dict in `dtype` on CPU, temporarily merging LoRA adapters without unloading them.
+    override: {data_ptr of a parameter: replacement tensor} (EMA save; matched by storage, so tied keys stay tied)."""
     if not lora:
+        ov = override or {}
         return {
-            k: v.detach().to("cpu", dtype).clone()
+            k: ov.get(v.data_ptr(), v).detach().to("cpu", dtype).clone()
             for k, v in model.state_dict().items()
             if not k.startswith("speaker_encoder")
         }
+    if override:
+        raise ValueError("EMA override is not supported with LoRA")
     model.merge_adapter()
     try:
         sd: dict[str, torch.Tensor] = {}
@@ -664,7 +672,7 @@ def extract_merged_state_dict(model, lora: bool, dtype=torch.bfloat16) -> dict[s
 
 
 def save_checkpoint(init_dir: Path, out_dir: Path, model, speaker_name: str, lora: bool, dtype=torch.bfloat16,
-                    keep_preset_speakers: bool = False):
+                    keep_preset_speakers: bool = False, override=None):
     """Write a custom_voice checkpoint with trained row 3000 preserved and non-destructive LoRA merge.
     keep_preset_speakers: keep the init's spk_id / spk_is_dialect (CustomVoice presets) next to the new speaker."""
     from safetensors.torch import save_file
@@ -692,7 +700,7 @@ def save_checkpoint(init_dir: Path, out_dir: Path, model, speaker_name: str, lor
     tc["spk_is_dialect"] = {**old_dialect, speaker_name: False}
     (out_dir / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    sd = extract_merged_state_dict(model, lora=lora, dtype=dtype)
+    sd = extract_merged_state_dict(model, lora=lora, dtype=dtype, override=override)
     tmp_weights = out_dir / "model.safetensors.tmp"
     save_file(sd, str(tmp_weights))
     tmp_weights.replace(out_dir / "model.safetensors")
@@ -774,8 +782,12 @@ def save_resume_state(
     last_val_s: float,
     last_save_s: float,
     peak_drv: int,
+    ema: dict | None = None,
+    inplace: bool = False,
 ):
-    """Write a complete resume snapshot to a temp directory and atomically swap it into `resume_dir`."""
+    """Write a complete resume snapshot to a temp directory and atomically swap it into `resume_dir`.
+    inplace=True: no second copy on disk. An INCOMPLETE marker is written first and removed last, so an interrupted
+    write is refused at the next start instead of silently restarting from scratch."""
     weights = {n: p.detach().to("cpu").clone() for n, p in trainable.named_parameters() if p.requires_grad}
     payload = {
         "weights": weights,
@@ -792,6 +804,8 @@ def save_resume_state(
         "last_save_s": float(last_save_s),
         "peak_drv": int(peak_drv),
     }
+    if ema is not None:
+        payload["ema"] = ema   # {name: device tensor}; torch.save copies each storage to CPU
     meta = {
         "finished": False,
         "epoch": int(epoch),
@@ -806,7 +820,19 @@ def save_resume_state(
         torch.save(payload, tmp_dir / "state.pt")
         (tmp_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    _atomic_replace_dir(resume_dir, _write)
+    if not inplace:
+        _atomic_replace_dir(resume_dir, _write)
+        return
+    resume_dir = Path(resume_dir)
+    resume_dir.mkdir(parents=True, exist_ok=True)
+    inc = resume_dir / "INCOMPLETE"
+    inc.write_text(f"resume write started {time.time()}\n", encoding="utf-8")
+    for f in ("meta.json", "state.pt", "state.pt.tmp"):
+        (resume_dir / f).unlink(missing_ok=True)
+    torch.save(payload, resume_dir / "state.pt.tmp")
+    os.replace(resume_dir / "state.pt.tmp", resume_dir / "state.pt")
+    (resume_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    inc.unlink()
 
 
 def mark_resume_finished(resume_dir: Path, *, step: int, epoch: int):
@@ -818,7 +844,8 @@ def mark_resume_finished(resume_dir: Path, *, step: int, epoch: int):
     _atomic_replace_dir(resume_dir, _write)
 
 
-def load_resume_state(resume_dir: Path, trainable, opt, sched, dev: torch.device) -> dict:
+def load_resume_state(resume_dir: Path, trainable, opt, sched, dev: torch.device, ema=None) -> dict:
+    """ema: {name: device tensor} to fill from the state's EMA (required when given)."""
     ckpt = torch.load(resume_dir / "state.pt", map_location="cpu", weights_only=True)
     weights = ckpt["weights"]
     with torch.no_grad():
@@ -828,6 +855,13 @@ def load_resume_state(resume_dir: Path, trainable, opt, sched, dev: torch.device
             if name not in weights:
                 raise KeyError(f"Missing parameter {name!r} in resume state {resume_dir}")
             param.copy_(weights[name].to(device=param.device, dtype=param.dtype))
+        if ema is not None:
+            if "ema" not in ckpt:
+                raise KeyError(f"--ema-decay is set but the resume state {resume_dir} has no EMA")
+            if sorted(ckpt["ema"]) != sorted(ema):
+                raise KeyError("EMA parameter names differ from the resume state")
+            for name, e in ema.items():
+                e.copy_(ckpt["ema"][name].to(device=e.device, dtype=e.dtype))
     opt.load_state_dict(ckpt["optimizer"])
     sched.load_state_dict(ckpt["scheduler"])
     _restore_rng_state(ckpt["rng"], dev)
@@ -887,6 +921,13 @@ def main(argv=None):
     ap.add_argument("--resume", type=Path, help="single-copy resume state directory")
     ap.add_argument("--deadline-margin-s", type=float, default=300.0, help="seconds before GPU_LOCK_DEADLINE_EPOCH_S to yield")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--ema-decay", type=float, default=0.0,
+                    help=">0: keep an fp32 EMA of the trainable params (updated after every optimizer step, no feedback "
+                         "into training); saved as checkpoint-epoch-N-ema beside each saved epoch and kept in the resume state")
+    ap.add_argument("--resume-inplace", action="store_true",
+                    help="write the resume state in place (one copy on disk; INCOMPLETE marker guards the write)")
+    ap.add_argument("--yield-file", default=os.environ.get("GPU_LOCK_YIELD_FILE", ""),
+                    help="if this file exists after an optimizer step: resume save + exit 0 (default $GPU_LOCK_YIELD_FILE)")
     a = ap.parse_args(argv)
 
     if a.batch < 1 or a.accum < 1:
@@ -903,6 +944,10 @@ def main(argv=None):
         ap.error("--stop-after-epoch must be in 0..--epochs")
     if a.freeze_text_projection and a.lora_r:
         ap.error("--freeze-text-projection is for full fine-tunes (LoRA already freezes text_projection)")
+    if not (0.0 <= a.ema_decay < 1.0):
+        ap.error("--ema-decay must be in [0, 1)")
+    if a.ema_decay and a.lora_r:
+        ap.error("--ema-decay is for full fine-tunes")
 
     if a.log:
         a.log.parent.mkdir(parents=True, exist_ok=True)
@@ -927,6 +972,8 @@ def main(argv=None):
             return None if deadline_s is None else deadline_s - _now()
 
         resume_dir = a.resume or (a.out / "resume" if deadline_s is not None else None)
+        if a.resume is not None and (a.resume / "INCOMPLETE").exists():
+            raise RuntimeError(f"interrupted in-place resume write in {a.resume} (INCOMPLETE marker); refusing to start")
         has_resume_ckpt = a.resume is not None and (a.resume / "state.pt").is_file()
         if a.resume is not None and not has_resume_ckpt and (a.resume / "meta.json").is_file():
             raise FileNotFoundError(f"Unfinished resume metadata found without state.pt in {a.resume}")
@@ -971,6 +1018,13 @@ def main(argv=None):
         params = [p for g in param_groups for p in g["params"]]
         n_train = sum(p.numel() for p in params)
         opt = torch.optim.AdamW(param_groups, lr=a.lr)
+        ema = None   # {name: fp32 device tensor}, same order as params
+        if a.ema_decay:
+            p2n = {id(p): n for n, p in trainable.named_parameters()}
+            with torch.no_grad():
+                ema = {p2n[id(p)]: p.detach().to(torch.float32).clone() for p in params}
+            ema_list = list(ema.values())
+            ema_override = {p.data_ptr(): e for p, e in zip(params, ema_list)}
 
         train_rows = expand_nick_oversample(rows, a.nick_oversample)
         ds = CodesDataset(train_rows, q.processor, config, instruct_dropout=a.instruct_dropout, instruct_seed=a.seed)
@@ -1003,7 +1057,7 @@ def main(argv=None):
         peak_drv = 0
 
         if has_resume_ckpt:
-            ckpt = load_resume_state(a.resume, trainable, opt, sched, dev)
+            ckpt = load_resume_state(a.resume, trainable, opt, sched, dev, ema=ema)
             start_ep = int(ckpt["epoch"])
             start_batch_pos = int(ckpt["batch_pos"])
             val_done = bool(ckpt["val_done"])
@@ -1046,6 +1100,9 @@ def main(argv=None):
             "rows_repeat": sum(1 for r in rows if r.get("repeat", 1) != 1),
             "rows_loss_weighted": sum(1 for r in rows if r.get("loss_weight", 1.0) != 1.0),
             "keep_preset_speakers": a.keep_preset_speakers,
+            "ema_decay": a.ema_decay,
+            "resume_inplace": a.resume_inplace,
+            "yield_file": a.yield_file,
             "steps_planned": total,
             "load_s": round(t_load, 1),
             "mem_mb": mem_mb(),
@@ -1093,6 +1150,8 @@ def main(argv=None):
                 last_val_s=last_val_s,
                 last_save_s=last_save_s,
                 peak_drv=peak_drv,
+                ema=ema,
+                inplace=a.resume_inplace,
             )
             log({"event": "resume_save", "dir": str(resume_dir), "epoch": epoch_idx + 1, "batch_pos": batch_idx, "step": step})
             log({
@@ -1131,6 +1190,9 @@ def main(argv=None):
                 gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
                 step_lr = float(opt.param_groups[0]["lr"])
                 opt.step()
+                if ema is not None:
+                    with torch.no_grad():
+                        torch._foreach_lerp_(ema_list, params, 1.0 - a.ema_decay)
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 step += 1
@@ -1168,6 +1230,16 @@ def main(argv=None):
                     done = True
                     break
                 rem = remaining_s()
+                if a.yield_file and batch_pos < num_batches and os.path.exists(a.yield_file):
+                    return yield_for_deadline(
+                        "yield_file",
+                        epoch_idx=ep,
+                        batch_idx=batch_pos,
+                        ep_val_done=False,
+                        ep_save_done=False,
+                        is_done=False,
+                        rem=rem if rem is not None else -1.0,
+                    )
                 if rem is not None and rem < a.deadline_margin_s and batch_pos < num_batches:
                     return yield_for_deadline(
                         "step_boundary",
@@ -1219,6 +1291,17 @@ def main(argv=None):
                     bool(a.lora_r),
                     keep_preset_speakers=a.keep_preset_speakers,
                 )
+                if ema is not None:
+                    de = save_checkpoint(
+                        a.init_model,
+                        a.out / f"checkpoint-epoch-{epoch_1}-ema",
+                        trainable,
+                        a.speaker_name,
+                        False,
+                        keep_preset_speakers=a.keep_preset_speakers,
+                        override=ema_override,
+                    )
+                    log({"event": "save_ema", "epoch": epoch_1, "step": step, "dir": str(de), "decay": a.ema_decay})
                 last_save_s = _now() - t0
                 ep_save_done = True
                 log({"event": "save", "epoch": epoch_1, "step": step, "dir": str(d), "save_s": round(last_save_s, 2)})
@@ -1257,6 +1340,8 @@ def main(argv=None):
                     last_val_s=last_val_s,
                     last_save_s=last_save_s,
                     peak_drv=peak_drv,
+                    ema=ema,
+                    inplace=a.resume_inplace,
                 )
                 log({"event": "resume_save", "dir": str(resume_dir), "epoch": ep + 2, "batch_pos": 0, "step": step})
 
