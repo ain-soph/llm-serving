@@ -78,8 +78,11 @@ def guard(name, command):
     grace = min(5, max(0.1, (timeout - time.monotonic()) / 4))
     memory = memguard_functions()
     child_env = {k: v for k, v in os.environ.items() if not k.startswith("GPU_LOCK_RUN_")}
+    # GPU_LOCK_YIELD_FILE (2026-12-05): gpu-lock creates it when a user needs the room back (the resident chat model
+    # was unloaded while users were idle). Check it at safe points: save, exit 0, and the slice ends early; the next
+    # slice queues again behind the user's model. The lease deadline stays the hard bound.
     child_env.update(GPU_LOCK_SLICE=fields["slice"], GPU_LOCK_SLICES=fields["slices"],
-                     GPU_LOCK_DEADLINE_EPOCH_S=str(deadline))
+                     GPU_LOCK_DEADLINE_EPOCH_S=str(deadline), GPU_LOCK_YIELD_FILE=str(LOCKS / "yield" / name))
     read_fd, write_fd = os.pipe()
     child = None
     try:
@@ -132,7 +135,8 @@ def parse_args(argv):
     parser.add_argument("mb", nargs="?", default="all")
     parser.add_argument("--priority", choices=("low", "normal", "high"), default="normal")
     parser.add_argument("--eta-min", type=positive, help="estimated GPU occupancy per slice")
-    parser.add_argument("--lease-min", type=positive, default=30, help="time limit per slice (default 30, maximum 60)")
+    parser.add_argument("--lease-min", type=positive, default=None,
+                        help="time limit per slice (default 30, 15 for --priority low; maximum 60)")
     parser.add_argument("--slices", type=positive, default=1, help="number of times to run COMMAND")
     parser.add_argument("--from-slice", type=positive, default=1, help="resume at a slice number")
     parser.add_argument("--via-swap", action="store_true",
@@ -140,6 +144,8 @@ def parse_args(argv):
     separator = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:separator])
     args.command = argv[separator + 1:]
+    if args.lease_min is None:   # low priority: short slices bound a returning user's wait (docs/gpu-lock.md)
+        args.lease_min = 15 if args.priority == "low" else 30
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.]*", args.name):
         parser.error("NAME must begin with a letter, digit or underscore")
     if not args.command or args.lease_min > 60 or args.from_slice > args.slices:

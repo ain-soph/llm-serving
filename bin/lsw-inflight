@@ -21,7 +21,7 @@ is still producing output.
                   turns it away with "inference is paused" and the client can retry
       F keeps each request's response byte count and when it last grew (only the caller's own requests: gpu-lock
       and lsw-apply pass different files). Prints u_ok u_active u_stuck u_queued u_models (models of active
-      requests, comma list) u_detail (one line per request).
+      requests, comma list) u_queued_models (models queued requests wait for) u_queued_since (s the oldest has waited) u_detail (one line per request).
   --snapshot-file J   read the requests (and "models": [{id, state}]) from JSON instead of llama-swap (tests)
   --now T             the current time (tests)
 """
@@ -190,7 +190,7 @@ def main(argv):
     except Exception as e:  # noqa: BLE001 - an unreachable llama-swap means nothing to wait for
         print(f"lsw-inflight: cannot read llama-swap events: {type(e).__name__}: {e}", file=sys.stderr)
         if sh:
-            print("u_ok=0 u_active=0 u_stuck=0 u_queued=0 u_models='' u_detail=''")
+            print("u_ok=0 u_active=0 u_stuck=0 u_queued=0 u_models='' u_queued_models='' u_queued_since=0 u_detail=''")
         return 2
     if not sh:
         remote = [r for r in reqs if client(r) not in LOCAL]
@@ -205,8 +205,11 @@ def main(argv):
         save_state(state_path, new)
     count = {k: sum(1 for _, kind, _ in rows if kind == k) for k in ("active", "stuck", "queued")}
     active_models = sorted({str(r.get("model")) for r, kind, _ in rows if kind == "active"})
+    queued_models = sorted({str(r.get("model")) for r, kind, _ in rows if kind == "queued"})
     vals = {"ok": 1, "active": count["active"], "stuck": count["stuck"], "queued": count["queued"],
-            "models": ",".join(active_models), "detail": "\n".join(describe(*row) for row in rows)}
+            "models": ",".join(active_models), "queued_models": ",".join(queued_models),
+            "queued_since": int(max([(r.get("elapsed_ms") or 0) / 1000 for r, kind, _ in rows if kind == "queued"] or [0])),
+            "detail": "\n".join(describe(*row) for row in rows)}
     print("\n".join(f"u_{k}={shlex.quote(str(v))}" for k, v in vals.items()))
     return 0
 

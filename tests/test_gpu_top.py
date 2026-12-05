@@ -552,34 +552,171 @@ class GpuTopTests(unittest.TestCase):
         self.assertIn("waiting for 1 user request(s) on llama-swap [qwen4] to finish before restarting", out)
         self.assertIn("kickstart -k", restarted.read_text())
 
-    # ---- resident (preloaded) models keep their room; only exclusive shares unload them (2026-12-05)
-    def test_shared_shares_leave_room_for_the_resident_model(self):
+    # ---- resident (preloaded) models (2026-12-05): kept while users are around, unloaded for queued work after
+    # GPU_LOCK_RESIDENT_IDLE_S of user idleness, reloaded when a user comes back
+    def activity(self, *rows):
+        """llama-swap's activity log stand-in: rows of (seconds ago, model, client ip, duration s)."""
+        import sqlite3
+        db = self.home / f"activity-{len(list(self.home.glob('activity-*')))}.sqlite"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY, ts_created INTEGER, model_id TEXT, src TEXT, "
+                    "duration_ms INTEGER)")
+        for ago, model, ip, dur in rows:
+            con.execute("INSERT INTO activity (ts_created, model_id, src, duration_ms) VALUES (?, ?, ?, ?)",
+                        (int(time.time() - ago), model, f"xff:{ip}", dur * 1000))
+        con.commit()
+        con.close()
+        return str(db)
+
+    def resident_lock(self, **env):
+        """gpu-lock with a resident model res of 5000 MB in the 10000 MB pool (shared shares beside it: 5000)."""
+        base = dict(GPU_LOCK_PRELOAD="res:5000", GPU_LOCK_NO_WATCH="1", **env)
+        return lambda *a, **e: subprocess.run([str(LOCK_SCRIPT), *a], env=self.lock_env(**dict(base, **e)),
+                                              capture_output=True, text=True, timeout=30)
+
+    def test_shared_shares_leave_room_for_the_resident_model_while_users_are_around(self):
         caps = self.home / "caps"                                          # lsw-capacities stand-in
         caps.write_text("#!/bin/sh\necho '" + json.dumps({"pool": POOL, "preload": ["res", "emb"], "models": {
             "res": {"gpu": 5000, "evict_cost": 100}, "emb": {"gpu": None, "evict_cost": 0}}}) + "'\n")
         caps.chmod(0o755)
-        env = dict(GPU_LOCK_CAPACITIES_CMD=str(caps))                      # pool 10000: shared shares <= 5000 in all
-        lock = lambda *a, **e: subprocess.run([str(LOCK_SCRIPT), *a], env=self.lock_env(**env, **e),  # noqa: E731
-                                              capture_output=True, text=True, timeout=30)
+        busy = self.activity((120, "res", "9.9.9.9", 30), (5, "res", "127.0.0.1", 1))   # a user until 90 s ago
+        lock = lambda *a, **e: subprocess.run([str(LOCK_SCRIPT), *a], env=self.lock_env(**dict(  # noqa: E731
+            dict(GPU_LOCK_CAPACITIES_CMD=str(caps), GPU_LOCK_ACTIVITY_DB=busy, GPU_LOCK_NO_WATCH="1"), **e)),
+            capture_output=True, text=True, timeout=30)
         self.assertEqual(lock("try", "a", "3000").returncode, 0)
         r = lock("try", "b", "2500")                                       # 3000 + 2500 -> 6000 MB of placeholders
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("room for the resident model(s) res", r.stdout)
+        self.assertIn("leave room for the resident model(s) res", r.stdout)
+        self.assertIn("a user used them 1 min ago", r.stdout)
         self.assertEqual(lock("cancel", "b").returncode, 0)
         self.assertEqual(lock("try", "b", "2000").returncode, 0)          # exactly 5000: fits
-        r = lock("try", "c", "6000")
-        self.assertEqual(r.returncode, 4, r.stdout)                        # could never fit beside it
+        r = lock("try", "c", "6000", "--fit-resident")                    # never fits beside it, caller prefers exit 4
+        self.assertEqual(r.returncode, 4, r.stdout)
         self.assertIn("at most 5000 MB", r.stdout)
         self.assertEqual(list((self.locks / "queue").glob("*-c")), [])
+        r = lock("try", "c", "20000")                                      # more than the whole pool: fail fast
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("more than the whole pool", r.stdout)
         r = lock("try", "a", "4000")                                       # growing past the limit waits
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertEqual(lock("cancel", "a").returncode, 0)               # (gives the growth up)
+        self.assertEqual(lock("cancel", "a").returncode, 0)
+        self.assertFalse((self.locks / "resident.log").exists())          # nothing evicted
         for n in ("a", "b"):
             lock("release", n)
-        self.assertEqual(lock("try", "v", "6000", "--via-swap").returncode, 0)   # llama-swap's own model: no limit
+        self.assertEqual(lock("try", "v", "3000", "--via-swap").returncode, 0)   # llama-swap's own model counts too
+        r = lock("try", "w", "3000", "--via-swap")                         # 2026-12-05: 27000 + 11000 --via-swap
+        self.assertEqual(r.returncode, 1, r.stdout)                        # evicted Qwen4; now it waits
+        self.assertIn("leave room for the resident model(s) res", r.stdout)
+        lock("cancel", "w")
         lock("release", "v")
-        r = lock("try", "x")                                               # exclusive may unload it
+        self.assertEqual(lock("try", "x").returncode, 0)                  # exclusive may unload it
+
+    def test_idle_eviction_only_after_the_grace_period_and_never_while_a_user_streams(self):
+        idle = self.activity((3600, "res", "9.9.9.9", 30), (10, "res", "127.0.0.1", 5))   # agents' use does not count
+        lock = self.resident_lock(GPU_LOCK_ACTIVITY_DB=idle)
+        self.assertEqual(lock("try", "a", "3000").returncode, 0)
+        cmd = self.users(self.req(1, 100, 30, model="other"), models=[{"id": "other", "state": "ready"}])
+        r = lock("try", "b", "4000", GPU_LOCK_INFLIGHT_CMD=cmd)          # a user streams (any model): no eviction
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("1 user request(s) in flight [other]", r.stdout)
+        r = lock("try", "b", "4000", GPU_LOCK_RESIDENT_IDLE_S="7200")     # within a longer grace: no eviction
+        self.assertEqual(r.returncode, 1, r.stdout)
+        r = lock("try", "b", "4000")                                       # idle 59 min > 10 min: both run together
         self.assertEqual(r.returncode, 0, r.stdout)
+        log = (self.locks / "resident.log").read_text()
+        self.assertIn("idle eviction: b granted 4000 MB; resident model(s) res may be unloaded (no user request for 59 min)", log)
+        self.assertTrue((self.locks / "resident-evicted").exists())
+
+    def test_oversized_share_is_not_starved_and_does_not_block_others(self):
+        # user: "if a request needs more than the resident model leaves, does it deadlock?"
+        busy = self.activity((120, "res", "9.9.9.9", 30))
+        lock = self.resident_lock(GPU_LOCK_ACTIVITY_DB=busy)
+        self.ticket("big", 6000, waited=3000)                              # queued long ago (past backfill protection)
+        r = lock("try", "big", "6000")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("can only fit with the resident model(s) res unloaded", r.stdout)
+        r = lock("try", "small", "5000")                                   # it neither keeps room nor blocks backfill
+        self.assertEqual(r.returncode, 0, r.stdout)
+        lock = self.resident_lock(GPU_LOCK_ACTIVITY_DB=self.activity((3600, "res", "9.9.9.9", 30)))   # users idle
+        r = lock("try", "big", "6000")                                     # eligible now; 5000 free: waits for memory
+        self.assertEqual(r.returncode, 1, r.stdout)
+        r = lock("try", "late", "1000")                                    # an ordinary request again: it drains holders
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("backfill blocked by big", r.stdout)
+        lock("cancel", "late")
+        lock("release", "small")
+        r = lock("try", "big", "6000")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("idle eviction: big granted 6000 MB", (self.locks / "resident.log").read_text())
+
+    def test_returning_user_gets_holders_to_yield_and_the_model_back(self):
+        marker = self.home / "warm.log"
+        warm = self.home / "warm"
+        warm.write_text(f"#!/bin/sh\necho \"$@\" >> {marker}\n")
+        warm.chmod(0o755)
+        idle = self.activity((3600, "res", "9.9.9.9", 30))
+        lock = self.resident_lock(GPU_LOCK_ACTIVITY_DB=idle, GPU_LOCK_WARM_CMD=str(warm), GPU_LOCK_TEST_SWAP_MODELS="",
+                                  GPU_LOCK_TEST_OTHER_CAP="0")
+        loaded = dict(GPU_LOCK_TEST_SWAP_MODELS="res:ready")
+        self.assertEqual(lock("try", "a", "3000", "--priority", "low", **loaded).returncode, 0)
+        self.assertEqual(lock("try", "b", "3000", "--priority", "low", **loaded).returncode, 0)    # idle eviction
+        self.assertEqual(lock("try", "h", "1000", "--priority", "high", **loaded).returncode, 0)
+        lock("status")                                                     # res is out now; 7000 held: does not fit
+        self.assertFalse(marker.exists())
+        # the user sends a message to res: llama-swap queues it (placeholders are never evicted) until there is room
+        user = self.users(self.req(7, 0, 40, model="res"), models=[{"id": "res", "state": "stopped"}])
+        r = lock("status", GPU_LOCK_INFLIGHT_CMD=user)
+        self.assertEqual(sorted(p.name for p in (self.locks / "yield").iterdir()), ["a", "b"])   # not the high one
+        self.assertIn("user is back (1 request(s) waiting for [res]); asked to yield: a b",
+                      (self.locks / "resident.log").read_text())
+        r = lock("heartbeat", "a", GPU_LOCK_INFLIGHT_CMD=user)
+        self.assertIn("YIELD requested for a", r.stderr)
+        r = lock("try", "c", "1000", GPU_LOCK_INFLIGHT_CMD=user)          # no new share beyond the resident's room
+        self.assertEqual(r.returncode, 1, r.stdout)
+        lock("cancel", "c")
+        lock("release", "a", GPU_LOCK_INFLIGHT_CMD=user)                   # 4000 left: res fits now
+        self.wait_for(marker.exists)
+        self.assertIn("/upstream/res/", marker.read_text())
+        self.assertFalse((self.locks / "yield/a").exists())
+        lock("status", GPU_LOCK_TEST_SWAP_MODELS="res:ready")             # back: the user's wait is logged
+        log = (self.locks / "resident.log").read_text()
+        self.assertRegex(log, r"resident model\(s\) back \(repair\); the returning user waited (4\d|5\d) s")
+        self.assertFalse((self.locks / "resident-evicted").exists())
+        self.assertEqual(list((self.locks / "yield").iterdir()), [])       # requests withdrawn
+
+    def test_resident_reload_order_has_no_circular_wait(self):
+        marker = self.home / "warm.log"
+        warm = self.home / "warm"
+        warm.write_text(f"#!/bin/sh\necho \"$@\" >> {marker}\n")
+        warm.chmod(0o755)
+        busy = self.activity((60, "res", "9.9.9.9", 10))
+        idle = self.activity((3600, "res", "9.9.9.9", 10))
+        lock = self.resident_lock(GPU_LOCK_WARM_CMD=str(warm), GPU_LOCK_TEST_SWAP_MODELS="", GPU_LOCK_TEST_OTHER_CAP="0")
+        self.ticket("big", 6000)
+        lock("status", GPU_LOCK_ACTIVITY_DB=idle)                          # users idle and work queued: it may use the room
+        self.assertFalse(marker.exists())
+        lock("status", GPU_LOCK_ACTIVITY_DB=busy)                          # the waiting share never holds the reload up
+        self.wait_for(marker.exists)
+        marker.unlink()
+        self.wait_for(lambda: subprocess.run(["/bin/kill", "-0", (self.locks / "resident-warm.pid").read_text().strip()],
+                                             capture_output=True).returncode != 0)
+        r = lock("try", "big", "6000", GPU_LOCK_ACTIVITY_DB=idle)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        lock("status", GPU_LOCK_ACTIVITY_DB=idle)                          # held: no room for res
+        self.assertFalse(marker.exists())
+        lock("release", "big", GPU_LOCK_ACTIVITY_DB=idle)                  # released: loaded again right away
+        self.wait_for(marker.exists)
+        self.assertIn("after big released its share", (self.locks / "resident.log").read_text())
+
+    def test_run_jobs_get_a_yield_file_and_low_priority_slices_are_short(self):
+        out = self.home / "env.txt"
+        r = subprocess.run([str(LOCK_SCRIPT), "run", "j", "1000", "--priority", "low", "--", "/bin/sh", "-c",
+                            f'echo "$GPU_LOCK_YIELD_FILE $GPU_LOCK_DEADLINE_EPOCH_S" > {out}'],
+                           env=self.lock_env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        path, deadline = out.read_text().split()
+        self.assertEqual(path, str(self.locks / "yield/j"))
+        self.assertLessEqual(int(deadline) - time.time(), 15 * 60 + 5)     # 15-minute slices for low priority
 
     def test_resident_model_is_loaded_again_after_a_release(self):
         marker = self.home / "warm.log"
@@ -590,7 +727,8 @@ class GpuTopTests(unittest.TestCase):
                    GPU_LOCK_TEST_OTHER_CAP="1000")
         lock = lambda *a, **e: subprocess.run([str(LOCK_SCRIPT), *a], env=self.lock_env(**dict(env, **e)),  # noqa: E731
                                               capture_output=True, text=True, timeout=30)
-        self.assertEqual(lock("try", "a", "3000", GPU_LOCK_TEST_OTHER_CAP="7000").returncode, 0)  # does not fit yet
+        self.assertEqual(lock("try", "a", "6000", GPU_LOCK_TEST_SWAP_MODELS="res:ready").returncode, 0)  # users idle
+        lock("status")                                                     # res is out; 6000 + 5000 > 10000: no load
         self.assertFalse(marker.exists())
         r = lock("release", "a")
         self.wait_for(marker.exists)
