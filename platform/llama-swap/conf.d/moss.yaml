@@ -9,12 +9,15 @@ macros:
 # moss-music-8b-instruct / -thinking weights archived 2026-12-01 to mac:/Volumes/SSD/model-archive/<name> (manifests
 # ~/models/<name>.archive); their entries run through bin/archive-restore, which copies them back on demand when
 # >100 GiB stays free, else answers 503 with the manual restore command. regress SKIPs them as archived.
+# moss-audio-8b-instruct / -thinking (archived 2026-12-02, restored 2026-12-04 and kept local: a labeling
+# pipeline uses -instruct) run through the same wrapper, so a later archive cannot break their entries again.
 
 models:
   "moss-audio-8b-instruct":
     name: "MOSS Audio 8B Instruct"
     description: "Speech, environmental sound and music understanding"
-    cmd: ${moss-cmd} --model ${env.LLM_MODELS}/moss-audio-8b-instruct --model-id moss-audio-8b-instruct
+    cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model moss-audio-8b-instruct --
+      ${moss-cmd} --model ${env.LLM_MODELS}/moss-audio-8b-instruct --model-id moss-audio-8b-instruct
     env: &moss-env ["MLX_ZERO_COPY_LOAD=1", "HF_HUB_OFFLINE=1"]
     capabilities: &moss-caps {in: [text, audio], out: [text], context: 40960, disableAuto: true}
     checkEndpoint: /health
@@ -27,7 +30,8 @@ models:
   "moss-audio-8b-thinking":
     name: "MOSS Audio 8B Thinking"
     description: "Speech and environmental sound understanding with reasoning"
-    cmd: ${moss-cmd} --model ${env.LLM_MODELS}/moss-audio-8b-thinking --model-id moss-audio-8b-thinking
+    cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model moss-audio-8b-thinking --
+      ${moss-cmd} --model ${env.LLM_MODELS}/moss-audio-8b-thinking --model-id moss-audio-8b-thinking
     env: *moss-env
     capabilities: *moss-caps
     metadata: {reasoning: true}
