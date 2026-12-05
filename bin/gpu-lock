@@ -353,12 +353,15 @@ preload_info() {
   local out helper
   if [[ -n ${GPU_LOCK_PRELOAD:-} ]]; then out=$GPU_LOCK_PRELOAD    # tests: "model:MB ..."
   else
-    noswap && return 0
-    helper=$HERE/lsw-capacities; [[ -x $helper ]] || helper=$HOME/llm-serving/bin/lsw-capacities
-    out=$(GPU_LOCK_DIR=$DIR $helper 2>/dev/null | /usr/bin/python3 -I -c '
+    helper=${GPU_LOCK_CAPACITIES_CMD:-}                              # tests: a stand-in printing the JSON
+    if [[ -z $helper ]]; then
+      noswap && return 0
+      helper=$HERE/lsw-capacities; [[ -x $helper ]] || helper=$HOME/llm-serving/bin/lsw-capacities
+    fi
+    out=$(GPU_LOCK_DIR=$DIR ${=helper} 2>/dev/null | /usr/bin/python3 -I -c '
 import json, sys
 d = json.load(sys.stdin); m = d["models"]
-print(" ".join(f"{x}:{m[x][\"gpu\"]}" for x in d.get("preload") or [] if (m.get(x) or {}).get("gpu")))' 2>/dev/null)
+print(" ".join(str(x) + ":" + str(m[x]["gpu"]) for x in d.get("preload") or [] if (m.get(x) or {}).get("gpu")))' 2>/dev/null)
   fi
   local w
   for w in ${=out}; do

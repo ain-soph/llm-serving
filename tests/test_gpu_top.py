@@ -554,7 +554,11 @@ class GpuTopTests(unittest.TestCase):
 
     # ---- resident (preloaded) models keep their room; only exclusive shares unload them (2026-12-05)
     def test_shared_shares_leave_room_for_the_resident_model(self):
-        env = dict(GPU_LOCK_PRELOAD="res:5000")                            # pool 10000: shared shares <= 5000 in all
+        caps = self.home / "caps"                                          # lsw-capacities stand-in
+        caps.write_text("#!/bin/sh\necho '" + json.dumps({"pool": POOL, "preload": ["res", "emb"], "models": {
+            "res": {"gpu": 5000, "evict_cost": 100}, "emb": {"gpu": None, "evict_cost": 0}}}) + "'\n")
+        caps.chmod(0o755)
+        env = dict(GPU_LOCK_CAPACITIES_CMD=str(caps))                      # pool 10000: shared shares <= 5000 in all
         lock = lambda *a, **e: subprocess.run([str(LOCK_SCRIPT), *a], env=self.lock_env(**env, **e),  # noqa: E731
                                               capture_output=True, text=True, timeout=30)
         self.assertEqual(lock("try", "a", "3000").returncode, 0)
