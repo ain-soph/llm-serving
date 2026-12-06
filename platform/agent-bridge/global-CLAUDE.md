@@ -33,10 +33,19 @@
   `git reset --hard`、`git switch`（被忽略的权重链接、venv、日志、密钥、fork 子仓库没有别的保护）。只提交自己的路径
   （`git commit -o -- <paths>`，不用 `git add -A`／`-f`）；未上线的开发用 `git worktree add <临时目录> -b <topic>`；推送：`main` 快进推到用户自己的 fork ain-soph/llm-serving 是例行操作，不用问用户（用户 2026-11-23）；推前隐私检查 0 失败，不 force-push，不推其他 remote。
 - **上下文卫生**（不靠自动压缩）：长任务在每个阶段边界把进度写进运行目录下的 checkpoint 文件（状态、数字、commit、下一步）。
-  subagent 上下文到约 300k token 以上、又要进入长等待或新阶段时，先写 checkpoint 再汇报；编排者另起新 agent 读 checkpoint
+  subagent 上下文到约 200k token 以上、又要进入长等待或新阶段时，先写 checkpoint 再汇报；编排者另起新 agent 读 checkpoint
   接着做，不让一个巨大的 agent 一直挂着。额度 3% 交接也从这些 checkpoint 出发。交接 checkpoint 必须列出所有还在运行的
   进程/任务（pid、命令、标记文件路径、是否持有 gpu-lock 及其名字）；新 agent 接手这些等待（自己起 watcher），旧 agent
   不再拥有任何东西，编排者确认后停掉它。
+- **subagent 不空等**（用户 2026-12-06，所有项目通用）：空等的 agent 每次被唤醒（编译结束、心跳）都要重读整个上下文，
+  非常浪费。
+  - 同时干活的 subagent 最多约 8 个，其余任务在编排者的排队清单里等空位，按用户关注的优先级开。
+  - 预计要等 30 分钟以上（对局批次、长构建队列、训练、长评测）时，agent 不挂着等：长任务脱离启动并写结束标记，
+    agent 写好 checkpoint（含所有运行中的进程和标记路径），往中央登记表 `~/.claude/agent-queue/markers.tsv` 追加一行
+    `<标记绝对路径>\t<主题>\t<checkpoint 绝对路径>`，停掉自己的 watcher，然后结束。
+  - 编排者只开一个后台 watcher（`~/.claude/agent-queue/watch.sh`，只检查文件，不耗 token），标记出现就醒，
+    另起一个上下文很小的新 agent 从 checkpoint 接着做，并把该标记写进 `handled.txt`。
+  - 十几分钟内的短等待（单次编译、测试）照旧自己等。交接线提前到约 200k token。
 - **本地 worker**（本机 Strata 上的 Qwen 3.8 Flash-Next，Codex 之下一层；编排者用 Bash 调用，不是 bridge provider）：
   `~/llm-serving/platform/agent-bridge/local-worker/run --cwd <目录> [--harness claude|codex] [--variant normal|uncensored]`
   `[--wait] [--timeout 60m] [--task-file F | -- "任务"]`（默认 claude harness、normal）。stdout 是一个 JSON 摘要，日志在 `logs/<run>/`。
