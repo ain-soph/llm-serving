@@ -23,7 +23,7 @@
 # MB omitted (or "all") = exclusive: the whole pool, as in the old one-holder lock. Use it for runs that need
 # the GPU to themselves (throughput/latency benchmarks, llama-swap restarts via lsw-apply).
 # Queue: effective priority first, then FIFO. A later request that fits may backfill until an earlier blocked
-# request has waited BACKFILL_MAX. Spending an aging boost reduces the accumulated boost of tickets behind it.
+# request has waited BACKFILL_MAX. A grant won through aging spends its credit on its own class behind it (consume_age).
 # Waiting agents must call try/acquire at least every 15 min or they lose their place. When a waiter's turn comes
 # (it fits and nobody ahead does) and it does not take it within TURN_MAX (5 min), later requests that fit may go
 # first; it keeps its ticket and takes its turn on a later poll.
@@ -265,7 +265,8 @@ check_owner() {
   fi
 }
 
-queue_order() {
+# The queue in order, one row per ticket: yielding effective_rank arrived order_ns ticket base_rank
+queue_rows() {
   setopt localoptions pipefail
   local -a tickets=($QUEUE/*(N))
   (( ${#tickets} )) || return 0
@@ -278,21 +279,26 @@ queue_order() {
         arrived = ticket
         sub(/-.*/, "", arrived)
         age = arrived
-        rank = 1
+        base = 1
         enqueued = yielding = 0
         while ((getline row < file) > 0) {
           split(row, field, " ")
-          if (field[1] == "priority:") rank = field[2] == "low" ? 0 : (field[2] == "high" ? 2 : 1)
+          if (field[1] == "priority:") base = field[2] == "low" ? 0 : (field[2] == "high" ? 2 : 1)
           if (field[2] !~ /^[0-9]+$/) continue
           if (field[1] == "age_since:") age = field[2]
           if (field[1] == "order_ns:") enqueued = field[2]
           if (field[1] == "yield_after:") yielding = (seq <= field[2] + 0)
         }
         close(file)
+        rank = base
         if (stamp > age + 0) rank += int((stamp - age) / interval)
-        print yielding + 0, (rank > 2 ? 2 : rank), arrived, enqueued, ticket
+        print yielding + 0, (rank > 2 ? 2 : rank), arrived, enqueued + 0, ticket, base
       }
-    }' "$tickets[@]" | LC_ALL=C sort -k1,1n -k2,2nr -k3,3n -k4,4n -k5,5 | cut -d ' ' -f 5
+    }' "$tickets[@]" | LC_ALL=C sort -k1,1n -k2,2nr -k3,3n -k4,4n -k5,5
+}
+queue_order() {
+  setopt localoptions pipefail
+  queue_rows "$@" | cut -d ' ' -f 5
 }
 
 join_queue() {  # keeps the original arrival time (in the name); refreshes the poll time and the requested MB
@@ -327,28 +333,51 @@ join_queue() {  # keeps the original arrival time (in the name); refreshes the p
   } > "$tmp" && mv "$tmp" "$t" || { echo "could not write queue ticket for $1" >&2; exit 3; }
 }
 
-# When an aged request is dispatched, spend its accumulated boost on tickets behind it.
+# When a request gets its turn through aging, spend its accumulated credit on the tickets of its own priority class
+# behind it (floor zero). "Through aging" = it passed a waiting ticket that would be ahead of it if both were ranked by
+# their base priority (a higher class, or its own class arrived earlier). A grant that passed nobody that way spends
+# nothing, and other classes keep their credit: a lower class's aging is its only protection against starvation
+# (2026-12-05: every grant of a normal ticket that had waited 30+ min reset the whole queue, and low tickets never aged).
 # Preserve their original FIFO order, last poll time and backfill clock.
 consume_age() {
-  local me=$1 stamp=$2 seq=$3 t n arrived age spent rank next tmp seen=0
-  t=$(ticket_of "$me")
-  arrived=${${t:t}%%-*}
-  age=$(number "$(field "$t" age_since)" "$arrived")
-  rank=$(priority_rank "$(field "$t" priority)")
-  (( rank < 2 && stamp - age >= PRIORITY_AGE )) || return 0
-  spent=$(( stamp - age ))
-  for t in ${(f)"$(queue_order "$stamp" "$seq")"}; do
-    n=${t#*-}; arrived=${t%%-*}; t=$QUEUE/$t
-    if [[ $n == $me ]]; then
-      seen=1
-    elif (( seen )) && [[ ! -e $HOLDERS/$n ]]; then
-      age=$(number "$(field "$t" age_since)" "$arrived")
-      (( age < stamp )) || continue
-      next=$(( age + spent < stamp ? age + spent : stamp ))
-      tmp=$QUEUE/.$n.age
-      awk -v age="$next" '!/^age_since: / {print} END {print "age_since: " age}' "$t" > "$tmp" &&
-        touch -r "$t" "$tmp" && mv "$tmp" "$t" || echo "could not update aging for $n" >&2
+  local me=$1 stamp=$2 seq=$3 row t n age spent next tmp passed=0
+  local -a f mine rows
+  rows=(${(f)"$(queue_rows "$stamp" "$seq")"}) || return 0
+  for row in $rows; do
+    f=(${=row})                                  # yielding effective arrived order_ns ticket base
+    if (( ! $#mine )); then
+      [[ ${f[5]#*-} == $me ]] || continue
+      (( f[2] > f[6] )) || return 0             # no boost: nothing to spend
+      mine=($f)
+      continue
     fi
+    [[ -e $HOLDERS/${f[5]#*-} ]] && continue
+    if (( f[1] < mine[1] || (f[1] == mine[1] && (f[6] > mine[6] || (f[6] == mine[6] &&
+        (f[3] < mine[3] || (f[3] == mine[3] && f[4] < mine[4]))))) )); then
+      passed=1; break
+    fi
+  done
+  (( passed )) || return 0
+  t=$QUEUE/${mine[5]}
+  age=$(number "$(field "$t" age_since)" "${mine[3]}")
+  spent=$(( stamp - age ))
+  mine=()
+  for row in $rows; do
+    f=(${=row})
+    n=${f[5]#*-}; t=$QUEUE/${f[5]}
+    if (( ! $#mine )); then
+      [[ $n == $me ]] && mine=($f)
+      continue
+    fi
+    (( f[6] == mine[6] )) || continue
+    [[ -e $HOLDERS/$n ]] && continue
+    [[ -e $t ]] || continue
+    age=$(number "$(field "$t" age_since)" "${f[3]}")
+    (( age < stamp )) || continue
+    next=$(( age + spent < stamp ? age + spent : stamp ))
+    tmp=$QUEUE/.$n.age
+    awk -v age="$next" '!/^age_since: / {print} END {print "age_since: " age}' "$t" > "$tmp" &&
+      touch -r "$t" "$tmp" && mv "$tmp" "$t" || echo "could not update aging for $n" >&2
   done
 }
 

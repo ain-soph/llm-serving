@@ -241,6 +241,49 @@ class GpuTopTests(unittest.TestCase):
             self.assertEqual(gt.ticket_priority(now - passed * gt.PRIORITY_AGE, "8000\npriority: low\n", now, 0)
                              ["effective_priority"], expected)
 
+    def test_aging_is_per_ticket_and_not_reset_by_unrelated_grants(self):
+        # 2026-12-05: every grant of a normal ticket that had waited 30+ min reset the credit of the whole queue
+        # (one shared BOOST clock), so low tickets never reached high while normal tickets kept arriving.
+        l1 = self.ticket("l1", 2000, waited=3000)
+        l2 = self.ticket("l2", 2000, waited=2990)
+        n1 = self.ticket("n1", 2000, waited=2700)
+        n2 = self.ticket("n2", 2000, waited=2400)
+        for t in (l1, l2):
+            t.write_text("2000\npriority: low\n")
+        self.assertEqual([(q["name"], q["effective_priority"]) for q in self.snap()["queue"]],
+                         [("n1", "high"), ("n2", "high"), ("l1", "normal"), ("l2", "normal")])
+        result = self.run_lock("try", "n1", "2000")            # first in line at its own level: not through aging
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        after = {q["name"]: q for q in gt.build(self.locks, swap=False)["queue"]}
+        self.assertEqual({n: q["effective_priority"] for n, q in after.items()},
+                         {"n2": "high", "l1": "normal", "l2": "normal"})
+        for name, waited in (("l1", 3000), ("l2", 2990), ("n2", 2400)):
+            self.assertAlmostEqual(after[name]["priority_credit_s"], waited, delta=15, msg=name)
+        later = gt.build(self.locks, swap=False, now=self.now + 700)["queue"]
+        self.assertEqual([(q["name"], q["effective_priority"]) for q in later],
+                         [("l1", "high"), ("l2", "high"), ("n2", "high")])
+
+    def test_aged_grant_spends_credit_on_its_own_class_only(self):
+        l1 = self.ticket("l1", 2000, waited=4300)
+        l2 = self.ticket("l2", 2000, waited=4200)
+        n2 = self.ticket("n2", 2000, waited=2400)
+        self.ticket("n3", 2000, waited=300)
+        for t in (l1, l2):
+            t.write_text("2000\npriority: low\n")
+        self.assertEqual([(q["name"], q["effective_priority"]) for q in self.snap()["queue"]],
+                         [("l1", "high"), ("l2", "high"), ("n2", "high"), ("n3", "normal")])
+        n2_poll = n2.stat().st_mtime
+        result = self.run_lock("try", "l1", "2000")            # passes n2 and n3 only through aging
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        after = {q["name"]: q for q in gt.build(self.locks, swap=False)["queue"]}
+        self.assertEqual({n: q["effective_priority"] for n, q in after.items()},
+                         {"n2": "high", "n3": "normal", "l2": "low"})
+        self.assertLess(after["l2"]["priority_credit_s"], 5)    # its class pays: 4300 s spent, floor zero
+        self.assertAlmostEqual(after["n2"]["priority_credit_s"], 2400, delta=15)
+        self.assertAlmostEqual(after["n3"]["priority_credit_s"], 300, delta=15)
+        self.assertAlmostEqual(n2.stat().st_mtime, n2_poll, delta=0.01)
+        self.assertNotIn("age_since", n2.read_text())
+
     def test_managed_slices_yield_to_another_actual_grant(self):
         started = self.home / "slices-started"
         finish_first = self.home / "finish-first"
