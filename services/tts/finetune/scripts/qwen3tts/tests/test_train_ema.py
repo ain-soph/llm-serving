@@ -125,6 +125,32 @@ class TestEmaYieldInplace(unittest.TestCase):
         for ep in ("checkpoint-epoch-2", "checkpoint-epoch-3", "checkpoint-epoch-2-ema", "checkpoint-epoch-3-ema"):
             self.assertTrue(self.same_sd(of / ep, oy / ep), ep)
 
+    def test_resume_at_yield_only(self):
+        """--resume-at-yield-only: no epoch-boundary resume writes; a yield + resume still reproduces the full run."""
+        args = ["--save-epochs", "2,3", "--ema-decay", "0.9"]
+        rcf, of, ef = self.run_main("full", args + ["--resume", str(self.t / "full" / "resume")])
+        self.assertEqual(rcf, train.EXIT_COMPLETE)
+        self.assertGreaterEqual(sum(e.get("event") == "resume_save" for e in ef), 2)   # default: every epoch boundary
+        rc0, o0, e0 = self.run_main("yo", args + ["--resume", str(self.t / "yo" / "resume"), "--resume-inplace", "--resume-at-yield-only"])
+        self.assertEqual(rc0, train.EXIT_COMPLETE)
+        self.assertEqual(sum(e.get("event") == "resume_save" for e in e0), 0)
+        self.assertEqual(self.steps(ef), self.steps(e0))
+        yf = self.t / "yield.flag"
+        yf.write_text("x")
+        res = self.t / "y" / "resume"
+        ya = args + ["--resume", str(res), "--resume-inplace", "--resume-at-yield-only", "--yield-file", str(yf)]
+        rc1, oy, ey1 = self.run_main("y", ya)
+        self.assertEqual(rc1, train.EXIT_DEADLINE)
+        self.assertTrue((res / "state.pt").is_file())
+        yf.unlink()
+        (res / "state.pt").rename(res / "state.parked")   # wrapper parks it elsewhere and brings it back
+        (res / "state.parked").rename(res / "state.pt")
+        rc2, oy, ey = self.run_main("y", ya)
+        self.assertEqual(rc2, train.EXIT_COMPLETE)
+        self.assertEqual(self.steps(ef), self.steps(ey))
+        for ep in ("checkpoint-epoch-2", "checkpoint-epoch-3", "checkpoint-epoch-2-ema", "checkpoint-epoch-3-ema"):
+            self.assertTrue(self.same_sd(of / ep, oy / ep), ep)
+
     def test_load_resume_state_returns_no_tensors(self):
         """L22b: the caller must not keep the ~25 GB CPU resume state alive; only scalar bookkeeping comes back."""
         dev = torch.device("cpu")

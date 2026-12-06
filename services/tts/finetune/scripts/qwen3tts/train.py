@@ -14,6 +14,7 @@ Differences from upstream (each one a flag or a documented choice):
   - atomic single-copy --resume and GPU_LOCK_DEADLINE_EPOCH_S slice deadline exits (0 = yield, 10 = complete);
     GPU_LOCK_YIELD_FILE is checked after every optimizer step (exists -> resume save + exit 0); --resume-inplace replaces
     the resume state without a second copy on disk (an INCOMPLETE marker guards the write);
+    --resume-at-yield-only skips the epoch-boundary resume writes (only yield/deadline exits write it; I/O only);
   - memory options for small CUDA cards that keep the math (PC lane, L22): --grad-checkpointing (recompute layer
     activations), --micro-split K (each micro-batch is run as K smaller ones with the same token-weighted denominators),
     --optim-offload-mb N (AdamW state + an fp32 master copy of ~N MB of moments on the CPU; same AdamW update, run on the
@@ -1073,6 +1074,9 @@ def main(argv=None):
     ap.add_argument("--cuda-mem-fraction", type=float, default=0.0, help="torch.cuda.set_per_process_memory_fraction")
     ap.add_argument("--resume-inplace", action="store_true",
                     help="write the resume state in place (one copy on disk; INCOMPLETE marker guards the write)")
+    ap.add_argument("--resume-at-yield-only", action="store_true",
+                    help="write the resume state only on a yield/deadline exit, not at every epoch boundary (disk-tight hosts; "
+                         "a crash then restarts from the last yield's state)")
     ap.add_argument("--yield-file", default=os.environ.get("GPU_LOCK_YIELD_FILE", ""),
                     help="if this file exists after an optimizer step: resume save + exit 0 (default $GPU_LOCK_YIELD_FILE)")
     a = ap.parse_args(argv)
@@ -1501,7 +1505,7 @@ def main(argv=None):
                     is_done=False,
                     rem=rem,
                 )
-            if resume_dir is not None:
+            if resume_dir is not None and not a.resume_at_yield_only:
                 save_resume_state(
                     resume_dir,
                     trainable,
