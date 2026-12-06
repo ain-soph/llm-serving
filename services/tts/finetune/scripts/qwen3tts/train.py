@@ -874,7 +874,16 @@ def load_resume_state(resume_dir: Path, trainable, opt, sched, dev: torch.device
     opt.load_state_dict(ckpt["optimizer"])
     sched.load_state_dict(ckpt["scheduler"])
     _restore_rng_state(ckpt["rng"], dev)
-    return ckpt
+    # Return only the scalar bookkeeping. The caller used to keep the whole CPU state (weights + EMA + AdamW moments,
+    # ~25 GB for the 1.7B fp32 full FT) referenced for the rest of the run: +12-25 GB footprint in every resumed process
+    # (L22 q6-r10 gate 12-05: 84.4 GB peak in the resumed B part vs 69.3 GB before the yield).
+    meta = {k: v for k, v in ckpt.items() if k not in ("weights", "ema", "optimizer", "scheduler", "rng")}
+    del ckpt, weights
+    import gc
+    gc.collect()
+    if dev.type == "mps":
+        torch.mps.empty_cache()
+    return meta
 
 
 class SplitAdamW:

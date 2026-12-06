@@ -125,6 +125,32 @@ class TestEmaYieldInplace(unittest.TestCase):
         for ep in ("checkpoint-epoch-2", "checkpoint-epoch-3", "checkpoint-epoch-2-ema", "checkpoint-epoch-3-ema"):
             self.assertTrue(self.same_sd(of / ep, oy / ep), ep)
 
+    def test_load_resume_state_returns_no_tensors(self):
+        """L22b: the caller must not keep the ~25 GB CPU resume state alive; only scalar bookkeeping comes back."""
+        dev = torch.device("cpu")
+        m = torch.nn.Linear(4, 3)
+        opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0)
+        m(torch.randn(2, 4)).sum().backward()
+        opt.step()
+        sched.step()
+        ema = {n: p.detach().clone() for n, p in m.named_parameters()}
+        res = self.t / "lr" / "resume"
+        train.save_resume_state(res, m, opt, sched, dev, epoch=1, batch_pos=2, val_done=False, save_done=True, done=False,
+                                step=7, last_val_s=1.5, last_save_s=2.5, peak_drv=9, ema=ema)
+        w0 = {n: p.detach().clone() for n, p in m.named_parameters()}
+        with torch.no_grad():
+            for p in m.parameters():
+                p.zero_()
+        ema2 = {n: torch.zeros_like(t) for n, t in ema.items()}
+        meta = train.load_resume_state(res, m, opt, sched, dev, ema=ema2)
+        self.assertEqual(meta["step"], 7)
+        self.assertEqual((meta["epoch"], meta["batch_pos"], meta["save_done"], meta["peak_drv"]), (1, 2, True, 9))
+        self.assertFalse(any(isinstance(v, (torch.Tensor, dict)) for v in meta.values()), sorted(meta))
+        for n, p in m.named_parameters():
+            self.assertTrue(torch.equal(p, w0[n]), n)
+            self.assertTrue(torch.equal(ema2[n], ema[n]), n)
+
     def test_incomplete_marker_refused_and_missing_ema_refused(self):
         res = self.t / "r" / "resume"
         res.mkdir(parents=True)
