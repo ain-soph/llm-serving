@@ -216,10 +216,10 @@ class GpuTopTests(unittest.TestCase):
         self.assertAlmostEqual(holder["estimated_remaining_s"], 480, delta=3)
 
     def test_priority_and_spending_accumulated_age(self):
-        # An aged cohort (a, b, c reached high on their own, 9.5 h ago) keeps its level as its members get their turns;
-        # a granted through aging spends the one level it used on later arrivals of its class (d reached high after a
-        # did, e is still normal), so they cannot ride the jump past the fresh high ticket. (Before 2026-12-05 the
-        # cohort itself lost its whole wait, so urgent went before b and c.)
+        # Tickets that reached high on their own (a, b, c long ago, d recently) keep their level as the others get their
+        # turns; a granted through aging spends the one level it used only on later arrivals of its class still below
+        # it (e). The fresh high ticket waits only for those that arrived before it. (Before 2026-12-05 the cohort lost
+        # its whole wait, so urgent went before b and c; on 2026-12-05 d was also charged for arriving after a had aged.)
         a = self.ticket("a", 2000, waited=36002)
         b = self.ticket("b", 2000, waited=36001)
         c = self.ticket("c", 2000, waited=36000)
@@ -241,15 +241,15 @@ class GpuTopTests(unittest.TestCase):
         self.assertAlmostEqual(d.stat().st_mtime, d_poll, delta=0.01)
         after = gt.build(self.locks, swap=False)["queue"]
         self.assertEqual([(q["name"], q["effective_priority"]) for q in after],
-                         [("b", "high"), ("c", "high"), ("urgent", "high"), ("d", "normal"), ("e", "normal")])
-        self.assertGreaterEqual(after[3]["waited_s"], 2400)
-        self.assertAlmostEqual(after[3]["priority_credit_s"], 2400 - gt.PRIORITY_AGE, delta=15)
+                         [("b", "high"), ("c", "high"), ("d", "high"), ("urgent", "high"), ("e", "normal")])
+        self.assertNotIn("age_since", d.read_text())
+        self.assertAlmostEqual(after[2]["priority_credit_s"], 2400, delta=15)
         self.assertLess(after[4]["priority_credit_s"], 5)          # floor zero
         self.assertGreater(after[4]["priority_next_in_s"], gt.PRIORITY_AGE - 5)
-        # the cohort drains, then urgent: only tickets that arrived before it can stay ahead of a fresh high ticket
-        for name in ("b", "c"):
+        # the earlier arrivals drain, then urgent: only tickets that arrived before it can stay ahead of a fresh high one
+        for name in ("b", "c", "d"):
             self.assertEqual(self.run_lock("try", name, "2000").returncode, 0, name)
-        self.assertEqual([q["name"] for q in gt.build(self.locks, swap=False)["queue"]], ["urgent", "d", "e"])
+        self.assertEqual([q["name"] for q in gt.build(self.locks, swap=False)["queue"]], ["urgent", "e"])
         now = int(self.now)
         for passed, expected in ((0, "low"), (1, "normal"), (2, "high")):
             self.assertEqual(gt.ticket_priority(now - passed * gt.PRIORITY_AGE, "8000\npriority: low\n", now, 0)
@@ -299,6 +299,27 @@ class GpuTopTests(unittest.TestCase):
         self.assertAlmostEqual(after["n3"]["priority_credit_s"], 300, delta=15)
         self.assertAlmostEqual(n2.stat().st_mtime, n2_poll, delta=0.01)
         self.assertNotIn("age_since", n2.read_text())
+
+    def test_aged_grant_never_charges_earlier_or_self_aged_peers(self):
+        # 2026-12-06: vc22_seg (low, arrived 00:05:14) reached high by itself at 01:05:14 but was charged two levels at
+        # 01:05:37 because it had arrived after the granted low reached high; at 01:18:08 a later low passed it and
+        # charged it again (now below that one's level), so the oldest low kept losing its credit to newer ones.
+        x = self.ticket("x", 2000, waited=7300)                   # high since 3700 s ago
+        t = self.ticket("t", 2000, waited=3650)                   # arrived after x reached high, high by itself
+        e = self.ticket("e", 2000, waited=9000)                   # oldest, but already charged once: low now
+        late = self.ticket("late", 2000, waited=1000)
+        self.ticket("n", 2000, waited=100)
+        for f in (x, t, late):
+            f.write_text("2000\npriority: low\n")
+        e.write_text(f"2000\npriority: low\nage_since: {int(self.now) - 700}\n")
+        self.assertEqual([(q["name"], q["effective_priority"]) for q in self.snap()["queue"]],
+                         [("x", "high"), ("t", "high"), ("n", "normal"), ("e", "low"), ("late", "low")])
+        result = self.run_lock("try", "x", "2000")               # passes n (and e) through aging
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        after = {q["name"]: q for q in gt.build(self.locks, swap=False)["queue"]}
+        self.assertAlmostEqual(after["t"]["priority_credit_s"], 3650, delta=15)   # earned its level itself
+        self.assertAlmostEqual(after["e"]["priority_credit_s"], 700, delta=15)    # arrived before x: never charged
+        self.assertLess(after["late"]["priority_credit_s"], 5)                    # later and below: pays 2 levels
 
     def test_aged_low_cohort_drains_before_later_exclusive_normals(self):
         # 2026-12-05: six low 16 GB shares aged to high together; with steady exclusive normal arrivals every grant of

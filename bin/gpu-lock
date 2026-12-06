@@ -23,7 +23,7 @@
 # MB omitted (or "all") = exclusive: the whole pool, as in the old one-holder lock. Use it for runs that need
 # the GPU to themselves (throughput/latency benchmarks, llama-swap restarts via lsw-apply).
 # Queue: effective priority first, then FIFO. A later request that fits may backfill until an earlier blocked
-# request has waited BACKFILL_MAX. A grant won through aging spends the levels it used on later tickets of its class (consume_age).
+# request has waited BACKFILL_MAX. A grant won through aging spends the levels it used on later, lower tickets of its class.
 # Waiting agents must call try/acquire at least every 15 min or they lose their place. When a waiter's turn comes
 # (it fits and nobody ahead does) and it does not take it within TURN_MAX (5 min), later requests that fit may go
 # first; it keeps its ticket and takes its turn on a later poll.
@@ -333,19 +333,20 @@ join_queue() {  # keeps the original arrival time (in the name); refreshes the p
   } > "$tmp" && mv "$tmp" "$t" || { echo "could not write queue ticket for $1" >&2; exit 3; }
 }
 
-# When a request gets its turn through aging, spend the levels it used (PRIORITY_AGE each, not its whole wait) on
-# tickets of its own priority class behind it that would otherwise inherit the jump (floor zero): those still below its
-# level, and those that arrived after it reached that level. Peers that had reached the same level by themselves before
-# it (its aged cohort) keep their credit, so a cohort that fits together drains back to back instead of one per hour
-# (2026-12-05). A fresh ticket of a higher class is still not starved: levels stop at high and equal levels go by
-# arrival, so only the finite set of tickets that arrived before it can stay ahead of it.
+# When a request gets its turn through aging, spend the levels it used (PRIORITY_AGE each, not its whole wait) on the
+# tickets of its own priority class that arrived after it and are still below its level (floor zero). Credit only
+# grows by a ticket's own waiting, so a peer already at its level earned it and keeps it (an aged cohort that fits
+# together drains back to back), and a ticket that arrived before it is never charged by it: within a class the oldest
+# ticket ages unhindered (2026-12-06: the oldest low kept losing its credit to newer lows that passed it). A fresh
+# ticket of a higher class is still not starved: levels stop at high and equal levels go by arrival, so only the
+# finite set of tickets that arrived before it can stay ahead of it.
 # "Through aging" = it passed a waiting ticket that would be ahead of it if both were ranked by their base priority (a
 # higher class, or its own class arrived earlier). A grant that passed nobody that way spends nothing, and other classes
 # keep their credit: a lower class's aging is its only protection against starvation (2026-12-05: every grant of a
 # normal ticket that had waited 30+ min reset the whole queue, and low tickets never aged).
 # Preserve their original FIFO order, last poll time and backfill clock.
 consume_age() {
-  local me=$1 stamp=$2 seq=$3 row t n age spent reached next tmp passed=0
+  local me=$1 stamp=$2 seq=$3 row t n age spent next tmp passed=0
   local -a f mine rows
   rows=(${(f)"$(queue_rows "$stamp" "$seq")"}) || return 0
   for row in $rows; do
@@ -363,10 +364,7 @@ consume_age() {
     fi
   done
   (( passed )) || return 0
-  t=$QUEUE/${mine[5]}
-  age=$(number "$(field "$t" age_since)" "${mine[3]}")
   spent=$(( (mine[2] - mine[6]) * PRIORITY_AGE ))   # the levels it used
-  reached=$(( age + spent ))                         # when it reached its level
   mine=()
   for row in $rows; do
     f=(${=row})
@@ -376,7 +374,8 @@ consume_age() {
       continue
     fi
     (( f[6] == mine[6] )) || continue
-    (( f[2] < mine[2] || f[3] > reached )) || continue   # its aged cohort keeps its credit
+    (( f[2] < mine[2] )) || continue                     # at its level already: earned it, keeps it
+    (( f[3] > mine[3] || (f[3] == mine[3] && f[4] > mine[4]) )) || continue   # arrived before it: never charged
     [[ -e $HOLDERS/$n ]] && continue
     [[ -e $t ]] || continue
     age=$(number "$(field "$t" age_since)" "${f[3]}")
