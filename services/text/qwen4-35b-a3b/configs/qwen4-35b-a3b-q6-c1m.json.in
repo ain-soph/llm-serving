@@ -21,7 +21,7 @@
   "--yarn-orig-ctx",
   "1048576",
   "--mtp",
-  "@MODELS@/qwen4-35b-a3b/mtp/rt-q8_0",
+  "@MODELS@/qwen4-35b-a3b/mtp-20261207/rt-q8_0",
   "--spec",
   "3",
   "--spec-min-p",
@@ -40,7 +40,7 @@
   "STRATA_METAL_STREAM": "0",
   "STRATA_HC_Q8": "0",
   "STRATA_PREFILL_CPU_SHARE": "0",
-  "STRATA_METAL_MTP_GGUF": "@MODELS@/qwen4-35b-a3b/mtp/mtp-q8_0.gguf"
+  "STRATA_METAL_MTP_GGUF": "@MODELS@/qwen4-35b-a3b/mtp-20261207/mtp-q8_0.gguf"
  },
  "vision": {
   "exe": "@QWEN4_RELEASE@/build-vision/bin/strata-vision",

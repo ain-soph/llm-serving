@@ -67,7 +67,7 @@ FILES.update({S + p: (p, "verbatim", 0o644) for p in VERBATIM_DATA})
 FILES.update({S + STRATA + n: (STRATA + n + ".in", "template", 0o644)
               for n in ("strata-ad427-c262k-p2-compact.json", "strata-uncensored-c262k-p2-compact.json")})
 FILES.update({S + HY4 + n: (HY4 + n + ".in", "template", 0o644) for n in ("hy4-flash-sq64-c128k.json",)})
-FILES.update({S + QWEN4 + n: (QWEN4 + n + ".in", "template", 0o644) for n in ("qwen4-35b-a3b-q6-c1m.json",)})
+FILES.update({S + QWEN4 + n: (QWEN4 + n + ".in", "template", 0o644) for n in ("qwen4-35b-a3b-q6-c1m.json", "qwen4-35b-a3b-atomicchat-q6-c1m.json")})
 FILES.update({S + INKLING + n: (INKLING + n + ".in", "template", 0o644) for n in ("inkling-2-mini-sq20-c128k-p2.json",)})
 FILES.update({LA + f"com.local.{n}.plist": (f"platform/launchd/com.local.{n}.plist.in", "template", 0o644)
               for n in AGENTS})
@@ -94,10 +94,12 @@ def default_values(home):
     no trusted proxy in front of the gateway. HY4_RELEASE (the release whose build-hy4/bin/strata-hy4-metal and
     server.py run Hy4-Flash) is not here: when the values file does not name it, it is STRATA_RELEASE.
     QWEN4_RELEASE (build-metal-q4lite/strata, build-vision/bin/strata-vision and server.py of the Qwen4-35B-A3B
-    entry) is the separate pinned checkout `strata-qwen4` built by tools/native.py."""
+    entry) uses the same pinned checkout as Flash-Next when both pins match."""
     lock = json.loads((ROOT / "native.lock.json").read_text())
     release = ROOT / ".local/src" / f"strata-{lock['sources']['strata']['revision'][:12]}"
-    qwen4 = ROOT / ".local/src" / f"strata-qwen4-{lock['sources']['strata-qwen4']['revision'][:12]}"
+    flash_pin = lock["sources"]["strata"]
+    qwen4_pin = lock["sources"]["strata-qwen4"]
+    qwen4 = release if flash_pin == qwen4_pin else ROOT / ".local/src" / f"strata-qwen4-{qwen4_pin['revision'][:12]}"
     return {"MODELS": str(Path(home) / "models"), "STRATA_RELEASE": str(release), "QWEN4_RELEASE": str(qwen4),
             "STRATA_EXE": str(release / "build-metal-serving/strata"),
             "STRATA_VISION_EXE": str(release / "build-vision/bin/strata-vision"),

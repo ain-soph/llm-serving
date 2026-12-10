@@ -178,6 +178,7 @@
 !/services/text/qwen4-35b-a3b/configs/
 /services/text/qwen4-35b-a3b/configs/*
 !/services/text/qwen4-35b-a3b/configs/qwen4-35b-a3b-q6-c1m.json.in
+!/services/text/qwen4-35b-a3b/configs/qwen4-35b-a3b-atomicchat-q6-c1m.json.in
 !/services/text/strata/
 /services/text/strata/*
 !/services/text/strata/configs/

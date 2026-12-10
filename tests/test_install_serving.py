@@ -163,8 +163,8 @@ class InstallServingTests(unittest.TestCase):
         self.assertEqual(v["MODELS"], str(self.home / "models"))
         self.assertEqual(v["SERVING_ROOT"], str(self.root))
         self.assertEqual(v["HY4_RELEASE"], v["STRATA_RELEASE"])
-        q4rev = lock["sources"]["strata-qwen4"]["revision"][:12]
-        self.assertEqual(v["QWEN4_RELEASE"], str(ROOT / ".local/src" / f"strata-qwen4-{q4rev}"))
+        self.assertEqual(lock["sources"]["strata-qwen4"], lock["sources"]["strata"])
+        self.assertEqual(v["QWEN4_RELEASE"], v["STRATA_RELEASE"])
         own = self.home / "own.json"
         own.write_text(json.dumps({"HY4_RELEASE": "~/hy4-release"}))
         self.assertEqual(inst.load_values(self.home, own)["HY4_RELEASE"], str(self.home / "hy4-release"))

@@ -1,0 +1,57 @@
+{
+ "exe": "@QWEN4_RELEASE@/build-metal-q4lite/strata",
+ "args": [
+  "--pack",
+  "@MODELS@/qwen4-35b-a3b-atomicchat-uncensored/pack",
+  "--native",
+  "@MODELS@/qwen4-35b-a3b-atomicchat-uncensored/trunk40.gguf",
+  "--native-dense-gguf",
+  "@MODELS@/qwen4-35b-a3b-atomicchat-uncensored/trunk40.gguf",
+  "--ple-gguf",
+  "@MODELS@/qwen4-35b-a3b-atomicchat-uncensored/Qwen4-35B-A3B-Uncensored-AD-Q6_K-00002-of-00002.gguf",
+  "--expert-profile",
+  "@MODELS@/qwen4-35b-a3b/profile-40x256.bin",
+  "--expert-cache",
+  "64",
+  "--mmap-experts",
+  "--prefill",
+  "auto",
+  "--max-context",
+  "1048576",
+  "--yarn-orig-ctx",
+  "1048576",
+  "--mtp",
+  "@MODELS@/qwen4-35b-a3b/mtp-20261207/rt-q8_0",
+  "--spec",
+  "3",
+  "--spec-min-p",
+  "0.5",
+  "--vision"
+ ],
+ "cwd": "@QWEN4_RELEASE@",
+ "tokenizer": "@MODELS@/qwen4-35b-a3b-atomicchat-uncensored/pack/tokenizer",
+ "arch": "qwen4exp_q4_lite",
+ "model_name": "qwen4-35b-a3b-uncensored",
+ "log": "@SERVING_ROOT@/services/text/qwen4-35b-a3b/logs/qwen4-35b-a3b-atomicchat-q6-c1m.log",
+ "lib_dirs": [],
+ "port": 18160,
+ "backend": "metal",
+ "env": {
+  "STRATA_METAL_STREAM": "0",
+  "STRATA_HC_Q8": "0",
+  "STRATA_PREFILL_CPU_SHARE": "0",
+  "STRATA_METAL_MTP_GGUF": "@MODELS@/qwen4-35b-a3b/mtp-20261207/mtp-q8_0.gguf"
+ },
+ "vision": {
+  "exe": "@QWEN4_RELEASE@/build-vision/bin/strata-vision",
+  "mmproj": "@MODELS@/qwen4-35b-a3b-atomicchat-uncensored/mmproj-Qwen4-35B-A3B-BF16.gguf",
+  "model": "@MODELS@/qwen4-35b-a3b-atomicchat-uncensored/trunk40.gguf",
+  "gpu": true,
+  "max_tokens": 1024
+ },
+ "open_browser": false,
+ "parallel": 1,
+ "allowed_hosts": [
+  "*"
+ ]
+}

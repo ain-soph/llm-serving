@@ -1,10 +1,10 @@
 # Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B rev 849378c8, Apache-2.0, released 2026-12-03): the RESIDENT default chat model (preloaded, config.yaml hooks; user 2026-12-04 「常驻模型换成qwen 4」).
-# Engine: Strata Metal = upstream v0.2.27 (ain-soph/Strata branch qwen4, 117c554a8; geometry q4_lite) built in
-# ${env.QWEN4_RELEASE}/build-metal-q4lite (+ build-vision/bin/strata-vision), behind that release's server.py.
+# Shared Strata Metal source with Flash-Next: e341c658b, upstream main 7db50583b plus compact-batch and QSA fixes.
+# The q4_lite build and the vision reader are below the same release directory.
 # Engine config services/text/qwen4-35b-a3b/configs/qwen4-35b-a3b-q6-c1m.json(.in):
 #   weights unsloth UD-Q6_K_XL trunk (routed experts Q6_K 6.56 bpw, dense/attention/GDN/HC Q8_0; ~/models/qwen4-35b-a3b-ud-q6kxl,
 #   wrapped as one Metal buffer = wired), PLE n-gram table Q8_0 21.8 GB (direct reads through the page cache, NOT wired),
-#   mmproj-BF16 vision tower, MTP drafter q8_0 (STRATA_METAL_MTP_GGUF; without it Metal loads the q2_0 drafter) with
+#   mmproj-BF16 vision tower, Qwen Dec 7 MTP drafter q8_0 (STRATA_METAL_MTP_GGUF; without it Metal loads the q2_0 drafter) with
 #   --spec 3 --spec-min-p 0.5 (sweep 2026-12-04: +5 % over q2_0, greedy output identical to no-MTP).
 #   Native 1,048,576 ctx (official config: max_position_embeddings 1048576, rope default, no YaRN); --yarn-orig-ctx 1048576
 #   only silences the engine's generic "trained context 262144" warning (rope type none: no numeric effect).
@@ -38,3 +38,20 @@ models:
     capacities:
       gpu: 51000
     evict_cost: 100
+
+  # AtomicChat AD-Q6_K on shared Qwen4 Metal: peak wired +50906 MiB in the 917K-token, single-slot test.
+  "qwen4-35b-a3b-uncensored":
+    name: "Qwen4-35B-A3B Uncensored (AtomicChat)"
+    description: "AtomicChat AD-Q6_K on Strata Metal, 1M ctx, one slot, Dec 7 MTP, text and images"
+    cmd: >
+      ${env.LLM_SERVING}/.venv/bin/python ${env.QWEN4_RELEASE}/terminal/serve/server.py
+      --engine strata --config ${env.LLM_SERVING}/services/text/qwen4-35b-a3b/configs/qwen4-35b-a3b-atomicchat-q6-c1m.json
+      --host 127.0.0.1 --port ${PORT}
+    env:
+      - "XDG_CONFIG_HOME=${env.LLM_SERVING}/services/text/qwen4-35b-a3b/config"
+    checkEndpoint: /health
+    concurrencyLimit: 8
+    ttl: 600
+    capacities:
+      gpu: 53500
+    evict_cost: 50

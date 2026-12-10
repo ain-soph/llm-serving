@@ -22,7 +22,8 @@ def run(args, cwd=None, env=None):
 
 def checkout(name):
     spec = LOCK["sources"][name]
-    path = LOCAL / "src" / f"{name}-{spec['revision'][:12]}"
+    checkout_name = "strata" if name == "strata-qwen4" and spec == LOCK["sources"]["strata"] else name
+    path = LOCAL / "src" / f"{checkout_name}-{spec['revision'][:12]}"
     if not (path / ".git").exists():
         path.mkdir(parents=True, exist_ok=True)
         run(["git", "init", path])
@@ -95,8 +96,7 @@ def build(name, jobs):
                      "-DCMAKE_BUILD_TYPE=Release"],
                     ["cmake", "--build", "build-inkling-serving", "--target", "strata-inkling"]]
     elif name == "strata-qwen4":
-        # Qwen4-35B-A3B entry (conf.d/qwen4.yaml): ain-soph/Strata branch qwen4 (upstream v0.2.27+), engine built for
-        # the q4_lite geometry (qwen4exp) into build-metal-q4lite, own vision tower into build-vision
+        # Use the same pinned source as Flash-Next when the pins match, compiled with the Qwen4 geometry.
         xcode = Path("/Applications/Xcode.app/Contents/Developer")
         if xcode.is_dir():
             env.setdefault("DEVELOPER_DIR", str(xcode))
@@ -145,8 +145,11 @@ def build(name, jobs):
     manifest = {"source": LOCK["sources"][name], "architecture": platform.machine(),
                 "macos": platform.mac_ver()[0], "tools": versions, "flags": commands, "products": records,
                 "runtime_assets": "Keep the full pinned checkout and build directories, including shaders and dylibs"}
-    (src / "serving-build.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"Built {name}; provenance recorded in {src / 'serving-build.json'}")
+    shared_strata = name == "strata-qwen4" and LOCK["sources"][name] == LOCK["sources"]["strata"]
+    manifest_name = "serving-build-qwen4.json" if shared_strata else "serving-build.json"
+    manifest_path = src / manifest_name
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Built {name}; provenance recorded in {manifest_path}")
 
 
 def main():

@@ -64,7 +64,8 @@
     "squim",
     "tts-suitability-classifier/torch",
     "qwen4-35b-a3b-ud-q6kxl/pack",
-    "qwen4-35b-a3b/mtp/rt-q8_0"
+    "qwen4-35b-a3b-atomicchat-uncensored/pack",
+    "qwen4-35b-a3b/mtp-20261207/rt-q8_0"
   ],
   "files": [
     "strata-mtp/mtp-q2_0.gguf",
@@ -215,7 +216,10 @@
     "qwen4-35b-a3b-ud-q6kxl/trunk40.gguf",
     "qwen4-35b-a3b/unsloth/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
     "qwen4-35b-a3b/unsloth/mmproj-BF16.gguf",
-    "qwen4-35b-a3b/mtp/mtp-q8_0.gguf",
+    "qwen4-35b-a3b/mtp-20261207/mtp-q8_0.gguf",
+    "qwen4-35b-a3b-atomicchat-uncensored/trunk40.gguf",
+    "qwen4-35b-a3b-atomicchat-uncensored/Qwen4-35B-A3B-Uncensored-AD-Q6_K-00002-of-00002.gguf",
+    "qwen4-35b-a3b-atomicchat-uncensored/mmproj-Qwen4-35B-A3B-BF16.gguf",
     "qwen4-35b-a3b/profile-40x256.bin"
   ]
 }
