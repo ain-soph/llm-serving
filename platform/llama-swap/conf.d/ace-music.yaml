@@ -1,0 +1,19 @@
+models:
+  "ace-music-v1-flash":
+    name: "ACE Music V1 Flash"
+    description: "Text and lyrics to stereo music. Native song API under /upstream/ace-music-v1-flash/api/sessions."
+    capabilities:
+      in: [text]
+      out: [audio]
+      disableAuto: true
+    cmd: >-
+      ${env.LLM_SERVING}/.venv/bin/python ${env.LLM_SERVING}/services/audio/ace-music/server.py
+      --port ${PORT} --binary ${env.LLM_SERVING}/services/audio/ace-music/bin/acemusic
+      --models ${env.LLM_MODELS}/ace-music-v1-flash --out ${env.LLM_SERVING}/data/ace-music
+    checkEndpoint: /health
+    concurrencyLimit: 8
+    ttl: 600
+    unloadTimeout: 45
+    capacities:
+      gpu: 16000  # +9676 MiB wired across 180 s c1 and 60 s c4, plus headroom
+    evict_cost: 10

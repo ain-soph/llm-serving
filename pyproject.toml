@@ -6,6 +6,9 @@ requires-python = ">=3.15,<3.16"
 dependencies = [
   "h3-image-mlx",
   "mflux",
+  "acemusic",
+  # ACE Music v0.1.0 patches DSpark internals at runtime and pins this version.
+  "mlx-dspark==0.21.3",
   # MLX from the ain-soph fork (branch serving): zero-copy safetensors loading, MLX_CACHE_LIMIT_MB
   "mlx>=0.32.4",
   "mlx-metal",
@@ -49,6 +52,7 @@ package = false
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [tool.uv.sources]
+acemusic = { git = "https://github.com/ACE-Music/ACE-Music-V1-Flash", rev = "43ceef1d021d885895751bf8706aaef0512ba74e" }
 h3-image-mlx = { git = "https://github.com/ain-soph/h3-image-mlx", rev = "0affd27d732403bb045ab04d53de13bbffd79321" }
 haas-ja-local = { git = "https://github.com/ain-soph/haas-ja-local", rev = "99d74db9bea5ae57e279b61eb5111a8fcf1d5ad7" }
 mflux = { git = "https://github.com/ain-soph/mflux", rev = "1cbf215d29c2ab455e3f8f49a599d318830d17d3" }

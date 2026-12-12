@@ -65,7 +65,8 @@
     "tts-suitability-classifier/torch",
     "qwen4-35b-a3b-ud-q6kxl/pack",
     "qwen4-35b-a3b-atomicchat-uncensored/pack",
-    "qwen4-35b-a3b/mtp-20261207/rt-q8_0"
+    "qwen4-35b-a3b/mtp-20261207/rt-q8_0",
+    "ace-music-v1-flash"
   ],
   "files": [
     "strata-mtp/mtp-q2_0.gguf",
@@ -220,6 +221,15 @@
     "qwen4-35b-a3b-atomicchat-uncensored/trunk40.gguf",
     "qwen4-35b-a3b-atomicchat-uncensored/Qwen4-35B-A3B-Uncensored-AD-Q6_K-00002-of-00002.gguf",
     "qwen4-35b-a3b-atomicchat-uncensored/mmproj-Qwen4-35B-A3B-BF16.gguf",
-    "qwen4-35b-a3b/profile-40x256.bin"
+    "qwen4-35b-a3b/profile-40x256.bin",
+    "ace-music-v1-flash/config.json",
+    "ace-music-v1-flash/lm/config.json",
+    "ace-music-v1-flash/lm/model.safetensors",
+    "ace-music-v1-flash/lm/loop/weights.safetensors",
+    "ace-music-v1-flash/lm/tokenizer.json",
+    "ace-music-v1-flash/drafter/model.safetensors",
+    "ace-music-v1-flash/dit/weights.safetensors",
+    "ace-music-v1-flash/dit/tokenizer/tokenizer.json",
+    "ace-music-v1-flash/decoder/weights.safetensors"
   ]
 }

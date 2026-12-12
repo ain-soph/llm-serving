@@ -89,6 +89,9 @@
 !/services/asr/whisper/server.py
 !/services/audio/
 /services/audio/*
+!/services/audio/ace-music/
+/services/audio/ace-music/*
+!/services/audio/ace-music/server.py
 !/services/audio/analysis/
 /services/audio/analysis/*
 !/services/audio/analysis/aligner.py

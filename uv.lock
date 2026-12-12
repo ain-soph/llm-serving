@@ -9,6 +9,22 @@ supported-markers = [
 ]
 
 [[package]]
+name = "acemusic"
+version = "0.1.0"
+source = { git = "https://github.com/ACE-Music/ACE-Music-V1-Flash?rev=43ceef1d021d885895751bf8706aaef0512ba74e#43ceef1d021d885895751bf8706aaef0512ba74e" }
+dependencies = [
+    { name = "loguru" },
+    { name = "numpy" },
+    { name = "py3langid" },
+    { name = "pyyaml" },
+    { name = "safetensors" },
+    { name = "scipy" },
+    { name = "soundfile" },
+    { name = "tinytag" },
+    { name = "transformers" },
+]
+
+[[package]]
 name = "annotated-doc"
 version = "0.0.6"
 source = { registry = "https://pypi.org/simple" }
@@ -533,6 +549,7 @@ name = "llm-serving-macos"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "acemusic" },
     { name = "audiobox-aesthetics" },
     { name = "fireredasr2s" },
     { name = "fireredvad" },
@@ -543,6 +560,7 @@ dependencies = [
     { name = "mflux" },
     { name = "mlx" },
     { name = "mlx-audio" },
+    { name = "mlx-dspark" },
     { name = "mlx-lm" },
     { name = "mlx-metal" },
     { name = "mlx-qwen3-asr", extra = ["aligner"] },
@@ -570,6 +588,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "acemusic", git = "https://github.com/ACE-Music/ACE-Music-V1-Flash?rev=43ceef1d021d885895751bf8706aaef0512ba74e" },
     { name = "audiobox-aesthetics", specifier = ">=0.0.4" },
     { name = "fireredasr2s", git = "https://github.com/ain-soph/FireRedASR2S?rev=03dfe967bab0061664a3620ddfa51a6476df452c" },
     { name = "fireredvad", specifier = ">=0.0.2" },
@@ -580,6 +599,7 @@ requires-dist = [
     { name = "mflux", git = "https://github.com/ain-soph/mflux?rev=1cbf215d29c2ab455e3f8f49a599d318830d17d3" },
     { name = "mlx", url = "https://github.com/ain-soph/mlx/releases/download/serving-0.32.4-484b1275/mlx-0.32.4%2Bserving.484b1275-cp315-cp315-macosx_26_0_arm64.whl" },
     { name = "mlx-audio", git = "https://github.com/ain-soph/mlx-audio?rev=5dd047a7be261d9337086f395dde9ddfe02f849a" },
+    { name = "mlx-dspark", specifier = "==0.21.3" },
     { name = "mlx-lm", specifier = ">=0.32.2" },
     { name = "mlx-metal", url = "https://github.com/ain-soph/mlx/releases/download/serving-0.32.4-484b1275/mlx_metal-0.32.4%2Bserving.484b1275-py3-none-macosx_26_0_arm64.whl" },
     { name = "mlx-qwen3-asr", extras = ["aligner"], git = "https://github.com/ain-soph/mlx-qwen3-asr?rev=38568173399a013b2856fc480a2dc06604d7a2e5" },
@@ -613,6 +633,15 @@ sdist = { url = "https://files.pythonhosted.org/packages/11/c5/907cec40688a34eb4
 wheels = [
     { url = "https://files.pythonhosted.org/packages/4e/97/78e51381def071781a5ec9ead92e2a55562da5b78043566865e20f30be77/llvmlite-0.50.0-cp315-cp315-macosx_12_0_arm64.whl", hash = "sha256:3f490c0f4800c8ddeee6a607acd037497bf6508586804f4e2f11f53a1ee7fe2d", size = 40534277, upload-time = "2026-09-29T18:44:17.301Z" },
     { url = "https://files.pythonhosted.org/packages/be/f9/670bcb2a7214dcf35c48da581ac8d2949ff50255deb83e13c9cbbef46c05/llvmlite-0.50.0-cp315-cp315t-macosx_12_0_arm64.whl", hash = "sha256:e8cc203c1fd509131cd72b7554413d4a3e5527cc5558c5a7ebe19840018c57c1", size = 40534277, upload-time = "2026-09-29T18:44:32.967Z" },
+]
+
+[[package]]
+name = "loguru"
+version = "0.8.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/61/ce/b5bb93d4d9fc7a067f69140b3bb3782f6ad6360bc76e99b6e3d386cb1320/loguru-0.8.0.tar.gz", hash = "sha256:fb3e4623288e37700a0577f6e0ce776cc1860b5d95c657d67f07a2476b304867", size = 71232, upload-time = "2026-11-11T18:50:26.248Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c8/00/9ee7c8da7342b1a5524bca9d036f89e7d1d1e5a6345c9623763eeeac941f/loguru-0.8.0-py3-none-any.whl", hash = "sha256:e0fba09d6f76ba2d2f4bd1757122942f5a670c702e988b5efaeab99dacba0069", size = 69409, upload-time = "2026-11-11T18:50:24.148Z" },
 ]
 
 [[package]]
@@ -764,6 +793,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlx-dspark"
+version = "0.21.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "huggingface-hub" },
+    { name = "mlx" },
+    { name = "mlx-lm" },
+    { name = "mlx-vlm" },
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ec/ce/c301bd04342d8e993d935bc98bd51f7b323948266519271760e08e7f5a9f/mlx_dspark-0.21.3.tar.gz", hash = "sha256:f5a0244bb24b83c1e0f5e1a8b83a8db41bc6f6be218baa9feeb853222ce4044e", size = 803981, upload-time = "2026-11-24T20:31:47.168Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fb/07/5536cdad09627fa56eb4a9521c7698ff567d87447b8a32676d3454d4fe00/mlx_dspark-0.21.3-py3-none-any.whl", hash = "sha256:1408e80c1680d519359651ac9a7d400bd24ef6ca73d02d0358fbfc57b948e988", size = 490228, upload-time = "2026-11-24T20:31:45.416Z" },
+]
+
+[[package]]
 name = "mlx-lm"
 version = "0.32.2"
 source = { registry = "https://pypi.org/simple" }
@@ -808,7 +853,7 @@ aligner = [
 
 [[package]]
 name = "mlx-vlm"
-version = "0.8.0"
+version = "0.8.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
@@ -832,9 +877,9 @@ dependencies = [
     { name = "uvicorn" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4f/de/7288f3fbfd107be8b844714342b7188a24ca2f19aa2ecd77df8a50cb33a4/mlx_vlm-0.8.0.tar.gz", hash = "sha256:e06f9340314a9ab51b64ba1f6f1343601ff936fc099348ac0be803eb56c1f932", size = 3095142, upload-time = "2026-11-16T20:47:43.778Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f2/1a/2d715f82ca4ac808bcf979c7da5d7efbe0c76156a89da04b15982ea195d9/mlx_vlm-0.8.4.tar.gz", hash = "sha256:b3a9d4d6f968690e3903ab320f8c0d9dd00f840a21f7ccfb884622aadf8b2eb0", size = 3246152, upload-time = "2026-12-07T16:35:51.767Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3b/88/078d3a4807c1dcaac6ca553c8737b0f85264395643be03a57f760c5f73cd/mlx_vlm-0.8.0-py3-none-any.whl", hash = "sha256:712bd3f19d5c2e1c7f44938401c2110e4912a0a4ac596cae38389893fdfa04d9", size = 3856081, upload-time = "2026-11-16T20:47:41.136Z" },
+    { url = "https://files.pythonhosted.org/packages/45/0e/dec0256c4f14ad3dd09a063da7d70336a21ef2f32d10be7f68f2eba0e91c/mlx_vlm-0.8.4-py3-none-any.whl", hash = "sha256:0cd209b4917207dbbb60cfd8fb51ab5c48de3fd8410975c023f983c223acbe17", size = 4040174, upload-time = "2026-12-07T16:35:50.183Z" },
 ]
 
 [[package]]
@@ -1063,6 +1108,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/aa/c6/d1ddf4abb55e93cebc4f2ed8b5d6dbad109ecb8d63748dd2b20ab5e57ebe/psutil-7.2.2.tar.gz", hash = "sha256:0746f5f8d406af344fd547f1c8daa5f5c33dbc293bb8d6a16d80b4bb88f59372", size = 493740, upload-time = "2026-01-28T18:14:54.428Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/80/c4/f5af4c1ca8c1eeb2e92ccca14ce8effdeec651d5ab6053c589b074eda6e1/psutil-7.2.2-cp36-abi3-macosx_11_0_arm64.whl", hash = "sha256:1a7b04c10f32cc88ab39cbf606e117fd74721c831c98a27dc04578deb0c16979", size = 129859, upload-time = "2026-01-28T18:15:23.795Z" },
+]
+
+[[package]]
+name = "py3langid"
+version = "0.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/99/43/c3f7a3c5150c56a0ca70c3039e53cc58046698b7ce0913bb8fa86d71abcb/py3langid-0.3.0.tar.gz", hash = "sha256:0a875a031a58aaf9dbda7bb8285fd75e801a7bd276216ffabe037901d4b449ec", size = 752935, upload-time = "2024-06-18T11:31:04.301Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9d/1c/8212ea872d236af0aea37043fb6feeaa9a43449183782b19d342f8ddd343/py3langid-0.3.0-py3-none-any.whl", hash = "sha256:38f022eec31cf9a2bf6f142acb2a9b350fd7d0d5ae7762b1392c6d3567401fd3", size = 746125, upload-time = "2024-06-18T11:30:51.265Z" },
 ]
 
 [[package]]
@@ -1442,6 +1499,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/d8/f0/ef613e01647ba8e39d073df11bfe157ea16d0280a9b4a973f1caf0601856/timm-1.0.31.tar.gz", hash = "sha256:baa0b333339c46d3d6d4965d99b69f5053afed71210e8f433d7ea5ee6a18f0ec", size = 2737241, upload-time = "2026-11-03T19:24:56.491Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/aa/bb/b909b8f0517a8fa00ffb3a9a0ddb20da9dbe3554eb68dfc3c9a2db99db76/timm-1.0.31-py3-none-any.whl", hash = "sha256:5bd50f7d0fe6d09bf9285ac2523234a1b7e6bf075c0be3e7aed09139fcb617c7", size = 2798714, upload-time = "2026-11-03T19:24:54.508Z" },
+]
+
+[[package]]
+name = "tinytag"
+version = "2.3.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/38/0f/fae085b7f19fe0c67b68e6d70098ac6cd046cc498f253f5ee56a3dd03bbc/tinytag-2.3.2.tar.gz", hash = "sha256:021d711cdbdbf840d3b67b976cb34dadc58d2fcfd490eb74ef9602b37b991414", size = 47353, upload-time = "2026-09-07T17:46:08.886Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6b/54/d378858d14e5c5c7b921cb9ffccf27be3d34f3d6d010c57404ddd634685d/tinytag-2.3.2-py3-none-any.whl", hash = "sha256:ebaf957915266b9c20414a10f8c5170a345aa039a794650d39d66e7d6b96199f", size = 37171, upload-time = "2026-09-07T17:46:07.434Z" },
 ]
 
 [[package]]
