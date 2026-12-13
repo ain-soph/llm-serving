@@ -1,7 +1,12 @@
 # AI 字幕（haas 日语 ASR + 中文翻译，kikoeru worker）
 
 默认流程（`mode=primary`，2026-12-01 起）：haas-ja-v1.0 转写 → 每个 cue 就是一行（只做格式转换，删掉没有文字的 cue，给零长 cue 一个短时长）
-→ LLM（`qwen3.8-flash-next-uncensored`）按用户的翻译提示词逐行翻译（提示词本身要求顺手修正不合理的识别）→ 写 SRT / LRC。
+→ LLM 按用户的翻译提示词逐行翻译（提示词本身要求顺手修正不合理的识别）→ 写 SRT / LRC。
+
+翻译模型：2026-12-10 起按需处理改用 AtomicChat Qwen4（`qwen4-35b-a3b-uncensored`，53,500 MB），入口是 dlsite 库里的
+`dlsite-ai-subtitles` skill（`scripts/models.py` 的 `TRANSLATION_MODEL`），复用本页的代码和私有配置。下面的常驻 worker
+和 `batch.py` 的代码默认仍是 `qwen3.8-flash-next-uncensored`：它的权重已归档（首次请求从 Mac mini 拷回），
+AGENTS.md 也规定未经用户明确要求不加载 Flash-Next，所以改用 AtomicChat 时要在私有配置里设 `llm_model`（批量传 `--model`）。
 
 ## 为什么默认不做三模型合并
 `mode=merge` 仍然保留：haas 为主稿，whisper-large-v3、qwen3-asr-1.7b 作参考，LLM 逐段校对后再翻译。
@@ -55,7 +60,7 @@ LRC 没有结束时间，而 `parseLrc` 会删掉空文本行：上一句会一�
 | `out_root` | 输出根目录（final/ 与 <模型>/） |
 | `dlsite_root` | 音频库根目录（用来把 kikoeru 的作品 + audio_path 换成库内相对路径；按 RJ 号建目录索引） |
 | `api_base` / `api_key_file` | 网关（默认 `http://127.0.0.1:8080`、llama-swap `.api_key`） |
-| `llm_model` | 默认 `qwen3.8-flash-next-uncensored` |
+| `llm_model` | 代码默认 `qwen3.8-flash-next-uncensored`；现用 `qwen4-35b-a3b-uncensored`（见开头） |
 | `mode` | `primary`（默认，只用 haas）/ `merge`（三模型合并） |
 | `worker_name`、`poll_s`、`state_dir`（默认 `logs/ai-subtitles/`）、`task_attempts`（3）、`wait_gpu_lock`（true）、`endpoints`（测试用：模型 → 直连地址） | |
 
@@ -64,7 +69,7 @@ LRC 没有结束时间，而 `parseLrc` 会删掉空文本行：上一句会一�
   haas 转写（已有原始 SRT 就复用）、翻译、写文件、`finish` 交中文 LRC。进度写进 kikoeru 的 `worker_status`。
 - 网关不可用：只有 gpu-lock 把 llama-swap 暂停时（有持锁者且 `.locks/ballast/mode` = `paused`：独占份额，或腾不出地方时的回退；
   与 `bin/health-check` 同一判断）worker 才不接需要模型的新任务（已有 `.zh.lrc` 的照交）。2026-12-02 起共享份额不再暂停 llama-swap，
-  只放占位模型：放不下 uncensored 时请求在 llama-swap 里排队，worker 照常接任务、等模型。任务做到一半遇到暂停或断连，任务 `redo`
+  只放占位模型：放不下翻译模型时请求在 llama-swap 里排队，worker 照常接任务、等模型。任务做到一半遇到暂停或断连，任务 `redo`
   回“待处理”，5 分钟内不再接任务。不交降级结果。
 - 失败（音频解码不了、输出校验不过等）：整任务最多试 3 次（间隔 30/60 s），仍失败就 `finish(success=false)`，kikoeru 显示失败，可在网页上“重试”。
 - 停止（SIGTERM / `launchctl bootout`）：正在做的任务立即 `redo` 回到“待处理”。崩溃时 `state.json` 保留，下次启动接着做这个任务；
@@ -101,5 +106,6 @@ batch.py 在 `GPU_LOCK_DEADLINE_EPOCH_S - 300` 后不接新音轨，已完成的
 之后 `import_kikoeru.py --stems list.tsv --dry-run`，再去掉 `--dry-run` 正式登记，worker 逐条交上已有的 `.zh.lrc`。
 
 ## 资源
-每个新任务：haas-ja-v1.0（约 5000 MB）+ Flash-Next uncensored（69500 MB），经 llama-swap 按容量换入换出；
-加载 uncensored 会把默认的 `qwen3.8-flash-next` 换下（下一次聊天再换回）。批量（agent 跑）用自己的直连服务器和 gpu-lock 分片。
+每个新任务：haas-ja-v1.0（约 5000 MB）+ 翻译模型，经 llama-swap 按容量换入换出。AtomicChat Qwen4 预约 53,500 MB，
+与常驻的标准 Qwen4（51,000 MB）互斥，加载时会把它换下（下一次聊天再换回）；代码默认的 Flash-Next uncensored 预约 69,500 MB。
+批量（agent 跑）用自己的直连服务器和 gpu-lock 分片。
