@@ -233,7 +233,7 @@ def cases():
                         {"type": "text", "text": "What number is written in the image, and what color is the circle?"},
                         {"type": "image_url", "image_url": {"url": strata_image()}}]}],
                      "temperature": 0, "seed": 1, "max_tokens": 40, "reasoning_effort": "off"}, order=0))
-    # AtomicChat Qwen4 (2026-12-13; on demand, does not fit beside the resident Qwen4, so order 2): the same requests
+    # Uncensored Qwen4 (2026-12-13; SC117 abliterated since 12-13, was AtomicChat; on demand, does not fit beside the resident Qwen4, so order 2): the same requests
     q4u = "qwen4-35b-a3b-uncensored"
     for c in [c for c in out if c["model"] == q4]:
         out.append(case(c["id"].replace(q4, q4u), "chat", q4u, c["body"], quick=c["quick"], order=2))

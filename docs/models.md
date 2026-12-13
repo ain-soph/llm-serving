@@ -40,7 +40,7 @@
 | `qwen3.8-flash-next-uncensored` | 同上，去审查权重 | 同上 | 同上 | 69,500 | +65,684 MiB（11-22，chunk 2048 之前） | 按需，**本机常驻权重**（用户 11-28：永不归档） | 否（互斥） |
 | `hy4-flash` | 按需聊天、视觉，128K，一次一个请求 | Strata Hy4 Metal | SQ-64（路由专家约 3.0 bpw）+ Engram Q8（页缓存，不 wired），KV fp16 MLA | 71,000 | +68,037 MiB（服务峰值，11-23） | 按需，**归档**（122 GB，11-30） | **否**（分时切换） |
 | `qwen4-35b-a3b` | 按需聊天、视觉、工具、思考档位 off/low/high/xhigh，原生 1M（1,048,576）× 1 路 | Strata Metal（与 Flash-Next 共用 05fb7b912 源码，独立 q4_lite 构建，GPU 驱动解码轮开） | unsloth UD-Q6_K_XL：路由专家 Q6_K（6.56 bpw），dense Q8_0；n-gram 表 Q8_0（页缓存，不 wired）；MTP 草稿头 q8_0；KV INT8 | 51,000 | +48,325 MiB（917K token 请求，12-04）；+48,904（195K 测试会话） | **常驻（预加载，默认，12-04 起）**；本机权重约 51 GiB，主干另有归档副本 | **否**（分时切换） |
-| `qwen4-35b-a3b-uncensored` | AtomicChat 聊天、视觉与工具，1M × 1 路 | 同上 | AtomicChat AD-Q6_K，Q8_0 PLE，12 月 7 日 Q8_0 MTP，INT8 KV | 53,500 | +50,906 MiB（917K 输入） | 本机按需（ttl 600） | 否 |
+| `qwen4-35b-a3b-uncensored` | 去审查聊天、视觉与工具，1M × 1 路（2026-12-13 起 SC117 abliterated，取代 AtomicChat） | 同上 | SC117 abliterated UD-Q6_K_XL（张量类型、大小与标准入口完全相同：路由专家 Q6_K，dense Q8_0），Q8_0 PLE，12 月 7 日 Q8_0 MTP，INT8 KV | 51,000 | 与标准入口同布局（trunk40、pack 字节数相同）；加载后 wired 约同标准入口（12-13 部署时 49,369 vs 47,568 MiB 绝对值，后者 embedding 尚在启动） | 本机按需（ttl 600） | 否 |
 | `embeddinggemma-2` | 文本嵌入（RAG） | MLX | BF16 权重，FP32 激活 | 不占池（预留 3,160） | +2,680 MiB | **常驻** | 是 |
 | `embeddinggemma-2-multimodal` | 图片／音频／视频嵌入 | llama.cpp | BF16 | 3,500 | +2,996 MiB | 按需 | 是 |
 | `qwen3-embedding-0.6b`／`4b`／`8b` | 文本嵌入，32K 输入 | MLX | FP16／FP16／按层类 W8A8 | 3,500／12,000／10,500 | +2,729／+11,218／9,983 MiB（32K 输入） | 按需，**归档**（16 GB，11-28） | 是 |
@@ -88,7 +88,8 @@ Metal 按模型几何构建两个可执行文件。两套 Qwen4 使用 `q4_lite`
 - Qwen4 继续使用 1,048,576 token 单槽。两套 Qwen4 的模型配置都指向 Qwen 12 月 7 日更新的 MTP。
 - 2026-12-13 起源码为 `05fb7b912`（fork `serving-unify`，release `chain-slim-05fb7b912-20261213`）。两套 Qwen4 开 `STRATA_METAL_CHAIN=1`（GPU 驱动的解码轮，短提示 decode 约 +10%，输出与关链相同）；Flash-Next 不开。
 - Flash-Next 继续使用每槽 262,144 token、双槽的紧凑批处理。
-- AtomicChat 使用 [发布者的 AD-Q6_K GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/220263cd4e7087d6f95292b1facd6445b2326a07) 的两个分片和 BF16 视觉投影。用共享 Strata 的 `terminal/tools/qwen4_split_gguf.py` 把第一个分片转换为 `trunk40.gguf`，用 `terminal/tools/iq_pack.py --compat-bf16` 生成 `pack/`。第二个分片直接作为 PLE 表。准备后的文件布局见 `models.required.json`。
+- 去审查入口 `qwen4-35b-a3b-uncensored`（2026-12-13 起，用户决定，不做评测）使用 [SC117/Qwen4-35B-A3B-abliterated-UD-GGUF @4506910f](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/4506910f25535c114bb2139213518677e6c1335e) 的 UD-Q6_K_XL，目录 `~/models/qwen4-35b-a3b-sc117-abliterated`。只下载第一个分片（sha256 `220d5281bcbc33e5efdd568163f38e7e36bae3bbd2cc59803ddc5b35bdef3f66` = HF LFS oid），用共享 Strata 的 `terminal/tools/qwen4_split_gguf.py --gguf <分片1> --out trunk40.gguf` 和 `terminal/tools/iq_pack.py --gguf trunk40.gguf --out pack --compat-bf16` 生成主干和 `pack/`；之后分片 1 归档到 mini（`qwen4-35b-a3b-sc117-shard1`）。第二个分片（PLE，`537fac73…`）和 `mmproj-BF16.gguf`（`db3ccef7…`）与 unsloth 文件 SHA 相同，是 `qwen4-35b-a3b/unsloth/` 的硬链接。trunk40 与标准入口的 trunk40 只差 78 个张量（L8–L33 的 `ffn_down_exps`、`ffn_down_shexp`、`ssm_out`、`attn_output`），类型、偏移相同；`pack/` 除来源路径外与标准入口逐字节相同；router 未动，expert profile 照用。
+- 此前（2026-12-10 至 12-13）该入口是 AtomicChat AD-Q6_K（[AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF @220263cd](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/220263cd4e7087d6f95292b1facd6445b2326a07)，同样 split + iq_pack 准备），已被替换，准备好的目录归档在 mini SSD `model-archive/qwen4-35b-a3b-atomicchat-uncensored`。
 - MTP 从 [Qwen 的 1207 权重修订](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/e45bb9529f2e6c3f4c2c91984926a3e1619f296d) 提取。用共享 Strata 的 `terminal/tools/mtp_fetch.py fetch --repo` 指向该修订，再用 `mtp_pack.py --experts q8_0` 和 `mtp_rt.py` 生成 GGUF 和运行目录。
 
 ## 3. 能否并存
