@@ -4,8 +4,8 @@
 The worker's sandbox has no way to gpu-lock or llama-swap; this asks the run's broker (lib/gpu_share_broker.py, outside
 the sandbox) to take a gpu-lock share of MB (measured peak + margin) beside the resident model, run COMMAND under it
 (still sandboxed, same rules) and release it. stdin/stdout/stderr are the command's own; gpu-share's notes go to stderr.
-Exit: the command's exit code; 2 refused (exclusive / all, or the command manages the GPU, llama-swap or the
-deployment); 4 does not fit beside the resident model (task not for the local worker: Claude Sonnet); 75 GPU busy or
+Exit: the command's exit code; 2 refused (exclusive / all, the command manages the GPU, llama-swap or the
+deployment, or the run is read-only); 4 does not fit beside the resident model (task not for the local worker: Claude Sonnet); 75 GPU busy or
 yielded to a returning user (retry later); 124 lease deadline; 137 memguard (used more than MB).
 """
 import json
@@ -27,9 +27,11 @@ try:
     mb = int(args[0])
 except ValueError:
     mb = args[0]            # "all" etc.: the broker refuses it with the reason
+if os.environ.get("LOCAL_WORKER_READ_ONLY") == "1":
+    die(2, "refused: this is a read-only run (a review turn), which runs no GPU jobs")
 path = os.environ.get("LOCAL_WORKER_GPU_SHARE_SOCKET")
 if not path:
-    die(75, "no gpu-share broker in this run (offline test mode or read-only turn)")
+    die(75, "no gpu-share broker in this run (offline test mode)")
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
     s.connect(path)

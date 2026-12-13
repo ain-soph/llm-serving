@@ -38,7 +38,7 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 
 ### 单个任务的推理等级 `reasoningEffort`（2026-12-04 起）
 
-上表 env 里的等级是所有任务的默认值；某个任务要别的模型或等级时（例如 L3 圆桌让 Claude 槽位跑 Fable，或 L1 直接交 Claude Sonnet），
+上表 env 里的等级是所有任务的默认值；某个任务要别的模型或等级时（例如 L3 圆桌让 Claude 席位跑 Fable，或 L1 直接交 Claude Sonnet），
 不改 env，在该任务上传：
 
 ```json
@@ -56,9 +56,11 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
   `effective` 是 Codex 为该 thread 报告的等级（Claude 为传入的 `--effort`）。codex-bridge 的 stderr 也打一行
   `Codex thread … started: model …, reasoning effort …`，进度里有 `Codex session started (model …, reasoning effort …)`。
 - 角色（用户 2026-12-13，llm-collab Roles 策略每个任务都带）：L1 先交本地 worker（provider `local`，见下节），用不了时交
-  Claude Sonnet（`models.claude: "claude-sonnet-5-5"`）；L3 由 Claude（Opus）、agy、Codex Astra（env 默认 `gpt-6.3-astra` xhigh）、
-  Fable（`models.claude: "claude-fable-5-2"`，high）四方平等出方案、互审、投票；agy/Astra/Fable 不打杂。一个协作只有一个 Claude 槽位，
-  四方圆桌时槽位给 Fable，Opus 当原生 chair（如上例），`record_native_chair_turn` 里的 `VOTE:` 行算 Claude 一票，Fable 回合单算 `fable`。
+  Claude Sonnet（`models.claude: "claude-sonnet-5-5"`）；L3 由 Fable（`models.claude: "claude-fable-5-2"`，high）、agy、Codex Astra
+  （env 默认 `gpt-6.3-astra` xhigh）三方平等出方案、互审、投票（三个模型家族）；agy/Astra/Fable 不打杂。Claude（Opus）在 L3 不出方案、
+  不投票，主持圆桌时当原生 chair（如上例），负责整理结论和实现。一个协作只有一个 Claude 席位，归 Fable；Fable 本周额度用完时才由
+  Opus 临时顶上（不传 `models.claude`）。`tally_team_vote` 每席一票（Claude 席的票由 Fable 投时标 `model: "fable"`），原生 chair
+  回执里的 `VOTE:` 不算票。
   核对模型可用：`~/.codex/models_cache.json` 和 `state/codex/models_cache.json` 里都有 `gpt-6.3-astra`（支持 xhigh）。
 - 代码在 fork local-agent-bridge `serving`（见 fork README 差异表）；llm-collab 原样转发，无改动。schema 由客户端的
   llm-collab MCP 进程启动时加载，部署后要在客户端重连 llm-collab（Claude Code：`/mcp` → llm-collab → Reconnect）才能看到并传这个字段；
@@ -116,11 +118,21 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
   把它设为写入者，并自动加上 `claude`（`models.claude` `claude-sonnet-5-5`、`reasoningEffort.claude` `medium`，可用
   `LLM_COLLAB_L1_FALLBACK_MODEL`/`_EFFORT` 改；传 `l1Fallback: false` 不加）。Bridge 先让本地 worker 单独做；它明确失败
   （GPU 忙/让出、`gpu-share` 放不下或被拒、超时、不可用）时 Claude Sonnet 在同一个检出上接手。review 模式 `local` 只参与、不投票。
-- 一回合 = 一次 `local-worker/run --task-file`（work 在写入者检出里，review 加 `--read-only`）；harness 时限 = 回合时限 − 60 s，
+- 一回合 = 一次 `local-worker/run --task-file --resident-only --exit-with-parent`（work 在写入者检出里，review 加 `--read-only`：
+  只读、没有 gpu-share）；harness 时限 = 回合时限 − 60 s，
   夹在 30 s..60 min；回合有富余时才加 `--wait-max`。退出码：0 完成、75 可重试（GPU 忙）、124 超时、2/3 明确错误。
   run 的 JSON 摘要（含 `gpu_sub_shares`）是回合证据，它跑过的命令进 `verificationResults`。代码在 fork `src/local-worker*.mjs`。
+- 停止（2026-12-13 起）：取消、客户端关闭（MCP `close()` 先关 stdin，2 s 后 SIGTERM，4 s 后 SIGKILL）或 adapter 收到 SIGTERM/SIGINT/SIGHUP
+  时，adapter 只给 run 发一次 SIGTERM，并保持自己和管道活着，直到 run 停掉 harness、释放 gpu-lock 份额后退出；超过
+  `LOCAL_WORKER_BRIDGE_STOP_GRACE_MS`（默认 90 s）才 SIGKILL run 的进程组并自己 `gpu-lock release local_worker_<pid>`。run 这边：忽略 SIGPIPE、
+  写调用方管道都走外部 `printf`（管道关了也不会死在释放之前），清理时先释放再写日志、忽略第二个信号；`--exit-with-parent` 让 adapter
+  被直接杀掉时 run 在约 2 s 内自己停。
+- 共享策略里的 Permissions（完全控制、无沙箱、benchmark）、GPU（gpu-lock）、等待几行不适用于 `local`：策略里单列一行“Local worker”说明，
+  worker 合同也写明以合同和沙箱为准。
 - GPU 闸门（llm-collab `src/local.mjs`，开始和续接时）：任务文字或 `verificationCommands` 里要独占份额（`gpu-lock acquire|try|run NAME`
-  不带 MB 或 `all`）、`lsw-apply`、llama-swap pause/resume/unload、`/upstream/<模型>`、重启 LaunchAgent，或份额超过上限（`gpu-lock status`
+  不带 MB 或 `all`）、`lsw-apply`、llama-swap pause/resume/unload、`/upstream/<模型>`、重启 llama-swap/LaunchAgent（只认命令形式：行首、
+  shell 分隔符或 run/then/with 等动词之后的命令，带主机/`$变量`/端口或 `curl` 的 HTTP 调用；“the lsw-apply log”“docs/lsw-apply.md”这类提及不拦），
+  `models.local` 不是常驻模型（非常驻模型会按整份 `capacities.gpu`（51000–71000 MB）拿 `--via-swap` 份额并加载，超过空余额度），或份额超过上限（`gpu-lock status`
   `resident:` 行的空余额度 − 1 MB 自身份额 − 1000 MB，现在 29999 MB）时直接报错，提示改用 Claude Sonnet。任务可声明 GPU 需求：
   `gpu: { "mb": 6000, "minutes": 20 }` 或任务里一行 `GPU: 6000 MB, 20 min`（`GPU: none` / `GPU: exclusive`）；独占、超上限、超过 60 分钟都拒绝。
   运行时 worker 的 `gpu-share` 代理再按同样上限执行一次（见 local-worker README）。
@@ -171,6 +183,12 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - 注册：Claude Code（user scope）、Codex（`$CODEX_HOME` 或 `~/.codex`）、Antigravity（`~/.gemini/config/mcp_config.json`），
   都通过各自的 CLI 写入，已指向 `<bridge>/mcp` 时不动。委派 Codex 的 `state/codex/config.toml` 由 Bridge 每次按白名单重写，
   不能也不应该在那里注册（否则委派回合会递归调用 llm-collab）。在委派会话里运行安装器时，继承来的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 若指向 bridge 目录内部会被忽略，改用 `<home>` 下的默认位置。`--no-register` 跳过注册，`--no-bridge` 跳过整个 bridge。
+- 回滚 2026-12-13 审查修复（llm-collab `7d47174`：Permissions/GPU 行对 `local` 例外、`models.local` 只许常驻模型、闸门只认命令形式、
+  L3 三方投票（Opus 不投、原生 chair 回执不算票）；local-agent-bridge `d205da7`：adapter 停止前先停 run 并等它释放份额、`--resident-only`、
+  `--exit-with-parent`）：`pins.json` 恢复为 llm-collab `056976321812d2307e5e0f6dab3f44fc0ff9be02`、local-agent-bridge
+  `2ff4a8d339d5137a9945f5c152eca5a047dba316`（备份 `.backup/platform/agent-bridge/pins.json.20261213-review-fixes`），再跑安装器并重连
+  客户端的 llm-collab。`local-worker/run` 的改动（忽略 SIGPIPE、先释放后写日志、可打断的等待、只读不起 gpu-share 代理、新参数）向后兼容；
+  回到旧 adapter 时它不传新参数。`global-CLAUDE.md`、文档用 git 退回后重跑安装器。
 - 回滚 2026-12-13 本地 worker provider + Sonnet 备用 + Fable 平等 + Codex 只做 L3（llm-collab `b3700ea` + `0569763`、local-agent-bridge `8a80ef5` + `2ff4a8d`）：
   `pins.json` 恢复为 llm-collab `499269ac959042408d0bad8d450f7f2e28db9428`、local-agent-bridge `f961b99d6e0595e50482d5e460876a81be9538b3`，
   `llm-collab.env`、`llm-collab.json` 用备份 `.backup/platform/agent-bridge/{pins.json,llm-collab.env,llm-collab.json}.20261213-local-provider`

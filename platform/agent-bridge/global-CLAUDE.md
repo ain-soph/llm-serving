@@ -10,20 +10,23 @@
     原生 subagent 选 model sonnet，或 llm-collab `agents: ["claude"]` + `models.claude`）。`local` 当 work 写入者时
     llm-collab 自动把 Sonnet 挂为备用，本地明确失败就接手同一个检出。
   - 本地 worker 能做：不用 GPU 的活，以及放得进常驻模型旁空余额度的小 GPU 任务（沙箱里 `gpu-share MB -- 命令`，
-    不计时、不碰 llama-swap 模型和配置）。改交 Sonnet：要独占锁（benchmark、测速、`lsw-apply`、部署、重启）、
+    不计时、不碰 llama-swap 模型和配置；只读 review 回合不跑 GPU 任务）。经 llm-collab 只用常驻模型（`models.local`
+    只能是常驻模型）。改交 Sonnet：要独占锁（benchmark、测速、`lsw-apply`、部署、重启）、
     llama-swap 暂停/恢复/换模型、超过空余额度（`gpu-lock status` 的 `resident:` 行）、GPU 活超过 60 分钟、要联网或装依赖。
     任务里可写 `GPU: <N> MB[, <M> min]`（或 `GPU: none`/`exclusive`），llm-collab 据此拦截并提示改用 Sonnet。
   - L2 常规开发、调试、分析 → Claude subagent（Opus）。
-  - L3 高难（内核融合、算子编排、难优化）→ 四方平等：Claude subagent（Opus）、Antigravity（Orchestrator：Neon planner
-    xhigh + Hydrogen executor xhigh）、Codex Astra（gpt-6.3-astra xhigh，llm-collab 默认）、Fable（claude-fable-5-2 high，
-    `models.claude` 传入，用户长期授权）。各自独立出方案、互审、共同设计测试清单、都可投票。一个协作只有一个 Claude 槽位：
-    四方圆桌时槽位给 Fable，Opus 作为原生 chair 参与（`record_native_chair_turn`，其中的 `VOTE:` 行算 Claude 一票）。
+  - L3 高难（内核融合、算子编排、难优化）→ 三方平等，三个模型家族：Fable（claude-fable-5-2 high，`models.claude` 传入，
+    用户长期授权）、Antigravity（Orchestrator：Neon planner xhigh + Hydrogen executor xhigh）、Codex Astra（gpt-6.3-astra
+    xhigh，llm-collab 默认）。各自独立出方案、互审、共同设计测试清单、投票。
+  - Claude（Opus）在 L3 不出方案、不投票：负责编排（主持圆桌时当原生 chair）、把三方方案和互审意见整理成给用户的结论、
+    实现定下来的方案、核对 L1 产出。一个协作只有一个 Claude 席位，归 Fable；只在 Fable 本周额度用完时由 Opus subagent
+    临时顶上（不传 `models.claude`），仍只算这一席的一票。原生 chair 回执里的 `VOTE:` 不算票。
   - Antigravity、Codex Astra、Fable 只做具体的高难技术设计/分析/实现（内核、算子编排、性能优化），不打杂；普通工程
     （仓库整理、安装/恢复链、配置、发布）由 Claude 独自规划，不走 L3 审阅轮。
 - **性能分歧用 benchmark 决定，不靠投票**。
-- **测试清单**（命令、参数、输出路径、验收标准）由 L3 参与方（Claude/agy/Codex Astra/Fable）设计。L1 执行者（本地 worker、
+- **测试清单**（命令、参数、输出路径、验收标准）由 Claude（Opus）或 L3 参与方（Fable/agy/Codex Astra）设计。L1 执行者（本地 worker、
   Claude Sonnet）只执行并收集原始结果，不得设计实验、挑选或跳过测试、改阈值、下结论；结果由 Claude（Opus）subagent 验收分析。
-- **写审分离**：L3 任务中谁写的由其他参与方审（agy、Codex Astra、Fable、Claude 互审）。work 模式下每个任务只有一个写入者，并行任务用不同的 `taskBranch`。
+- **写审分离**：L3 任务中谁写的由其他参与方审（Fable、agy、Codex Astra 互审；Opus 实现的由三方审）。work 模式下每个任务只有一个写入者，并行任务用不同的 `taskBranch`。
 - **llm-collab bridge**（MCP `llm-collab`）：`start_collaboration` 的 review 模式用于讨论（结论用 `record_decision` 记下），
   work 模式用于实现（给出计划、验收检查和固定的 `resumeKey`）；`get_collaboration` 看进度、证据和 `latestHandoff`，
   `continue_collaboration` 继续同一任务 ID，`list_collaborations` 按任务找。

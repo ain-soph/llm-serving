@@ -30,6 +30,8 @@ $W --model qwen4-35b-a3b-uncensored --cwd /path/to/dir -- "..."
 参数：`--model ID`（默认 `qwen4-35b-a3b`）、`--harness claude|codex`（默认 claude）、`--cwd DIR`（必填，worker 只能写
 这里）、`--timeout 90s|45m|1h`（30 s–60 min，默认 60m，到点杀掉整个进程组）、`--wait`（等 GPU，否则忙就退出）、
 `--max-turns N`（仅 claude，默认 100）、`--label TEXT`（日志目录名后缀）、`--task-file FILE` 或 `-- "任务"`。
+`--read-only`（沙箱不许写 `--cwd`，也没有 gpu-share 代理，`gpu-share` exit 2）、`--resident-only`（模型不是常驻的就 exit 2 并在 stdout
+打印 `{"status":"refused",...}`）、`--exit-with-parent`（调用进程退出时像收到 SIGTERM 一样停下）：这三个给 llm-collab 的 `local` provider 用。
 `--under-lock NAME` 仅供已经独自持有份额的脚本使用（如 `accept/run_acceptance.sh` 的独占份额）。
 `--variant normal|uncensored` 已删除（2026-12-13，用了会 exit 2 并提示改用 `--model`）：它只是两个 Flash-Next ID 的别名。
 
@@ -44,7 +46,7 @@ harness 自己带的采样字段）、`engine`（Strata 模型：本次运行期
 编排者在后台命令里调用 `run`（如 Claude Code `run_in_background` Bash；带 `--wait` 时尤其如此），结束回合等退出通知，
 不用短间隔轮询（规则见 `platform/agent-bridge/global-CLAUDE.md` 的“等待长任务”）。
 
-退出码：0 harness 正常结束（任务是否真的完成要自己验）；2 参数错（含未知模型 ID）；3 模型/环境错误；75 GPU 忙
+退出码：0 harness 正常结束（任务是否真的完成要自己验）；2 参数错（含未知模型 ID、`--resident-only` 遇非常驻模型）；3 模型/环境错误；75 GPU 忙
 （未加 `--wait`）、gpu-lock 拒绝，或用户回来要常驻模型、gpu-lock 请本次让出（`status: "yielded"`，稍后重跑）；
 124 硬超时；其他 = harness 自身退出码。
 
@@ -83,8 +85,12 @@ harness 自己带的采样字段）、`engine`（Strata 模型：本次运行期
    环境变量 `env -i` 清空后只给必要的。
 6. 主循环每 2 s 检查硬超时，以及 gpu-lock 是否给本份额写了 yield 文件（用户回来要常驻模型而本次份额占着地方，
    `docs/gpu-lock.md`“常驻模型”）：有就停掉 harness，`status: "yielded"`，exit 75。
-7. EXIT/INT/TERM trap：杀掉 harness 进程组、停 heartbeat 和两个代理；**本次加载的非常驻模型**卸载（此前已加载的、
-   常驻模型、正有用户请求的都不卸）；`gpu-lock release`（release 时 gpu-lock 会在放得下时把常驻 Qwen4 加载回来）；写摘要。
+7. EXIT/INT/TERM trap：杀掉 harness 进程组（TERM，最多 3 s 后 KILL）、停 heartbeat、gpu-share 代理和两个 API 代理；**本次加载的非常驻模型**卸载
+   （此前已加载的、常驻模型、正有用户请求的都不卸）；`gpu-lock release`（release 时 gpu-lock 会在放得下时把常驻 Qwen4 加载回来）；
+   排队中被停下时撤销票据；然后才写日志和摘要。清理期间忽略再来的 INT/TERM。
+   调用方可能已经关了管道（llm-collab 取消回合）：`run` 忽略 SIGPIPE（harness 恢复默认），写调用方 stdout/stderr 都走外部 `printf`，
+   所以管道关了也不会在释放份额之前死掉。等待（GPU 排队、加载模型、主循环）都可被信号立即打断（zsh 只在前台子进程结束后才跑 trap，
+   所以这些 sleep/curl 放后台再 `wait`）。
 
 ## gpu-lock 设计（2026-12-13）
 
@@ -170,7 +176,7 @@ Claude Code 和 Codex CLI 都不能设 temperature；实测两者的请求**都�
 - 上限（不写死）：`gpu-lock status` 里 `resident:` 行给出常驻模型旁的共享空余（现在 31000 MB），减去 worker 自己的份额
   （常驻默认 1 MB；用非常驻模型时是该模型的 `capacities.gpu`）再减 1000 MB 余量；没有常驻行时用整个池。份额按 1000 MB 取整后比较。
 - 退出码：命令自己的退出码；**4** = 放不下（超过上限，或 gpu-lock `--fit-resident` 判定永远放不进常驻模型旁）；**2** = 拒绝
-  （`all`/非正数 = 独占；命令里有 gpu-lock、gpu-lock-run、lsw-apply、lsw-ballast、regress、launchctl、memguard、
+  （只读运行；`all`/非正数 = 独占；命令里有 gpu-lock、gpu-lock-run、lsw-apply、lsw-ballast、regress、launchctl、memguard、
   `/api/models/pause|resume|unload`、`/upstream/`）；**75** = 忙（等待超过 `LOCAL_WORKER_GPU_SHARE_WAIT_S`，默认 300 s；或有独占请求
   排队/持有，worker 自己的 1 MB 份额会让它永远等不到，直接退出避免死锁）或**让出**（用户回来，gpu-lock 写了 yield 文件，
   宽限 `LOCAL_WORKER_GPU_SHARE_YIELD_GRACE_S` 默认 30 s 后停掉命令）。worker 的提示词要求遇到 4/2/75 就停下并报告
@@ -183,9 +189,13 @@ Claude Code 和 Codex CLI 都不能设 temperature；实测两者的请求**都�
 
 - `start_collaboration` 传 `"agents": ["local"]`、`"mode": "work"`：llm-collab 让本地 worker 当写入者，并自动把 Claude Sonnet
   挂为备用（`l1Fallback: false` 可关）；本地明确失败时 Sonnet 在同一个检出上接手。review 模式里 `local` 只参与、不投票。
-- 一回合 = 一次 `run --task-file`；时限来自 `turnTimeoutSeconds`（减 60 s，夹在 30 s..60 min）；`models.local` 选模型。
+- 一回合 = 一次 `run --task-file --resident-only --exit-with-parent`；时限来自 `turnTimeoutSeconds`（减 60 s，夹在 30 s..60 min）；
+  只用常驻模型（`models.local` 只能写常驻模型，否则 llm-collab 直接拒绝：非常驻模型要按整份 `capacities.gpu` 拿份额并加载）。
+  取消/关闭时 adapter 只发一次 SIGTERM，并等 run 停掉 harness、释放份额后才退出（见 bridge README“停止”）。
+  llm-collab 共享策略里的 Permissions/GPU/等待几行不适用于 worker，以 worker 合同和沙箱为准。
   JSON 摘要就是回合证据。代码在 fork local-agent-bridge `src/local-worker*.mjs`，llm-collab 侧在 `src/local.mjs`。
-- llm-collab 在开始/续接时先拦一遍（独占、`lsw-apply`、换模型、超上限、超 60 分钟 → 报错并提示改用 Claude Sonnet）；任务可写
+- llm-collab 在开始/续接时先拦一遍（独占、`lsw-apply`、换模型、非常驻 `models.local`、超上限、超 60 分钟 → 报错并提示改用 Claude Sonnet；
+  只认命令形式，普通文字里提到 lsw-apply 等不拦）；任务可写
   `GPU: 6000 MB, 20 min` 或传 `gpu: {"mb": 6000, "minutes": 20}` 声明需求。细节见 `platform/agent-bridge/README.md`。
 
 ## 限制与注意
@@ -269,7 +279,10 @@ H1/H2 是加了“临时文件用 `$TMPDIR`”提示后的任务 2 codex 复测�
 当时的结论：两种 harness 6 次全部完成、0 格式错误、0 外网；默认 claude（请求更少、0 工具错误、权限可细分）。
 A2 codex 的 2 个工具错误是 zsh here-document 写 `/tmp/zsh*` 被沙箱拒绝，已用 `TMPPREFIX` 修好。
 
-离线策略测试（`accept/policy_test.sh`，2026-12-13，43/43 通过；第 6 节为 `gpu-share` 的 8 项；另有一项检查 run 退出时调用方的 stdout 管道随之关闭）：未知模型 / `--variant` /
+离线策略测试（`accept/policy_test.sh`，2026-12-13，48/48 通过；第 6 节为 `gpu-share` 的 8 项；另有一项检查 run 退出时调用方的 stdout 管道随之关闭；
+第 7 节 5 项：先 SIGTERM 再关掉调用方管道（非常驻模型，清理要卸载、写日志）→ exit 143 而不是 SIGPIPE、已卸载、份额已释放、harness 已停
+（去掉 `trap '' PIPE` 的变异版本这一项失败）；`--exit-with-parent` 时调用方被 SIGKILL → run 自己停、份额释放；`--resident-only` 遇非常驻模型
+→ exit 2、无份额无票据；只读运行没有 gpu-share 代理、`gpu-share` exit 2）：未知模型 / `--variant` /
 `--cwd ~/llm-serving` → exit 2；两种 harness 写 cwd 外被沙箱拒绝、读 `.api_key` 被拒、事件里没有真 key、Python `urllib`
 外联被拒绝代理 403 并记录、直连上游（绕过 API 代理）被内核拒绝、上游收到的是真 key 和固定的模型 ID；Claude 的
 `git push`、`curl`、cwd 外 Write 被拒；Codex 的 `git push` 被 execpolicy 禁止（本地 bare 远端未收到提交）；30 s 硬超时

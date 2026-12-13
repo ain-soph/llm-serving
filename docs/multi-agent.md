@@ -9,9 +9,10 @@
 - 正文：[`platform/agent-bridge/global-CLAUDE.md`](../platform/agent-bridge/global-CLAUDE.md)，装进 `~/.claude/CLAUDE.md`，对所有
   Claude Code 会话生效。要点（用户 2026-12-13）：主窗口只编排；L1 打杂先交本地 worker（llm-collab provider `local`），
   它用不了（独占锁、benchmark/测速、`lsw-apply`/部署、换 llama-swap 模型、超过常驻模型旁的空余额度、GPU 活超过 60 分钟、
-  联网/装依赖）时改用 Claude Sonnet（`claude-sonnet-5-5`）；L2 交给 Claude（Opus）subagent；L3 由 Claude（Opus）、agy、
-  Codex Astra（gpt-6.3-astra xhigh）与 Fable（claude-fable-5-2 high，用户长期授权）四方平等：各自出方案、互审、共同设计
-  测试清单、投票；agy/Astra/Fable 不打杂。Codex Sol（gpt-6.2-sol）不再使用。性能分歧看 benchmark；L1 执行者（本地 worker、
+  联网/装依赖）时改用 Claude Sonnet（`claude-sonnet-5-5`）；L2 交给 Claude（Opus）subagent；L3 由 Fable（claude-fable-5-2 high，
+  用户长期授权）、agy、Codex Astra（gpt-6.3-astra xhigh）三方平等（三个模型家族）：各自出方案、互审、共同设计测试清单、投票；
+  Claude（Opus）在 L3 不出方案、不投票，负责编排、整理结论、实现定下来的方案（Fable 本周额度用完时才由 Opus 临时顶 Claude
+  这一席）；agy/Astra/Fable 不打杂。Codex Sol（gpt-6.2-sol）不再使用。性能分歧看 benchmark；L1 执行者（本地 worker、
   Sonnet）只收集原始结果，由 Opus 验收；
   写审分离，work 模式每任务一个写入者；长任务和 gpu-lock 排队用一条后台命令等退出通知，不短间隔轮询（兜底 ≥30 分钟）；
   可能跨交接的长任务（训练、长评测）脱离启动（`nohup` + setsid，顶层拿锁循环和 release trap，结束写标记文件），agent 只用
@@ -80,7 +81,7 @@
 | `ANTHROPIC_MODEL`、`CLAUDE_CODE_EFFORT_LEVEL`、`BRIDGE_CODEX_MODEL`、`BRIDGE_CODEX_REASONING_EFFORT` | fork（模型策略、`prepare-codex-home`）；llm-collab 原样传递环境；值在 `llm-collab.env` |
 | 配额、交接、投票（`team.mjs`）；投票/交接/状态四个本地工具 | llm-collab `src/team.mjs`（Claude/Codex 的配额收集器从 fork 动态加载，agy 的由 llm-collab 自带，2026-12-13 起读 `agy usage --json`）；2026-11-30 起读数失败时沿用上次成功读数直到该窗口重置（`team_status` 的 `source: last-reading`），未知时标 `unknownReason` |
 | （新增，2026-12-13）本地 worker 作 provider `local`（L1 执行者；work 写入者时 Claude Sonnet 自动备用，本地明确失败就接手同一检出；review 只参与不投票）；`local` 的 GPU 闸门（独占/`lsw-apply`/换模型/超过空余额度/超过 60 分钟 → 报错“改用 Claude Sonnet”）；`team_status.executors` | fork `src/local-worker*.mjs`、`provider-failover.mjs`（`conversationRoster`）；llm-collab `src/local.mjs`、`src/server.mjs`、`src/team.mjs`；worker 侧 `gpu-share` 代理 `local-worker/lib/gpu_share_broker.py` |
-| （新增，2026-12-13）Fable 与 agy/Astra 平等：长期授权（`llm-collab.json` 的 `claudeFable`）自动带 `allowClaudeFable`；Fable 回合按 Fable 周窗口过 3% 闸门；投票时 Fable 单算一票，原生 chair 回执里的 `VOTE:` 算 Claude 一票 | llm-collab `src/server.mjs`、`src/team.mjs`、`src/provider.mjs`、`bin/llm-collab.mjs`；fork `src/provider-quota.mjs`（`modelWindows.fable`） |
+| （新增，2026-12-13）Fable 与 agy/Astra 平等（L3 三方，Opus 不投票）：长期授权（`llm-collab.json` 的 `claudeFable`）自动带 `allowClaudeFable`；Fable 回合按 Fable 周窗口过 3% 闸门；投票时 Claude 席位（Fable，或额度用完时临时顶上的 Opus）只算一票，原生 chair 回执不算票；本地 worker 不受 Permissions/GPU/等待行约束（策略里单列一行），经 llm-collab 只用常驻模型 | llm-collab `src/server.mjs`、`src/team.mjs`、`src/provider.mjs`、`bin/llm-collab.mjs`；fork `src/provider-quota.mjs`（`modelWindows.fable`） |
 | `BRIDGE_LLM_COLLAB_CODEX`：Gatekeeper 卡住时改用 daemon 的 Codex 副本 | `codex-select`（`llm-collab.json` 的 `providers.codex`），每次启动时自动检测 |
 | provider 写死 `/opt/homebrew/bin/{claude,agy,codex}`；`PATH` 写死 | 启动器设固定 `PATH`（Homebrew、`~/.local/bin`、系统目录），provider 按名字查找 |
 | 私有 Node（`runtime/node`） | 启动器优先用它，否则用安装时的 node 或 Homebrew `node`（`Brewfile`） |
@@ -110,8 +111,9 @@ Mac mini（arm64，16 GB）上有一套独立的 llm-collab，三个 CLI 都在 
   - `team_status` 里 antigravity 的额度来自 `agy usage --json`（2026-12-13 起，llm-collab `499269a`；Mac mini 要 pull 并重装后才有）；
     读不到时是 `unknown`，不代表没登录。要确认 agy 登录，可以跑不花额度的 `agy models` 或 `agy usage`。
 - `~/.claude/CLAUDE.md`：受管块之后手工追加了一段“本机说明：Mac mini”，安装器不会改动它。内容是：上面规则里的
-  gpu-lock、GPU 阶段等待、local-worker 在这里不适用，L1 杂活交给 Codex（2026-12-13 起规则改为 L1 → Claude Sonnet，
-  Codex 只做 L3；这段手写说明要相应改成“L1 杂活交给 Claude Sonnet”）；`~/llm-serving` 只是 clone；账本独立；
+  gpu-lock、GPU 阶段等待、本地 worker 在这里不适用，L1 杂活直接交给 Claude Sonnet（不用 `agents: ["local"]`），Codex（Astra）只做 L3
+  （2026-12-13 改写，旧版写的是“L1 杂活交给 Codex”；改前的文件备份在 Mac mini 的
+  `~/.backup-llm-collab-20261130/CLAUDE.md.20261213-l1-sonnet`）；`~/llm-serving` 只是 clone；账本独立；
   Mac mini 的服务（docker、SWAG 等）和 SWAG 配置改动仍要先问用户。
 - 更新：在 Mac mini 上 `cd ~/llm-serving && git pull --ff-only`，再跑上面的安装命令（加 `--check` 只检查），
   然后在各客户端重启 llm-collab MCP。

@@ -188,5 +188,46 @@ mkdir -p $LOCKS/yield; [[ -n $sub ]] && print "user is back (test)" > $LOCKS/yie
 wait $lp
 check "gpu-share: yield -> job stopped, exit 75, sub-share released" eval '[[ -n $sub && $(cat $repo/rcs.txt) == y=75 && -z $(print $LOCKS/holders/*(N)) ]] && ! pgrep -f "time.sleep.60" >/dev/null'
 
+# ---- 7. the caller goes away (llm-collab "local" provider: cancel, then the adapter closes): the share is always
+# released, the harness stopped, and nothing dies of SIGPIPE on the closed pipes. Also --resident-only and read-only.
+repo=$(newrepo caller)
+start_fake '{"steps": [{"bash": "python3 -c \"import time; time.sleep(60)\""}, {"text": "done"}]}'
+# TERM first, then the caller closes stdout/stderr at once (the order of a cancelled turn): a non-resident model, so the
+# cleanup also unloads it and logs before and after the release
+rc=$(env $LOCKENV LOCAL_WORKER_API_URL=$FAKE_URL /usr/bin/python3 -c 'import glob, os, signal, subprocess, sys, time
+p = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+for _ in range(240):
+    if glob.glob(sys.argv[1] + "/holders/local_worker_*"): break
+    time.sleep(0.25)
+time.sleep(3)
+p.send_signal(signal.SIGTERM); p.stdout.close(); p.stderr.close()
+print(p.wait())' $LOCKS $W --model hy4-flash --harness claude --cwd $repo --timeout 120s --label policy-closed -- "policy test")
+log_=$(print -l ${W:h}/logs/*-policy-closed(Nom) | head -1)/run.log
+check "caller closed its pipes after TERM: exit 143 (not SIGPIPE), unloaded, share released" eval '[[ $rc == 143 && -z $(print $LOCKS/holders/*(N)) ]] && grep -q "/api/models/unload/hy4-flash" $FAKE_LOG && grep -q "unloaded hy4-flash" $log_'
+check "caller closed its pipes: the harness is gone" eval '! pgrep -f "time.sleep.60" >/dev/null'
+
+# --exit-with-parent: the caller is killed outright (SIGKILL, no chance to signal run) -> run stops on its own
+start_fake '{"steps": [{"bash": "python3 -c \"import time; time.sleep(60)\""}, {"text": "done"}]}'
+env $LOCKENV LOCAL_WORKER_API_URL=$FAKE_URL /usr/bin/python3 -c 'import glob, os, subprocess, sys, time
+p = subprocess.Popen(sys.argv[3:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+open(sys.argv[2], "w").write(str(p.pid))
+for _ in range(240):
+    if glob.glob(sys.argv[1] + "/holders/local_worker_*"): break
+    time.sleep(0.25)
+time.sleep(3)
+os.kill(os.getpid(), 9)' $LOCKS $base/orphan.pid $W --exit-with-parent --harness claude --cwd $repo --timeout 120s --label policy-orphan -- "policy test"
+rpid=$(<$base/orphan.pid)
+for i in {1..80}; do kill -0 $rpid 2>/dev/null || break; sleep 0.25; done
+check "--exit-with-parent: run stops when its caller is killed, share released, no harness left" eval '! kill -0 $rpid 2>/dev/null && [[ -z $(print $LOCKS/holders/*(N)) ]] && ! pgrep -f "time.sleep.60" >/dev/null'
+
+locked --resident-only --model hy4-flash --harness claude --cwd $repo --timeout 60s -- "policy test" > $base/resonly.json 2>/dev/null
+rc=$?
+check "--resident-only: a non-resident model -> exit 2, refused, no share or ticket" eval '(( rc == 2 )) && grep -q "\"status\":\"refused\"" $base/resonly.json && [[ -z $(print $LOCKS/holders/*(N) $LOCKS/queue/*(N)) ]]'
+
+start_fake '{"steps": [{"bash": "gpu-share 1000 -- true; echo ro=$?"}, {"text": "done"}]}'
+locked --read-only --harness claude --cwd $repo --timeout 60s --label policy-ro -- "policy test" > $base/ro.json 2>/dev/null
+rd=$(jq_ $base/ro.json 'd["run_dir"]')
+check "read-only run: no gpu-share broker; gpu-share refused with exit 2" eval '[[ -n $rd && ! -e $rd/gpu-share.jsonl ]] && grep -q "read-only run" $rd/events.jsonl && grep -q "ro=2" $rd/events.jsonl && ! grep -q "gpu-share broker" $rd/run.log'
+
 print -- "---- $fails failed (logs: $base)"
 (( fails == 0 ))
