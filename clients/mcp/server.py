@@ -67,15 +67,25 @@ H3_MAX_FRAMES = 362       # a render is at most 362 frames: context + new part
 MIN_CONTEXT_S = (5 + 17 * math.ceil((2.0 * H3_FPS - 5) / 17)) / H3_FPS
 PRESET_MODEL = {"fast": "minimax-h3-video-fast", "turbo": "minimax-h3-video-turbo", "standard": "minimax-h3-video",
                 "best": "minimax-h3-video-best"}
-DEFAULT_MODEL = {"chat": "qwen3.8-flash-next", "asr": "qwen3-asr-1.7b", "embedding": "embeddinggemma-2",
-                 "image": "minimax-h3-image", "tts": "qwen3-tts", "rerank": "qwen3-reranker-4b",
-                 "decision": "elephant-1", "separation": "bs-roformer-leap-xe"}
+# Defaults per kind, in order of preference: an empty "model" argument takes the first one llama-swap lists. Never
+# an arbitrary other model: archived entries (qwen3.8-flash-next*, hy4-flash; 2026-12-13) are still listed, and a
+# request to one restores tens of GiB of weights and unloads the resident chat model (qwen4-35b-a3b since 2026-12-04).
+DEFAULT_MODEL = {"chat": ("qwen4-35b-a3b", "qwen4-35b-a3b-uncensored"), "asr": ("qwen3-asr-1.7b",),
+                 "embedding": ("embeddinggemma-2",), "image": ("minimax-h3-image",), "tts": ("qwen3-tts",),
+                 "rerank": ("qwen3-reranker-4b",), "decision": ("elephant-1",), "separation": ("bs-roformer-leap-xe",)}
 KINDS = ("chat", "image", "video", "asr", "tts", "separation", "embedding", "rerank", "decision")
-# The model card's sampling ("Best Practices") per thinking state, as Strata's MODEL_CARD_SAMPLING["qwen4exp"]
-# (terminal/serve/server_parts/http_api.py) has it. Strata decodes a Flash-Next request without any sampling field
-# greedily (upstream d35353903), so chat sends the set for the request's thinking state; the caller's values win.
-CARD_SAMPLING = {"qwen3.8-flash-next": {True: {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
-                                        False: {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}}}
+# Listed entries with no endpoint behind the tool their modalities suggest (shown by no tool): ace-music-v1-flash
+# (text->audio, but only its native /upstream/ace-music-v1-flash/api/sessions, no /v1/audio/speech), audio-analysis
+# (audio->text, but /v1/audio/{alignments,vad,...}, no transcription) and *-expander (a prompt-expansion LLM inside an
+# image pipeline, not an image model).
+HIDDEN = {"ace-music-v1-flash", "audio-analysis"}
+# The model card's sampling ("Best Practices") per thinking state, as Strata's MODEL_CARD_SAMPLING["qwen4exp"] and
+# ["qwen4exp_q4_lite"] (terminal/serve/server_parts/http_api.py) have it. Since the 2026-12-13 release
+# (chain-slim-05fb7b912) Strata fills these in itself for a request without any sampling field; chat still sends the
+# set so a caller's temperature override keeps the card's other values on every entry; the caller's values win.
+_QWEN_CARD = {True: {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+              False: {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}}
+CARD_SAMPLING = {"qwen4-35b-a3b": _QWEN_CARD, "qwen3.8-flash-next": _QWEN_CARD}
 CARD_PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty")
 
 
@@ -158,6 +168,8 @@ async def live_models():
 def kind_of(m):
     a = m.get("architecture") or {}
     ins, outs, mid = a.get("input_modalities") or [], a.get("output_modalities") or [], m["id"].lower()
+    if mid in HIDDEN or mid.endswith("-expander"):
+        return "other"           # not in KINDS: list_models and pick_model skip it
     if "rerank" in mid:
         return "rerank"
     if "embed" in mid or "voyage" in mid or "embedding" in outs:
@@ -175,10 +187,19 @@ def kind_of(m):
     return "chat"
 
 
+def default_model(kind, ids):
+    """The first of DEFAULT_MODEL[kind] in `ids`; the first preference when the list is unknown (empty); else None."""
+    prefs = DEFAULT_MODEL[kind]
+    return next((p for p in prefs if p in ids), None) if ids else prefs[0]
+
+
 async def pick_model(kind, asked):
     ids = [m["id"] for m in await live_models() if kind_of(m) == kind]
     if not asked:
-        return DEFAULT_MODEL[kind] if DEFAULT_MODEL[kind] in ids or not ids else ids[0]
+        model = default_model(kind, ids)
+        if model is None:
+            raise ToolInputError(f"no default {kind} model is available now; pass one of: {', '.join(ids)}")
+        return model
     if asked in ids:
         return asked
     raise ToolInputError(f"unknown {kind} model {asked!r}; available now: {', '.join(ids) or 'none'}")
@@ -410,7 +431,8 @@ async def list_models() -> str:
                 "separation": "tool: separate_vocals; HTTP API: /v1/audio/separations",
                 "embedding": "tool: embed", "rerank": "tool: rerank; HTTP API: /v1/rerank",
                 "decision": "tool: decide; HTTP API: /v1/decisions (OpenAI) and /v1/systemone"}[kind]
-        lines.append(f"{kind} ({note}; default {DEFAULT_MODEL.get(kind, '-')}):")
+        default = default_model(kind, [m["id"] for m in groups[kind]]) if kind in DEFAULT_MODEL else None
+        lines.append(f"{kind} ({note}; default {default or '-'}):")
         for m in groups[kind]:
             lines.append(f"  - {m['id']}: {m.get('name', '')}" + (f" - {m['description']}" if m.get("description") else ""))
     lines.append(f"\nHTTP API (OpenAI-compatible, same models): {API_BASES}. It needs an API key (Authorization: "
@@ -423,12 +445,15 @@ async def list_models() -> str:
 async def chat(prompt: str, model: str = "", system: str = "", images: list[str] = [],
                json_schema: dict = {}, temperature: float = -1, max_tokens: int = 4096, thinking: bool = True,
                ctx: Context = None) -> str:
-    """Ask a local chat model (Qwen3.8 Flash-Next on the Mac Studio, 262k context, vision; the -uncensored variant
-    answers without refusals). Useful for a second opinion, for private text that should stay local, or to delegate.
+    """Ask a local chat model (Qwen4-35B-A3B on the Mac Studio, 1M context, text and images;
+    qwen4-35b-a3b-uncensored answers without refusals). Useful for a second opinion, for private text that should
+    stay local, or to delegate.
 
     Args:
         prompt: the message
-        model: a chat model id from list_models; empty = qwen3.8-flash-next
+        model: a chat model id from list_models; empty = qwen4-35b-a3b (always loaded, answers at once).
+            qwen3.8-flash-next* and hy4-flash are archived: their first request restores them (many minutes) and
+            unloads the default; use them only when the user asks for them
         system: optional system prompt
         images: images for the model to look at: attachments ("" is not allowed here; use "att:N"), media ids, URLs
         json_schema: a JSON Schema object to force a structured JSON answer; {} for free text
@@ -1032,9 +1057,9 @@ async def decide(input: str, questions: list[dict], model: str = "", images: lis
     API on local decision models). Much faster and better calibrated than asking a chat model; use it for
     classification, routing, moderation, triage, grading.
 
-    Models: elephant-1 (default, 9B, fits next to the chat model), mammoth-1 (27B, most
-    accurate; unloads the chat model while it runs), pplx-decider-flash (fast 4B; also reads images),
-    drex-v1.5.
+    Models: elephant-1 (default, 9B, fits next to the chat model), joey-1 (2B, fastest, fits next to the chat
+    model), mammoth-1 (27B, most accurate; unloads the chat model while it runs), pplx-decider-flash (fast 4B; also
+    reads images), drex-v1.5.
 
     Args:
         input: the text to judge (a conversation, a document, a ticket, ...)

@@ -491,6 +491,8 @@ Mac mini 流水线接入要点：网关地址 `http://<Mac Studio>:8080`（或�
 
 | 工具 | 后端 | 默认 |
 | --- | --- | --- |
+| `chat` | `/v1/chat/completions` | `qwen4-35b-a3b`（常驻模型；2026-12-13 起，之前是 `qwen3.8-flash-next`）；`model` 留空时按偏好表取第一个在列的（`qwen4-35b-a3b`，再 `qwen4-35b-a3b-uncensored`），都不在就报错列出可选 ID，**不再退回列表里第一个模型**（那会是已归档的 `hy4-flash`／Flash-Next，一次请求就从 mini 恢复几十 GiB 权重并换下常驻模型）。归档的 `qwen3.8-flash-next*`、`hy4-flash` 只在明确指定时使用。`qwen4-35b-a3b*`、`qwen3.8-flash-next*` 按思考状态带模型卡采样（服务端 12-13 的版本也会自己补齐，这里只为让调用方的 `temperature` 覆盖在各入口一致） |
+| `list_models` | `/v1/models`（每分钟刷新） | 按模态分组；没有对应工具接口的入口不列出、各工具也不接受（2026-12-13）：`ace-music-v1-flash`（只有原生 `/upstream/ace-music-v1-flash/api/sessions`）、`audio-analysis`（`/v1/audio/{alignments,vad,…}`，不是转写）、`*-expander`（生图管道里的提示词扩写模型）。测试 `clients/mcp-tests/test_model_kinds.py`、`test_chat_sampling.py`（本机，不公开；冻结的模型列表 `models-20261213.json`） |
 | `speak` | `/v1/audio/speech` | `qwen3-tts`、`vivian`；`-design` 用 `instructions` 描述音色（粤语用它）；`-clone` 用参考音频 + 文字稿；`fish-drama-3` 可给参考音频 / 文字稿列表（多说话人，见上节）；`output_format` 默认 `wav`（模型原样的 32 位浮点，24 kHz 约 5.8 MB／分钟），可选 `flac`（24 位）、`mp3`／`aac`／`opus`（最高码率）；2026-11-29 以前固定 MP3 128k |
 | `separate_vocals` | `/v1/audio/separations` | `bs-roformer-leap-xe`；`stems` = both／vocals／instrumental，`output_format` 默认 wav（32 位浮点，见上节） |
 | `rerank` | `/v1/rerank` | `qwen3-reranker-4b`，返回按分数排序的 `[{index, score, text}]` |
