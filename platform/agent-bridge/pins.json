@@ -8,7 +8,7 @@
   "local-agent-bridge": {
     "url": "https://github.com/ain-soph/local-agent-bridge.git",
     "branch": "serving",
-    "commit": "e5d6013143f9c02807410d6ed00ea486fbbbe85b",
+    "commit": "f961b99d6e0595e50482d5e460876a81be9538b3",
     "path": "runtime/upstream"
   }
 }

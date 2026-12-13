@@ -108,6 +108,12 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
   不传这两个字段时行为与以前完全一样。
 - 额度（llm-collab `team.mjs`）：读数失败时沿用上次成功读数（带各窗口重置时间，存于 `state/quota-<provider>.json`），窗口未重置前照旧参与
   3% 门槛；全部窗口已过重置时间或从未读成功才算未知，未知时照旧放行但 `team_status` 给 `unknownReason`、wrapper 日志打 `Quota unknown`。
+- Claude 额度：采集器在 local-agent-bridge `src/provider-quota.mjs`（llm-collab 经 `BRIDGE_RUNTIME_ROOT` 载入），跑
+  `claude --safe-mode --no-session-persistence -p --output-format json /usage`（内置命令，`num_turns` 0，不开模型回合；
+  不是 0 就永久停用探测）。Claude Code 2.1.346 起行内多了字段（`11% used · day 1 of 7 · resets Dec 19 at 2pm (…)`），
+  没有 5 小时窗口时不打印 `Current session` 行；旧解析要求 `used · resets` 相邻，约 2026-12-05 起一直读不到窗口。
+  2026-12-13 起（local-agent-bridge `f961b99`）按 `·` 分字段解析，只认 `Current session` 和 `Current week (all models)`，
+  `Current week (Fable)` 等按模型的周窗口不参与门槛。手动查看：同一条命令，看 JSON 的 `result`。
 - agy 额度（2026-12-13 起，llm-collab `499269a`）：llm-collab 自己跑 `agy usage --json`（agy 1.5.30 已有，不开模型回合，约 1–2 s；
   结果里有回合数或 conversation ID 就永久停用探测，同 Claude `/usage` 的保护）。输出按模型组给每周和 5 小时两个窗口
   （`remaining_fraction`、ISO `reset_time`，未用过的窗口没有 reset_time，按窗口长度兜底）；委派的 agy 回合跑 Gemini
@@ -134,6 +140,9 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - 注册：Claude Code（user scope）、Codex（`$CODEX_HOME` 或 `~/.codex`）、Antigravity（`~/.gemini/config/mcp_config.json`），
   都通过各自的 CLI 写入，已指向 `<bridge>/mcp` 时不动。委派 Codex 的 `state/codex/config.toml` 由 Bridge 每次按白名单重写，
   不能也不应该在那里注册（否则委派回合会递归调用 llm-collab）。在委派会话里运行安装器时，继承来的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 若指向 bridge 目录内部会被忽略，改用 `<home>` 下的默认位置。`--no-register` 跳过注册，`--no-bridge` 跳过整个 bridge。
+- 回滚 2026-12-13 Claude `/usage` 新格式解析（local-agent-bridge `f961b99`）：`pins.json` 的 local-agent-bridge 恢复为
+  `e5d6013143f9c02807410d6ed00ea486fbbbe85b`（备份 `.backup/platform/agent-bridge/pins.json.20261213-claude-usage-parse`），
+  再跑安装器并重连客户端的 llm-collab（旧版读不到新格式，Claude 额度回到 unknown）。
 - 回滚 2026-12-13 Codex Astra 角色 + agy 额度采集（llm-collab `b23e669`、`499269a`）：`pins.json` 的 llm-collab 恢复为
   `ca9df3fbc11352fb8683aadba0609d6808dcb569`（备份 `.backup/platform/agent-bridge/pins.json.20261213-astra-agy-quota`），再跑安装器并重连
   客户端的 llm-collab。`global-CLAUDE.md`、`docs/multi-agent.md` 用 git 退回对应 commit 后重跑安装器。
