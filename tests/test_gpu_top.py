@@ -729,6 +729,41 @@ class GpuTopTests(unittest.TestCase):
         self.assertIn("idle eviction: b granted 4000 MB; resident model(s) res may be unloaded (no user request for 59 min)", log)
         self.assertTrue((self.locks / "resident-evicted").exists())
 
+    def test_uses_resident_share_pins_the_resident_model_and_blocks_exclusive(self):
+        # local-worker on the resident model (2026-12-13): a 1 MB --uses-resident share; agents' requests are local, so
+        # without it a queued share could evict the resident between two of the worker's requests (users "idle")
+        idle = self.activity((3600, "res", "9.9.9.9", 30), (5, "res", "127.0.0.1", 5))
+        lock = self.resident_lock(GPU_LOCK_ACTIVITY_DB=idle)
+        r = lock("try", "w", "1", "--uses-resident")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        held = (self.locks / "holders" / "w").read_text()
+        self.assertIn("uses_resident: yes", held)
+        self.assertIn("ballast: no", held)                                 # implies --via-swap: no placeholder
+        r = lock("try", "big", "6000")                                     # users idle, but w works on res
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("w work(s) on them (--uses-resident)", r.stdout)
+        r = lock("try", "x")                                               # exclusive (would pause llama-swap) waits
+        self.assertEqual(r.returncode, 1, r.stdout)
+        lock("cancel", "x")
+        self.assertEqual(lock("try", "small", "4000").returncode, 0)       # beside res: 4000 + 1 + 5000 <= 10000
+        lock("release", "small")
+        self.assertFalse((self.locks / "resident.log").exists())          # nothing evicted while w held
+        lock("release", "w")
+        r = lock("try", "big", "6000")                                     # w gone: idle eviction as before
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("idle eviction: big granted 6000 MB", (self.locks / "resident.log").read_text())
+        r = lock("try", "w2", "1", "--uses-resident")                      # res does not fit beside big: wait
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("w2 work(s) on them", r.stdout)
+        r = lock("try", "c", "3000")                                       # a queued w2 stops further evictions
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("w2 work(s) on them (--uses-resident)", r.stdout)
+        lock("cancel", "c")
+        lock("release", "big")
+        self.assertEqual(lock("try", "w2", "1", "--uses-resident").returncode, 0)
+        r = lock("try", "y", "all", "--uses-resident")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
     def test_oversized_share_is_not_starved_and_does_not_block_others(self):
         # user: "if a request needs more than the resident model leaves, does it deadlock?"
         busy = self.activity((120, "res", "9.9.9.9", 30))

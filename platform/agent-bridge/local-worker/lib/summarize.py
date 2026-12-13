@@ -1,9 +1,12 @@
 #!/usr/bin/python3
-"""Summarize one local-worker run as JSON (stdout): harness events, engine speed lines, network attempts, git diff.
+"""Summarize one local-worker run as JSON (stdout): harness events, API proxy log, engine speed lines, network
+attempts, git diff.
 
-Counts come from the harness's own event stream (Claude Code stream-json or Codex exec --json) and from the Strata
-engine log written during the run ("prompt P tokens = R reused + N read in X ms (pp tok/s), G generated in Y ms
-(tg tok/s)" per request). The worker's own claims are kept only as `final_message`: verify the work yourself.
+Counts come from the harness's own event stream (Claude Code stream-json or Codex exec --json), from the run's API
+proxy log (api-requests.jsonl: every model call, with its sampling fields) and, for Strata models, from the engine log
+written during the run ("prompt P tokens = R reused + N read in X ms (pp tok/s), G generated in Y ms (tg tok/s)" per
+request; on the resident model it also holds any user's requests made meanwhile). The worker's own claims are kept
+only as `final_message`: verify the work yourself.
 """
 import argparse
 import json
@@ -154,6 +157,24 @@ def engine_stats(path, offset):
     }
 
 
+def api_stats(path):
+    recs = read_jsonl(path)
+    calls = [r for r in recs if "denied" not in r and r.get("method") == "POST"]
+    seen = {}
+    for r in calls:
+        for k, v in (r.get("sampling_in_request") or {}).items():
+            seen.setdefault(k, set()).add(json.dumps(v))
+    return {
+        "model_calls": len(calls),
+        "errors": sum(1 for r in calls if (r.get("status") or 0) >= 400 or r.get("error")),
+        "denied": [{"method": r.get("method"), "path": r.get("path")} for r in recs if "denied" in r][:10],
+        "denied_count": sum(1 for r in recs if "denied" in r),
+        "call_seconds": round(sum(r.get("ms", 0) for r in calls) / 1000, 1),
+        "sampling_sent_by_harness": {k: sorted(v) for k, v in seen.items()},
+        "sampling_filled_by_proxy": calls[0].get("sampling_filled") if calls else None,
+    }
+
+
 def git_state(cwd):
     def run(*a):
         try:
@@ -167,9 +188,9 @@ def git_state(cwd):
 
 def main():
     ap = argparse.ArgumentParser()
-    for a in ("harness", "variant", "model", "cwd", "run-dir", "status", "engine-log"):
+    for a in ("harness", "model", "cwd", "run-dir", "status", "engine-log", "share", "backend", "sampling"):
         ap.add_argument("--" + a, default="")
-    for a in ("engine-offset", "t-start", "t-lock", "t-ready", "t-end"):
+    for a in ("engine-offset", "share-mb", "t-start", "t-lock", "t-ready", "t-end"):
         ap.add_argument("--" + a, type=int, default=0)
     a = ap.parse_args()
     code, _, state = a.status.partition(":")
@@ -181,16 +202,19 @@ def main():
             stats["final_message"] = open(p, errors="replace").read()[:4000]
     net = read_jsonl(os.path.join(a.run_dir, "net-attempts.jsonl"))
     eng = engine_stats(a.engine_log, a.engine_offset)
+    api = api_stats(os.path.join(a.run_dir, "api-requests.jsonl"))
     if stats.get("model_responses") is None:
-        stats["model_responses"] = eng.get("requests")
+        stats["model_responses"] = api["model_calls"] or eng.get("requests")
     out = {
         "status": state or "unknown", "exit_code": int(code or 0),
-        "harness": a.harness, "variant": a.variant, "model": a.model, "cwd": a.cwd, "run_dir": a.run_dir,
+        "harness": a.harness, "model": a.model, "backend": a.backend, "sampling": a.sampling,
+        "gpu_share": {"kind": a.share, "mb": a.share_mb}, "cwd": a.cwd, "run_dir": a.run_dir,
         "seconds": {"wait_for_gpu": (a.t_lock - a.t_start) if a.t_lock else None,
                     "model_ready": (a.t_ready - a.t_lock) if a.t_ready and a.t_lock else None,
                     "harness": (a.t_end - a.t_ready) if a.t_ready else None,
                     "total": a.t_end - a.t_start},
         **stats,
+        "api": api,
         "engine": eng,
         "external_network_attempts": len(net), "external_network_samples": net[:10],
         "unparsed_event_lines": sum(1 for e in events if "_unparsed" in e),

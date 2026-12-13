@@ -11,6 +11,9 @@
 #   gpu-lock status             show holders, reserved/free MB, the queue and llama-swap's placeholders
 #   gpu-lock sync               repair the llama-swap placeholders of the shared reservations (also done by every call)
 #   --via-swap (acquire/try/run) the share is for models llama-swap serves (e.g. local-worker): no placeholder for it
+#   --uses-resident (acquire/try; implies --via-swap) the share is for work on the resident model(s) through llama-swap
+#     (local-worker on qwen4-35b-a3b): MB = what the work adds beside their own capacity (local-worker: 1); while it is
+#     held or queued they are not unloaded for idle eviction, and it is granted only when they fit
 #   gpu-lock run NAME [MB] [--lease-min N] [--slices N] [--via-swap] -- COMMAND
 #     supervise one process group per slice and yield to waiting work between slices
 #   Add --eta-min MINUTES to acquire/try to publish an estimated GPU session length, or to heartbeat
@@ -91,7 +94,7 @@ MAX_LEASE=3600
 TURN_MAX=300              # a waiter whose turn has come (it fits, nobody ahead) and that does not take it within
                           # this many seconds stops holding the room: the next ones may go first (user rule)
 KEY_FILE=${GPU_LOCK_KEY_FILE:-$HOME/llm-serving/platform/llama-swap/.api_key}
-cmd=${1:-status}; name=${2:-}; want=all; explicit=; via_swap=; fit_resident=
+cmd=${1:-status}; name=${2:-}; want=all; explicit=; via_swap=; fit_resident=; uses_resident=
 estimate_s=; ticket_estimate_s=; wait_reason=
 priority=; run_token=${GPU_LOCK_RUN_TOKEN:-}; run_pid=${GPU_LOCK_RUN_PID:-}
 slice=${GPU_LOCK_RUN_SLICE:-}; slices=${GPU_LOCK_RUN_SLICES:-}; lease_s=${GPU_LOCK_RUN_LEASE_S:-}
@@ -326,6 +329,7 @@ join_queue() {  # keeps the original arrival time (in the name); refreshes the p
     if [[ $age == <-> ]]; then echo "age_since: $age"; fi
     if [[ $mark == <-> ]]; then echo "yield_after: $mark"; fi
     echo "ballast: $(ballast_flag)"
+    if [[ -n $uses_resident ]]; then echo "uses_resident: yes"; fi
     if [[ $room == <-> ]]; then echo "making_room_since: $room"; fi
     if [[ -n $run_token ]]; then
       printf 'run_token: %s\nrun_pid: %s\nslice: %s\nslices: %s\nlease_s: %s\n' "$run_token" "$run_pid" "$slice" "$slices" "$lease_s"
@@ -448,12 +452,19 @@ PY
 # for 10+ minutes while agents queue, it may be swapped out so more jobs run together"): no user's request in flight or
 # queued (any model) and the resident models idle for GPU_LOCK_RESIDENT_IDLE_S (default 600 s). Else EVICT_WHY says why.
 # Asked once per call, only when a request does not fit beside them.
+# A share held or queued with --uses-resident (local-worker on the resident model, 2026-12-13) counts as a user of
+# them: agents' requests are local, so the idleness clock alone would let a queued share evict the model between two
+# of the worker's requests (the worker's next request would then wait in llama-swap until that share left).
 EVICT_OK= EVICT_WHY=
+resident_users() { local t; for t in $HOLDERS/*(N) $QUEUE/*(N); do [[ $(field $t uses_resident) == yes ]] && echo -n "${${t:t}#*-} "; done; }
 evict_ok() {
   if [[ -z $EVICT_OK ]]; then
     EVICT_OK=1 EVICT_WHY=
+    local ru=$(resident_users)
     users_check
-    if (( u_active + u_queued )); then
+    if [[ -n $ru ]]; then
+      EVICT_OK=0 EVICT_WHY="${ru% } work(s) on them (--uses-resident)"
+    elif (( u_active + u_queued )); then
       EVICT_OK=0 EVICT_WHY="$(( u_active + u_queued )) user request(s) in flight [${u_models//,/, }${u_queued_models:+ ${u_queued_models//,/, }}]"
     else
       local idle=$(resident_idle_s)
@@ -967,6 +978,7 @@ take() {  # take NAME MB: 0 and a share if possible
     if [[ -n $ticket_estimate_s ]]; then estimated_release "$ticket_estimate_s"; fi
     printf 'priority: %s\n' "${base:-normal}"
     printf 'ballast: %s\n' "$(ballast_flag)"
+    if [[ -n $uses_resident ]]; then printf 'uses_resident: yes\n'; fi
     if [[ -n $run_token ]]; then
       printf 'run_token: %s\nrun_pid: %s\nslice: %s\nslices: %s\nlease_deadline: %s\n' \
         "$run_token" "$run_pid" "$slice" "$slices" "$(( stamp + lease_s ))"
@@ -1020,10 +1032,12 @@ parse_request() {
         priority=$2 ;;
       --via-swap) via_swap=1; shift; continue ;;
       --fit-resident) fit_resident=1; shift; continue ;;
+      --uses-resident) uses_resident=1; via_swap=1; shift; continue ;;
       *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift 2
   done
+  if [[ -n $uses_resident ]] && (( want >= POOL )); then echo "--uses-resident is for a shared share (the MB the work adds beside the resident model(s)), not an exclusive one" >&2; exit 2; fi
 }
 
 release_holder() {
@@ -1142,5 +1156,5 @@ case $cmd in
     fi
     echo -n "queue:"; for t in ${(f)"$(queue_order "$(now)" "$(grant_seq)")"}; do echo -n " ${t#*-}=$(mb_of "$QUEUE/$t")MB(waiting $(( $(now) - ${t%%-*} ))s)"; done; echo
     swap_line ;;
-  *) echo "usage: gpu-lock run NAME [MB|all] [options] -- COMMAND | try|acquire NAME [MB|all] [--via-swap] [--fit-resident] [--priority LEVEL] [--eta-min MINUTES] | heartbeat NAME [--eta-min MINUTES] | release|cancel NAME | status | sync"; exit 2 ;;
+  *) echo "usage: gpu-lock run NAME [MB|all] [options] -- COMMAND | try|acquire NAME [MB|all] [--via-swap] [--uses-resident] [--fit-resident] [--priority LEVEL] [--eta-min MINUTES] | heartbeat NAME [--eta-min MINUTES] | release|cancel NAME | status | sync"; exit 2 ;;
 esac

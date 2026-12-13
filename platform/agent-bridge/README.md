@@ -18,7 +18,7 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 | `llm-collab.env` | 委派回合的模型和 effort（0600，见下） |
 | `codex-select` | 选择 Codex 可执行文件（0700，见下） |
 | `global-CLAUDE.md` | 装进 `~/.claude/CLAUDE.md` 的多 agent 规则块 |
-| `local-worker/` | 本地 Flash-Next worker（见其 README） |
+| `local-worker/` | 本地 worker：任意 llama-swap 模型（默认常驻 Qwen4-35B-A3B）驱动的无头 Claude Code / Codex（见其 README） |
 
 不进仓库、安装器从不改动的：`state/`（任务账本、交接、`state/codex/` 委派 Codex 的 home）、`workspace/`（已存在时）、
 `llm-collab.local.env`（本机覆盖，启动器在 `llm-collab.env` 之后读取）。

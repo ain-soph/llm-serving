@@ -1,0 +1,5 @@
+2026-12-01T10:00:00Z INFO billing run 4411 started
+2026-12-01T10:00:02Z INFO 312 invoices to send
+2026-12-01T10:00:09Z WARN invoice 88213 has no email address; queued for post
+2026-12-01T10:00:15Z INFO 311 invoices sent
+2026-12-01T10:00:15Z INFO billing run 4411 finished: 0 ERROR, 1 WARN

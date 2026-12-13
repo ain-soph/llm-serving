@@ -1,14 +1,16 @@
 ;; Outer macOS sandbox for every local-worker run (both harnesses, and every command they start).
-;; Network: only the local API port (llama-swap gateway) and the run's deny-proxy (which logs and refuses
-;; everything) on localhost; unix sockets for local IPC. Everything else outbound is refused by the kernel.
+;; Network: only the run's API proxy (lib/api_proxy.py: inference calls only, one pinned model, holds the key) and
+;; the run's deny-proxy (which logs and refuses everything) on localhost; unix sockets for local IPC. Everything else
+;; outbound, including the gateway itself, is refused by the kernel.
 ;; Files: writes only inside the task directory, the harness's own config/state dir, the run's log dir
-;; (which holds TMPDIR) and /dev. Reads are not restricted.
+;; (which holds TMPDIR) and /dev. Reads are not restricted, except the llama-swap API key.
 (version 1)
 (allow default)
 (deny network-outbound)
 (allow network-outbound (remote unix-socket))
 (allow network-outbound (remote ip (string-append "localhost:" (param "API_PORT"))))
 (allow network-outbound (remote ip (string-append "localhost:" (param "PROXY_PORT"))))
+(deny file-read* (literal (param "KEY_FILE")))
 (deny file-write*)
 (allow file-write*
   (subpath (param "WORK"))

@@ -47,10 +47,12 @@
   - 编排者只开一个后台 watcher（`~/.claude/agent-queue/watch.sh`，只检查文件，不耗 token），标记出现就醒，
     另起一个上下文很小的新 agent 从 checkpoint 接着做，并把该标记写进 `handled.txt`。
   - 十几分钟内的短等待（单次编译、测试）照旧自己等。交接线提前到约 200k token。
-- **本地 worker**（本机 Strata 上的 Qwen 3.8 Flash-Next，Codex 之下一层；编排者用 Bash 调用，不是 bridge provider）：
-  `~/llm-serving/platform/agent-bridge/local-worker/run --cwd <目录> [--harness claude|codex] [--variant normal|uncensored]`
-  `[--wait] [--timeout 60m] [--task-file F | -- "任务"]`（默认 claude harness、normal）。stdout 是一个 JSON 摘要，日志在 `logs/<run>/`。
-  - 退出码：0 harness 结束（是否完成要自己验）、2 参数错、3 模型/环境错、**75 GPU 忙**（没加 `--wait`）或 gpu-lock 拒绝、124 超时。
+- **本地 worker**（本机 llama-swap 上的模型，默认常驻的 Qwen4-35B-A3B；Codex Sol 之下一层；编排者用 Bash 调用，不是 bridge provider）：
+  `~/llm-serving/platform/agent-bridge/local-worker/run --cwd <目录> [--model <llama-swap ID>] [--harness claude|codex]`
+  `[--wait] [--timeout 60m] [--task-file F | -- "任务"]`（默认 `qwen4-35b-a3b`、claude harness）。stdout 是一个 JSON 摘要，日志在 `logs/<run>/`。
+  - 退出码：0 harness 结束（是否完成要自己验）、2 参数错（含未知模型）、3 模型/环境错、**75 GPU 忙**（没加 `--wait`）、gpu-lock 拒绝
+    或让给回来的用户、124 超时。
   - 只做清单式机械活：无网络，只能写 `--cwd`，不装依赖、不测速、不碰生产配置。结果必须由 Claude 自己跑测试、看 diff 验收。
-  - 运行期间占约 70 GB gpu-lock（70000 MB），别人的 benchmark 会排队；用完即释放，不要长时间挂着。
+  - gpu-lock：默认（常驻 Qwen4）只占 1 MB `--uses-resident` 份额，期间独占 benchmark 排队、Qwen4 不会被闲置换出；换别的模型
+    按它的 `capacities.gpu` 占份额，结束时卸载。未经用户要求不要用 Flash-Next。用完即释放，不要长时间挂着。
   - `run`（尤其带 `--wait`）放在后台命令里跑，等它的退出通知，不轮询。

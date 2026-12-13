@@ -1,0 +1,10 @@
+2026-12-01T09:00:01Z INFO server started on :8000
+2026-12-01T09:00:05Z INFO GET /health 200
+2026-12-01T09:01:12Z WARN slow request GET /quote 1840 ms
+2026-12-01T09:02:00Z INFO GET /quote 200
+2026-12-01T09:02:31Z ERROR upstream rates service timed out after 5000 ms
+2026-12-01T09:02:32Z INFO retrying: last attempt reported ERROR, will retry once
+
+2026-12-01T09:03:10Z ERROR upstream rates service timed out after 5000 ms
+2026-12-01T09:04:00Z DEBUG cache size 118
+2026-12-01T09:05:44Z WARN client sent unknown zone 'MARS'

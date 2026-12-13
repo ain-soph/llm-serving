@@ -1,7 +1,8 @@
-# CODEX_HOME for local-worker runs (never ~/.codex). The wrapper `run` passes the model and the provider URL
-# with -c overrides; the key comes from the environment (LOCAL_WORKER_API_KEY), never from this file.
-model_provider = "strata"
-model = "qwen3.8-flash-next"
+# CODEX_HOME for local-worker runs (never ~/.codex). The wrapper `run` passes the model (-m <llama-swap id>), the
+# context window and the provider URL (the run's own API proxy, lib/api_proxy.py) with -c overrides. The key here is a
+# dummy (LOCAL_WORKER_API_KEY): the proxy, outside the sandbox, holds the real one.
+model_provider = "local"
+model = "qwen4-35b-a3b"
 model_context_window = 262144
 model_auto_compact_token_limit = 120000
 model_reasoning_summary = "auto"
@@ -10,9 +11,9 @@ check_for_update_on_startup = false
 web_search = "disabled"
 hide_agent_reasoning = false
 
-[model_providers.strata]
-name = "Strata (local, via llama-swap)"
-base_url = "http://127.0.0.1:8080/v1"
+[model_providers.local]
+name = "llama-swap (local, via the local-worker API proxy)"
+base_url = "http://127.0.0.1:9/v1"
 wire_api = "responses"
 env_key = "LOCAL_WORKER_API_KEY"
 stream_idle_timeout_ms = 600000

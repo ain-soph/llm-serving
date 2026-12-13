@@ -1,6 +1,7 @@
 # 多 agent 分工与恢复
 
-本机开发用多个编码 agent：Claude Code、Antigravity（agy）、Codex，加一个跑在本机 Strata 上的本地 worker。
+本机开发用多个编码 agent：Claude Code、Antigravity（agy）、Codex，加一个跑在本机 llama-swap 模型上的本地 worker
+（默认常驻的 Qwen4-35B-A3B，`--model` 可换任意 llama-swap 模型；2026-12-13 前绑定 Flash-Next）。
 它们经 MCP `llm-collab` 共享任务、交接和决议。本页说明分工规则放在哪、怎么装到新机器，以及恢复链条里各部分来自哪个仓库。
 
 ## 分工规则
@@ -78,9 +79,11 @@
 | `workspace_status` 读 `../../logs/health/STATUS` | `productionRoot: "../.."`；文件缺失时 llm-collab 返回 `null`（旧版会报错） |
 | 生产切换说明里点名 `gpu-lock`、`memguard`、`lsw-apply` | llm-collab 改为“按该部署自己的操作规程”；这些规程本来就写在生产目录的 `AGENTS.md`，GPU 行也指向它。接受此文字差异 |
 
-本地 worker 依赖的 `gpu-lock`、Strata 服务配置和 llama-swap key 都在部署目录 `~/llm-serving`（即本仓库）；本机取值和 key
-由 `tools/install_serving.py`（bootstrap 最后一步）生成，见 [serving-restore.md](serving-restore.md)。
-GPU 锁规则见 [gpu-lock.md](gpu-lock.md)。缺 key 时 worker 以退出码 3 停下，缺 `gpu-lock` 时按 GPU 忙以 75 退出。
+本地 worker 依赖的 `gpu-lock`、llama-swap 配置（读模型 ID、`capacities.gpu`、常驻列表）、`.venv`（PyYAML）和 llama-swap key
+都在部署目录 `~/llm-serving`（即本仓库）；本机取值和 key 由 `tools/install_serving.py`（bootstrap 最后一步）生成，见
+[serving-restore.md](serving-restore.md)。GPU 锁规则见 [gpu-lock.md](gpu-lock.md)：worker 在常驻模型上用 1 MB 的
+`--uses-resident` 份额（不重复记账常驻模型的 51000 MB，期间挡住独占请求、禁止闲置换出），其他模型按其
+`capacities.gpu` 用 `--via-swap` 份额。缺 key 时 worker 以退出码 3 停下，缺 `gpu-lock` 时按 GPU 忙以 75 退出。
 
 ## Mac mini 实例（2026-11-30 起）
 
