@@ -7,7 +7,8 @@ from PIL import Image
 base, runs, va, vb = sys.argv[1].rstrip("/"), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 here = Path(__file__).resolve().parent
 key = (Path(os.environ.get("LLM_API_KEY_FILE") or Path(__file__).resolve().parents[4] / "platform/llama-swap/.api_key")).read_text().strip()
-MODEL = "qwen3.8-flash-next"
+# The resident chat model (vision); qwen3.8-flash-next until 2026-12-04, now archived. JUDGE_MODEL picks another entry.
+MODEL = os.environ.get("JUDGE_MODEL") or "qwen4-35b-a3b"
 
 
 def data_url(path, side=768):

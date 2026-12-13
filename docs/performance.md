@@ -1309,7 +1309,7 @@ fork 把零拷贝加载／页对齐保存和缓存上限收进 MLX 本体，下�
 | 项目 | 状态 |
 | --- | --- |
 | 回归测试（一键对比每个入口的黄金输出） | **完成**：`bin/regress`，统一环境切换时 46 个用例与切换前一致（[operations.md](operations.md)） |
-| 健康检查 | **完成**：`bin/health-check` 每 10 分钟一轮，只写日志（磁盘、内存、进程、网关、重启／panic） |
+| 健康检查 | **完成**：`bin/health-check` 每周一 09:00 一轮（LaunchAgent `com.local.health`），只写日志（磁盘、内存、进程、网关、重启／panic） |
 | 新入口接入客户端／MCP | **完成**：MCP 新增 `speak`／`rerank`／`decide`；Open WebUI 朗读用 `qwen3-tts`、出图默认 `qwen-image-2.1-turbo`；LobeChat、OpenClaw 同步（[clients.md](clients.md)） |
 | 统一 Python 环境 | **完成**（UE），CosyVoice3 随之下线 |
 | H3 图片尺寸规则（官方 4–20 MP、生成面积下限 2048²）与官方 PE | 进行中，未上线 |
