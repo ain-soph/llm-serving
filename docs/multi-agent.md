@@ -6,8 +6,9 @@
 ## 分工规则
 
 - 正文：[`platform/agent-bridge/global-CLAUDE.md`](../platform/agent-bridge/global-CLAUDE.md)，装进 `~/.claude/CLAUDE.md`，对所有
-  Claude Code 会话生效。要点：主窗口只编排；L1 打杂交给 Codex 或本地 worker，L2 交给 Claude subagent，L3 由 Claude
-  与 agy 各自出方案再互审（必要时 Fable 审阅）；性能分歧看 benchmark；测试清单由 Claude/agy 设计，执行者只收集原始结果；
+  Claude Code 会话生效。要点：主窗口只编排；L1 打杂交给 Codex Sol 或本地 worker，L2 交给 Claude subagent，L3 由 Claude、
+  agy 与 Codex Astra（gpt-6.3-astra xhigh，2026-12-13 起参与高难设计和投票）各自出方案再互审（必要时 Fable 审阅）；
+  性能分歧看 benchmark；测试清单由 Claude/agy/Codex Astra 设计，执行者（Codex Sol、本地 worker）只收集原始结果；
   写审分离，work 模式每任务一个写入者；长任务和 gpu-lock 排队用一条后台命令等退出通知，不短间隔轮询（兜底 ≥30 分钟）；
   可能跨交接的长任务（训练、长评测）脱离启动（`nohup` + setsid，顶层拿锁循环和 release trap，结束写标记文件），agent 只用
   一条小 watcher 等标记，`run_in_background` 直接跑任务只限同一 agent 一定等完的短任务（2026-12-01）；
@@ -15,7 +16,7 @@
   （pid、命令、标记文件、gpu-lock 名字），新 agent 接手这些等待，旧 agent 不再拥有任何东西，编排者确认后停掉它。
   同一条等待规则也在生产 `AGENTS.md` 规则 1 和 [gpu-lock.md](gpu-lock.md)（含脱离启动模板）。
 - 模型和推理等级的默认值在 `platform/agent-bridge/llm-collab.env`（Codex L1 打杂 gpt-6.2-sol medium）。单个任务要更高等级时
-  不改 env，在 `start_collaboration` 上传 `models` + `reasoningEffort`（如设计评审用 `models.codex: "gpt-6.2-astra"`、
+  不改 env，在 `start_collaboration` 上传 `models` + `reasoningEffort`（如高难设计用 Codex Astra：`models.codex: "gpt-6.3-astra"`、
   `reasoningEffort.codex: "xhigh"`），只作用于该任务及其续接；见 [bridge README](../platform/agent-bridge/README.md)。
 - 同一套角色规则也写在 [llm-collab](https://github.com/ain-soph/llm-collab) 的 MCP 策略里，每个 bridge 任务都会带上，
   所以 Codex 和 agy 即使不读 CLAUDE.md 也会收到。
@@ -69,7 +70,7 @@
 | `workspace` 可为任意目录（`BRIDGE_WORKSPACE_ROOT=/`）、`taskBranch` 私有 checkout | llm-collab；`llm-collab.json` 的 `workspaceRoot: "/"` |
 | `AGY_MODEL` 作为 Antigravity 默认路由 | llm-collab `src/server.mjs`；值在 `llm-collab.env` |
 | `ANTHROPIC_MODEL`、`CLAUDE_CODE_EFFORT_LEVEL`、`BRIDGE_CODEX_MODEL`、`BRIDGE_CODEX_REASONING_EFFORT` | fork（模型策略、`prepare-codex-home`）；llm-collab 原样传递环境；值在 `llm-collab.env` |
-| 配额、交接、投票（`team.mjs`）；投票/交接/状态四个本地工具 | llm-collab `src/team.mjs`（配额收集器从 fork 动态加载）；2026-11-30 起读数失败时沿用上次成功读数直到该窗口重置（`team_status` 的 `source: last-reading`），未知时标 `unknownReason` |
+| 配额、交接、投票（`team.mjs`）；投票/交接/状态四个本地工具 | llm-collab `src/team.mjs`（Claude/Codex 的配额收集器从 fork 动态加载，agy 的由 llm-collab 自带，2026-12-13 起读 `agy usage --json`）；2026-11-30 起读数失败时沿用上次成功读数直到该窗口重置（`team_status` 的 `source: last-reading`），未知时标 `unknownReason` |
 | `BRIDGE_LLM_COLLAB_CODEX`：Gatekeeper 卡住时改用 daemon 的 Codex 副本 | `codex-select`（`llm-collab.json` 的 `providers.codex`），每次启动时自动检测 |
 | provider 写死 `/opt/homebrew/bin/{claude,agy,codex}`；`PATH` 写死 | 启动器设固定 `PATH`（Homebrew、`~/.local/bin`、系统目录），provider 按名字查找 |
 | 私有 Node（`runtime/node`） | 启动器优先用它，否则用安装时的 node 或 Homebrew `node`（`Brewfile`） |
@@ -94,8 +95,8 @@ Mac mini（arm64，16 GB）上有一套独立的 llm-collab，三个 CLI 都在 
   - 账本分开：`platform/agent-bridge/state/` 是本机的，两台机器互相看不到对方的任务、交接和决议；
   - 没有 GPU 队列（gpu-lock、memguard）和本地 worker，所以用 `--no-worker`（不加也只报 `in place`，不建链接）；
   - `~/llm-serving` 只是 clone，不是线上，`workspace_status` 的 `health` 为 `null`（没有 `logs/health/STATUS`）；
-  - `team_status` 里 antigravity 一直是 `unknown`（llm-collab 没有 agy 的额度采集器，Studio 上也一样），不代表没登录；
-    要确认 agy 登录，可以跑不花额度的 `agy models`。
+  - `team_status` 里 antigravity 的额度来自 `agy usage --json`（2026-12-13 起，llm-collab `499269a`；Mac mini 要 pull 并重装后才有）；
+    读不到时是 `unknown`，不代表没登录。要确认 agy 登录，可以跑不花额度的 `agy models` 或 `agy usage`。
 - `~/.claude/CLAUDE.md`：受管块之后手工追加了一段“本机说明：Mac mini”，安装器不会改动它。内容是：上面规则里的
   gpu-lock、GPU 阶段等待、local-worker 在这里不适用，L1 杂活交给 Codex；`~/llm-serving` 只是 clone；账本独立；
   Mac mini 的服务（docker、SWAG 等）和 SWAG 配置改动仍要先问用户。

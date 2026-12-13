@@ -36,12 +36,12 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 
 ### 单个任务的推理等级 `reasoningEffort`（2026-12-04 起）
 
-上表 env 里的等级是所有任务的默认值；某个任务需要更高等级时（例如推理优化设计评审用 Codex gpt-6.2-astra xhigh），
+上表 env 里的等级是所有任务的默认值；某个任务需要更高等级时（例如高难设计让 Codex Astra `gpt-6.3-astra` xhigh 出方案、互审、投票），
 不改 env，在该任务上传：
 
 ```json
 { "agents": ["codex"], "mode": "review",
-  "models": { "codex": "gpt-6.2-astra" }, "reasoningEffort": { "codex": "xhigh" } }
+  "models": { "codex": "gpt-6.3-astra" }, "reasoningEffort": { "codex": "xhigh" } }
 ```
 
 - Codex：在 app-server 的 `thread/start` / `thread/resume` 上带 config 覆盖 `model_reasoning_effort`，覆盖
@@ -52,6 +52,10 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - 核对：`get_collaboration`（`detail: "full"`）的 `turns[].metadata.modelRouting.reasoningEffort` = `{ requested, effective }`；
   `effective` 是 Codex 为该 thread 报告的等级（Claude 为传入的 `--effort`）。codex-bridge 的 stderr 也打一行
   `Codex thread … started: model …, reasoning effort …`，进度里有 `Codex session started (model …, reasoning effort …)`。
+- Codex 两档（用户 2026-12-13）：默认 `gpt-6.2-sol` medium 是 L1 执行档，只跑给定的测试清单、收集原始结果；按上面方式选
+  `gpt-6.3-astra` xhigh 的任务是设计档，与 Claude、agy 一样独立出方案、互审、可共同设计测试清单、投票。llm-collab 的 Roles
+  策略（每个任务都带）写明这两档，Codex 只有在任务选了设计档模型时才按设计档规则做。核对模型可用：`~/.codex/models_cache.json`
+  和 `state/codex/models_cache.json` 里都有 `gpt-6.3-astra`（支持 xhigh）。
 - 代码在 fork local-agent-bridge `serving`（见 fork README 差异表）；llm-collab 原样转发，无改动。schema 由客户端的
   llm-collab MCP 进程启动时加载，部署后要在客户端重连 llm-collab（Claude Code：`/mcp` → llm-collab → Reconnect）才能看到并传这个字段；
   重连前传的值会被旧 schema 丢弃（按默认等级执行）。worker、codex-bridge、claude-bridge 每回合从磁盘加载，立即生效。
@@ -104,6 +108,14 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
   不传这两个字段时行为与以前完全一样。
 - 额度（llm-collab `team.mjs`）：读数失败时沿用上次成功读数（带各窗口重置时间，存于 `state/quota-<provider>.json`），窗口未重置前照旧参与
   3% 门槛；全部窗口已过重置时间或从未读成功才算未知，未知时照旧放行但 `team_status` 给 `unknownReason`、wrapper 日志打 `Quota unknown`。
+- agy 额度（2026-12-13 起，llm-collab `499269a`）：llm-collab 自己跑 `agy usage --json`（agy 1.5.30 已有，不开模型回合，约 1–2 s；
+  结果里有回合数或 conversation ID 就永久停用探测，同 Claude `/usage` 的保护）。输出按模型组给每周和 5 小时两个窗口
+  （`remaining_fraction`、ISO `reset_time`，未用过的窗口没有 reset_time，按窗口长度兜底）；委派的 agy 回合跑 Gemini
+  （`AGY_MODEL` 是 Neon + Hydrogen 的 Orchestrator），所以只算名字含 Gemini 的组，“Claude and GPT models” 组不参与。
+  读数存 `state/quota-antigravity.json`，与 Claude/Codex 同样沿用上次读数，`team_status` 不再是 `no quota collector`，
+  3% 门槛对 agy 生效：耗尽的窗口在重置前挡住 agy 回合（wrapper 打 `Quota handoff: antigravity …` 并以 1 退出，
+  不开回合；与 Claude/Codex 到 3% 时的处理相同），不再像 2026-12-07 那样开回合后才收到 429 `Individual quota reached … Resets in 2h6m18s`。
+  手动查看：`agy usage`（表格）或 `agy usage --json`。旧的 `state/agy-recent-success.json` 仍会写，但有采集器后不再使用。
 - `bridge watchdog`（`codex-turn-watchdog`）只观察 rollout、发通知，不停任何回合；看委派回合时把 `CODEX_HOME` 指向 `state/codex`。
 
 ## 安装、检查、回滚
@@ -122,6 +134,9 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - 注册：Claude Code（user scope）、Codex（`$CODEX_HOME` 或 `~/.codex`）、Antigravity（`~/.gemini/config/mcp_config.json`），
   都通过各自的 CLI 写入，已指向 `<bridge>/mcp` 时不动。委派 Codex 的 `state/codex/config.toml` 由 Bridge 每次按白名单重写，
   不能也不应该在那里注册（否则委派回合会递归调用 llm-collab）。在委派会话里运行安装器时，继承来的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 若指向 bridge 目录内部会被忽略，改用 `<home>` 下的默认位置。`--no-register` 跳过注册，`--no-bridge` 跳过整个 bridge。
+- 回滚 2026-12-13 Codex Astra 角色 + agy 额度采集（llm-collab `b23e669`、`499269a`）：`pins.json` 的 llm-collab 恢复为
+  `ca9df3fbc11352fb8683aadba0609d6808dcb569`（备份 `.backup/platform/agent-bridge/pins.json.20261213-astra-agy-quota`），再跑安装器并重连
+  客户端的 llm-collab。`global-CLAUDE.md`、`docs/multi-agent.md` 用 git 退回对应 commit 后重跑安装器。
 - 回滚 2026-12-04 单任务推理等级（local-agent-bridge `e5d6013`）：`pins.json` 的 local-agent-bridge 恢复为
   `e392e636c54e3768ff8411427ed48a7eb0f1ecad`（备份 `.backup/platform/agent-bridge/pins.json.20261204-effort`），再跑安装器并重连客户端的
   llm-collab。旧版本忽略任务里存的 `reasoningEffort`（回到 env 默认）。
