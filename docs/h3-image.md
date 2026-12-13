@@ -66,5 +66,5 @@ hf download MiniMaxAI/MiniMax-H3-Image-PE --revision 35603d4b63949afa12cb098227f
 扩写模型约占 20–24 GB wired（容量 30000），和常驻 Qwen4（51000）加出图入口（10000）放不下（91000 > 池 82032），路由器卸下聊天模型；
 `-pe` 出图入口 `evict_cost` 101（2026-12-13 起，高于 Qwen4 的 100），保证让位的是聊天模型而不是正在等扩写结果的出图进程。
 原来的 1 是按 Flash-Next（69500）定的：那时只卸出图入口腾不够地方；换成 Qwen4 后只卸出图入口（cost 1）就够了，扩写会和出图请求互相等待。
-普通入口 `minimax-h3-image` 的 `evict_cost` 是 0，所以它拒绝 `prompt_enhance=official`。`mlx_vlm.server` 在权重加载完之前 `/health` 就返回 200，加载中的请求得到 503
+普通入口 `minimax-h3-image` 的 `evict_cost` 是 39（12-13 前为 0；低于 Qwen4，等 `llm` 改写时不会为 Qwen4 让位，见 docs/models.md 第 1 节），扩写器要地方时卸的仍是它自己，所以它拒绝 `prompt_enhance=official`。`mlx_vlm.server` 在权重加载完之前 `/health` 就返回 200，加载中的请求得到 503
 `model_loading`，服务端按 `Retry-After` 等待（最多 600 s）。

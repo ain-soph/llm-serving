@@ -64,7 +64,9 @@ models:
     cmd: ${env.LLM_SERVING}/bin/archive-restore --port ${PORT} --model minimax-h3-image --model minimax-h3-image-pe -- ${h3-image-cmd} --model-id minimax-h3-image
     capacities:
       gpu: 10000            # wired peak 2-6 GB (1024²-4096²); 2160p beside Flash-Next + 116k prompt: compressor 9.5 GB, no swap
-    evict_cost: 0
+    # 39 (2026-12-13, was 0): prompt_enhance=llm calls qwen4-35b-a3b mid-request, so the router must not unload this
+    # entry to load Qwen4 (same rule as the Qwen-Image entries, conf.d/qwen-image.yaml; tests/test_lsw_eviction.py)
+    evict_cost: 39
 
 hooks:
   on_startup:

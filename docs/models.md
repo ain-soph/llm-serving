@@ -21,8 +21,17 @@
 
 - 每个入口声明 `capacities.gpu`（实测 wired 峰值 + 余量）。新请求的模型放不下时，llama-swap 卸下“损失最小”的一组模型
   （`evict_cost` 之和最小）再加载；卸载前等在途请求结束。
-- `evict_cost`：`qwen4-35b-a3b` 100、Flash-Next 与 Flash-Next Uncensored 50（12-04 前 Flash-Next 为 100）、`hy4-flash`／ASR／TTS／人声分离／`fish-drama-3`／PE 扩写器 10、其余 0（图片 `minimax-h3-image-pe` 为 101：高于 Qwen4，扩写器要地方时卸的是聊天模型，不是等扩写结果的出图入口；12-13 前为 1）。
-  所以位置不够时先卸图片、嵌入、重排、决策，聊天模型最后才卸。
+- `evict_cost`：`qwen4-35b-a3b` 100、Flash-Next 与 Flash-Next Uncensored 50（12-04 前 Flash-Next 为 100）、`hy4-flash`／ASR／TTS／人声分离／`fish-drama-3`／PE 扩写器 10、
+  会调用聊天模型的出图入口（Qwen-Image 三个、`minimax-h3-image`）39、其余 0（图片 `minimax-h3-image-pe` 为 101：高于 Qwen4，扩写器要地方时卸的是聊天模型，不是等扩写结果的出图入口；12-13 前为 1）。
+  所以位置不够时先卸嵌入、重排、决策和其余图片，再卸 ASR／TTS 等，然后是会调用聊天模型的出图入口，聊天模型最后才卸。
+- **出图入口等聊天模型时不会被卸（2026-12-13）**：`prompt_enhance=llm`（`qwen-image-2.1-turbo-pe` 默认如此）的请求在途时要调用
+  `qwen4-35b-a3b`。Qwen4 不在、出图入口旁边又有扩写器、moss、ace-music + audio-analysis 之类时，cost 0 的出图入口自己就是最便宜的卸载集合，
+  于是出图请求等 Qwen4、Qwen4 等出图请求结束，直到改写的 600 s 超时。39 的取法：大于 30（cost 10 的入口每个至少 4000 MB，腾出 11000 最多卸 3 个）
+  所以总有不含它的更便宜的集合；小于 50，所以单个空闲的出图入口仍先于聊天模型被卸；2 × 39 + 2 × 10 = 98 < 100（Qwen4 旁边放两个出图入口后最多再放
+  两个 cost 10 的入口），所以它们一起仍先于 Qwen4 被卸；不是 10 的倍数，不会和只含 cost 10 入口的集合打平。路由模型（逐行移植 llama-swap v273
+  `capacity.go`）和穷举检查见 `tests/test_lsw_eviction.py`（`LSW_EXHAUSTIVE=1` 穷举所有能放下的组合）。仍未解决（evict_cost 分不出在等的和空闲的同价入口）：
+  同时加载两个以上这类出图入口、Qwen4 旁边只能留一个时可能卸到正在等的那个；gpu-lock 占位模型（1000000）挡路时也一样。代价：两个空闲出图入口（78）
+  贵过 Flash-Next／Qwen4 Uncensored（50），这时先卸后者；`hy4-flash`（10）也先于单个空闲出图入口被卸。
 - **独占入口**（`minimax-h3-video`、`fish-drama-3`）预约等于整个池：加载时卸下所有其他入口（常驻嵌入除外）。
 - `ttl`：空闲多久后自动卸下。`qwen4-35b-a3b` 与常驻嵌入不卸；Flash-Next 600 s；嵌入／重排／决策 1800 s；多数其他入口 600 s；PE 扩写器 300 s；视频 120 s。
   会挤掉常驻模型的入口（Flash-Next 两个、`hy4-flash`、`mammoth-1`、`fish-drama-3`、`minimax-h3-image-pe`）都用 600 s 或更短，空出来后常驻模型在下一次请求时重载。

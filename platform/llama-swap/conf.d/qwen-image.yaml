@@ -55,7 +55,11 @@ models:
     ttl: 600
     capacities: &qwen-image-cap
       gpu: 11000
-    evict_cost: 0
+    # 39 (2026-12-13, was 0): prompt_enhance=llm calls qwen4-35b-a3b mid-request; at 0 the router could unload this
+    # entry to load Qwen4 while its request waited for Qwen4 (600 s stall). 39 > 30 (the most cost-10 entries can cost
+    # to free 11000), < 50 (an idle image entry goes before a chat model) and 2 x 39 + 2 x 10 < 100 (two idle image
+    # entries + what fits beside them still go before Qwen4). docs/models.md section 1, tests/test_lsw_eviction.py
+    evict_cost: 39
 
   "qwen-image-2.1-turbo-pe":
     name: "Qwen Image 2.1 Turbo + prompt enhance"
@@ -76,7 +80,7 @@ models:
     checkEndpoint: /health
     ttl: 600
     capacities: *qwen-image-cap
-    evict_cost: 0
+    evict_cost: 39           # calls Qwen4 for prompt_enhance=llm: see qwen-image-2.1-turbo
 
   "qwen-image-2.1":
     name: "Qwen Image 2.1"
@@ -96,4 +100,4 @@ models:
     checkEndpoint: /health
     ttl: 600
     capacities: *qwen-image-cap
-    evict_cost: 0
+    evict_cost: 39           # calls Qwen4 for prompt_enhance=llm: see qwen-image-2.1-turbo
