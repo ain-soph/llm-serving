@@ -269,7 +269,7 @@ H1/H2 是加了“临时文件用 `$TMPDIR`”提示后的任务 2 codex 复测�
 当时的结论：两种 harness 6 次全部完成、0 格式错误、0 外网；默认 claude（请求更少、0 工具错误、权限可细分）。
 A2 codex 的 2 个工具错误是 zsh here-document 写 `/tmp/zsh*` 被沙箱拒绝，已用 `TMPPREFIX` 修好。
 
-离线策略测试（`accept/policy_test.sh`，2026-12-13，42/42 通过；第 6 节为 `gpu-share` 的 8 项）：未知模型 / `--variant` /
+离线策略测试（`accept/policy_test.sh`，2026-12-13，43/43 通过；第 6 节为 `gpu-share` 的 8 项；另有一项检查 run 退出时调用方的 stdout 管道随之关闭）：未知模型 / `--variant` /
 `--cwd ~/llm-serving` → exit 2；两种 harness 写 cwd 外被沙箱拒绝、读 `.api_key` 被拒、事件里没有真 key、Python `urllib`
 外联被拒绝代理 403 并记录、直连上游（绕过 API 代理）被内核拒绝、上游收到的是真 key 和固定的模型 ID；Claude 的
 `git push`、`curl`、cwd 外 Write 被拒；Codex 的 `git push` 被 execpolicy 禁止（本地 bare 远端未收到提交）；30 s 硬超时

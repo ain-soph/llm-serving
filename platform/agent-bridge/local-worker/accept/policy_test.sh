@@ -103,6 +103,12 @@ check "resident model: --uses-resident, no placeholder" eval 'grep -q "uses_resi
 wait $lp
 check "resident model: share released, model not unloaded" eval '[[ -z $(print $LOCKS/holders/*(N)) ]] && ! grep -q "/api/models/unload" $FAKE_LOG'
 check "summary: model and share" test "$(jq_ $base/lock-res.json 'd["model"], d["gpu_share"]["mb"], d["gpu_share"]["kind"].split()[0]')" = "('qwen4-35b-a3b', 1, 'uses-resident')"
+# the caller's stdout pipe closes when run exits: no helper (the 600 s heartbeat sleep) may inherit it (the Bridge adapter
+# waits for EOF; a stray sleep held it for 600 s on 2026-12-13)
+start_fake '{"steps": [{"text": "done"}]}'
+repo=$(newrepo lock-pipe); t0=$SECONDS
+locked --harness claude --cwd $repo --timeout 120s --label policy-pipe -- "policy test" 2>/dev/null | cat > $base/lock-pipe.json
+check "stdout pipe closes with run (EOF after $(( SECONDS - t0 )) s, under 60 s; no stray heartbeat sleep)" eval '(( SECONDS - t0 < 60 )) && [[ -s $base/lock-pipe.json ]]'
 
 locked_bg --model hy4-flash --harness claude --cwd $repo --timeout 120s --label policy-lock -- "policy test" > $base/lock-hy4.json 2>/dev/null
 for i in {1..40}; do [[ -n $(print $LOCKS/holders/local_worker_*(N)) ]] && break; sleep 0.25; done

@@ -123,7 +123,8 @@ cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   [[ -n $job_pid ]] && kill -0 $job_pid 2>/dev/null && { kill -TERM -- -$job_pid 2>/dev/null; sleep 3; kill -KILL -- -$job_pid 2>/dev/null; }
-  [[ -n $hb_pid ]] && { kill $hb_pid 2>/dev/null; pkill -P $hb_pid 2>/dev/null; }
+  # children first: once the subshell is gone its sleep is reparented and pkill -P no longer finds it
+  [[ -n $hb_pid ]] && { pkill -P $hb_pid 2>/dev/null; kill $hb_pid 2>/dev/null; }
   [[ -n $proxy_pid ]] && kill $proxy_pid 2>/dev/null
   [[ -n $api_pid ]] && kill $api_pid 2>/dev/null
   # the gpu-share broker: its running job (if any) is stopped by gpu-lock run when the broker's request ends
@@ -212,7 +213,8 @@ else
   t_lock=$(date +%s)
   share_desc="$share_kind $LOCK_NAME"
   log "gpu share $LOCK_NAME ($LOCK_MB MB, $share_kind) acquired after $(( t_lock - t_start )) s"
-  ( while sleep 600; do $GPU_LOCK heartbeat $LOCK_NAME >/dev/null 2>&1; done ) &
+  # no inherited stdout/stderr: a stray sleep must never hold the caller's pipe open (the Bridge adapter waited 600 s)
+  ( while sleep 600; do $GPU_LOCK heartbeat $LOCK_NAME >/dev/null 2>&1; done ) </dev/null >/dev/null 2>&1 &
   hb_pid=$!
 fi
 share_mb=$( [[ -n $under_lock ]] && echo 0 || echo $LOCK_MB )

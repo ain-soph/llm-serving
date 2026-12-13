@@ -144,7 +144,7 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
   不是 0 就永久停用探测）。Claude Code 2.1.346 起行内多了字段（`11% used · day 1 of 7 · resets Dec 19 at 2pm (…)`），
   没有 5 小时窗口时不打印 `Current session` 行；旧解析要求 `used · resets` 相邻，约 2026-12-05 起一直读不到窗口。
   2026-12-13 起（local-agent-bridge `f961b99`）按 `·` 分字段解析，只认 `Current session` 和 `Current week (all models)`；
-  `Current week (Fable)` 等按模型的周窗口另存为 `modelWindows`，只对该模型的回合参与门槛（`8a80ef5` 起，见上节）。手动查看：同一条命令，看 JSON 的 `result`。
+  `Current week (Fable)` 等按模型的周窗口另存为 `modelWindows`，只对该模型的回合参与门槛（local-agent-bridge `8a80ef5` 起，见上节）。手动查看：同一条命令，看 JSON 的 `result`。
 - agy 额度（2026-12-13 起，llm-collab `499269a`）：llm-collab 自己跑 `agy usage --json`（agy 1.5.30 已有，不开模型回合，约 1–2 s；
   结果里有回合数或 conversation ID 就永久停用探测，同 Claude `/usage` 的保护）。输出按模型组给每周和 5 小时两个窗口
   （`remaining_fraction`、ISO `reset_time`，未用过的窗口没有 reset_time，按窗口长度兜底）；委派的 agy 回合跑 Gemini
@@ -171,7 +171,7 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - 注册：Claude Code（user scope）、Codex（`$CODEX_HOME` 或 `~/.codex`）、Antigravity（`~/.gemini/config/mcp_config.json`），
   都通过各自的 CLI 写入，已指向 `<bridge>/mcp` 时不动。委派 Codex 的 `state/codex/config.toml` 由 Bridge 每次按白名单重写，
   不能也不应该在那里注册（否则委派回合会递归调用 llm-collab）。在委派会话里运行安装器时，继承来的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 若指向 bridge 目录内部会被忽略，改用 `<home>` 下的默认位置。`--no-register` 跳过注册，`--no-bridge` 跳过整个 bridge。
-- 回滚 2026-12-13 本地 worker provider + Sonnet 备用 + Fable 平等 + Codex 只做 L3（llm-collab `b3700ea`、local-agent-bridge `8a80ef5`）：
+- 回滚 2026-12-13 本地 worker provider + Sonnet 备用 + Fable 平等 + Codex 只做 L3（llm-collab `b3700ea`、local-agent-bridge `8a80ef5` + `2ff4a8d`）：
   `pins.json` 恢复为 llm-collab `499269ac959042408d0bad8d450f7f2e28db9428`、local-agent-bridge `f961b99d6e0595e50482d5e460876a81be9538b3`，
   `llm-collab.env`、`llm-collab.json` 用备份 `.backup/platform/agent-bridge/{pins.json,llm-collab.env,llm-collab.json}.20261213-local-provider`
   恢复（或 git 退回对应 commit），再跑安装器并重连客户端的 llm-collab。`global-CLAUDE.md`、`docs/multi-agent.md` 用 git 退回后重跑安装器。
