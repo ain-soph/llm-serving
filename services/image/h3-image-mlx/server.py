@@ -11,14 +11,16 @@ Requests block until the image is done, so llama-swap counts them as in flight a
 the model out mid-generation. Generations run one at a time; concurrent requests queue on a lock.
 Images are always returned as b64_json. Extension fields: "seed" in requests and in each data item.
 
-Prompt expansion (2026-11-17), request field "prompt_enhance" (default --default-enhance):
+Prompt expansion (2026-11-17), request field "prompt_enhance" (default --default-enhance; "official" only where it is
+the default, i.e. minimax-h3-image-pe, since 2026-12-13: see request_enhance):
   off       the prompt as given
   official  MiniMax-H3-Image-PE (llama-swap model H3_PE_MODEL, mlx_vlm.server over the official NVFP4 weights) with the
             released T2I / edit task prompts and request parameters
-  llm       the same released prompts sent to the chat model (H3_PE_LLM_MODEL, Flash-Next)
+  llm       the same released prompts sent to the chat model (H3_PE_LLM_MODEL, default the resident qwen4-35b-a3b)
 The expansion returns an English caption and an aspect ratio; with size "auto" the ratio picks the canvas (at the
 area of a default image, or of the first reference for edits). Each data item then carries "revised_prompt".
-The official PE model does not fit next to Flash-Next: calling it makes llama-swap unload the chat model.
+The official PE model does not fit next to the resident chat model and the image entry: calling it makes llama-swap
+unload the chat model (the -pe image entry has the higher evict_cost, so it stays loaded while it waits).
 
 Generation area (2026-11-17): MiniMax recommends 4-20 MP (about 16 MP best) and its own service renders requests below
 min_generation_area (default 2048²) on a larger canvas of the same shape, then resizes back. H3_MIN_GENERATION_AREA
@@ -72,7 +74,8 @@ PE_DIR = Path(os.environ.get("H3_PE_DIR") or Path.home() / "models/minimax-h3-im
 PE_URL = os.environ.get("H3_PE_URL") or "http://127.0.0.1:8080/v1/chat/completions"
 PE_MODEL = os.environ.get("H3_PE_MODEL") or "minimax-h3-image-pe-expander"
 PE_EFFORT = os.environ.get("H3_PE_EFFORT") or "xhigh"     # the chat template accepts xhigh, medium, low
-PE_LLM_MODEL = os.environ.get("H3_PE_LLM_MODEL") or "qwen3.8-flash-next"
+# mode "llm": the resident chat model (qwen4-35b-a3b since 2026-12-04; Flash-Next before, archived 2026-12-13)
+PE_LLM_MODEL = os.environ.get("H3_PE_LLM_MODEL") or "qwen4-35b-a3b"
 API_KEY_FILE = Path(os.environ.get("H3_API_KEY_FILE") or Path(__file__).resolve().parents[3] / "platform/llama-swap/.api_key")
 ENHANCE_MODES = ("off", "official", "llm")
 PE_ATTEMPTS = 3
@@ -295,6 +298,18 @@ def parse_int(value, name, default, lo, hi):
     return v
 
 
+def request_enhance(value, default):
+    """The request's prompt_enhance, else the entry's --default-enhance. "official" only on the entry whose default it
+    is (minimax-h3-image-pe, evict_cost 101; 2026-12-13): the expander (30000) does not fit beside the resident chat
+    model (51000) and an image entry (10000), and the plain entry (evict_cost 0) would be the cheapest to unload, but
+    llama-swap waits for its in-flight request, which waits for the expansion: a deadlock instead of an image."""
+    enhance = value or default
+    if enhance == "official" and default != "official":
+        raise BadRequest("prompt_enhance=official needs model minimax-h3-image-pe (this entry would be unloaded to "
+                         "make room for the expansion model while it waits for it)")
+    return enhance
+
+
 def run_generation(models, prompt, size, n, seed, output_format, references=(), enhance="off", min_area=None):
     if not isinstance(prompt, str) or not prompt.strip():
         raise BadRequest("prompt is required")
@@ -398,7 +413,7 @@ class Handler(BaseHTTPRequestHandler):
         return run_generation(self.server.models, req.get("prompt"), parse_size(req.get("size")),
                               parse_int(req.get("n"), "n", 1, 1, MAX_N),
                               parse_int(req.get("seed"), "seed", None, 0, 2**31 - 1),
-                              output_spec(req), enhance=req.get("prompt_enhance") or self.server.enhance,
+                              output_spec(req), enhance=request_enhance(req.get("prompt_enhance"), self.server.enhance),
                               min_area=parse_int(req.get("min_generation_area"), "min_generation_area", None, 0,
                                                  MAX_AREA))
 
@@ -437,7 +452,7 @@ class Handler(BaseHTTPRequestHandler):
                                   parse_int(fields.get("n"), "n", 1, 1, MAX_N),
                                   parse_int(fields.get("seed"), "seed", None, 0, 2**31 - 1),
                                   output_spec(fields), refs,
-                                  enhance=fields.get("prompt_enhance") or self.server.enhance,
+                                  enhance=request_enhance(fields.get("prompt_enhance"), self.server.enhance),
                                   min_area=parse_int(fields.get("min_generation_area"), "min_generation_area", None,
                                                      0, MAX_AREA))
 

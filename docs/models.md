@@ -21,7 +21,7 @@
 
 - 每个入口声明 `capacities.gpu`（实测 wired 峰值 + 余量）。新请求的模型放不下时，llama-swap 卸下“损失最小”的一组模型
   （`evict_cost` 之和最小）再加载；卸载前等在途请求结束。
-- `evict_cost`：`qwen4-35b-a3b` 100、Flash-Next 与 Flash-Next Uncensored 50（12-04 前 Flash-Next 为 100）、`hy4-flash`／ASR／TTS／人声分离／`fish-drama-3`／PE 扩写器 10、其余 0（图片 `-pe` 为 1）。
+- `evict_cost`：`qwen4-35b-a3b` 100、Flash-Next 与 Flash-Next Uncensored 50（12-04 前 Flash-Next 为 100）、`hy4-flash`／ASR／TTS／人声分离／`fish-drama-3`／PE 扩写器 10、其余 0（图片 `minimax-h3-image-pe` 为 101：高于 Qwen4，扩写器要地方时卸的是聊天模型，不是等扩写结果的出图入口；12-13 前为 1）。
   所以位置不够时先卸图片、嵌入、重排、决策，聊天模型最后才卸。
 - **独占入口**（`minimax-h3-video`、`fish-drama-3`）预约等于整个池：加载时卸下所有其他入口（常驻嵌入除外）。
 - `ttl`：空闲多久后自动卸下。`qwen4-35b-a3b` 与常驻嵌入不卸；Flash-Next 600 s；嵌入／重排／决策 1800 s；多数其他入口 600 s；PE 扩写器 300 s；视频 120 s。
@@ -64,7 +64,7 @@
 | `qwen3-tts`／`-clone`／`-design` | 语音合成 | mlx-audio fork | W8A16（group 32），BF16 激活；解码器 FP32（TF32 关） | 6,500／7,000／6,500 | +3,554／+4,876／+3,853 MiB（8 位，16 句） | 按需 | 是 |
 | `fish-drama-3` | 语音合成（多说话人、语气） | mlx-audio | 路由专家 8 位，其余 BF16；DAC 参考编码 FP32（TF32 关，20 s 分块） | 整个池 | +41,340 MiB | **独占** | **否** |
 | `minimax-h3-image` | 图片生成／编辑，单边 ≤ 4096 | h3-image-mlx fork | DiT 与文本编码器 INT8 ConvRot（W8A8），VAE FP16 | 10,000 | 约 2–6 GB（1024²–4096²），超长序列切片后 ≤ 8.3 GB | 按需 | 是 |
-| `minimax-h3-image-pe` | 同上 + 官方提示词扩写 | 同上 | 同上 | 10,000 | 同上 | 按需 | 出图时是；扩写时**否** |
+| `minimax-h3-image-pe` | 同上 + 官方提示词扩写（`evict_cost` 101） | 同上 | 同上 | 10,000 | 同上 | 按需 | 出图时是；扩写时**否**（卸下聊天模型） |
 | `minimax-h3-image-pe-expander` | 上一项内部用的扩写模型 | mlx-vlm | NVFP4（约 4.5 bit），BF16 KV | 30,000 | +23.2 GB（单路）／+28.5 GB（8 路） | 按需 | **否** |
 | `qwen-image-2.1-turbo`／`-turbo-pe`／`qwen-image-2.1` | 图片生成／编辑，LoRA、ControlNet | mflux fork | DiT W8A8，文本编码器 W8A16，VAE FP32；ControlNet 分支 W8A8 | 11,000 | 6.7–9.0 GB；带 `control_image` 最高 +9,617 MiB | 按需 | 是 |
 | `z-image-turbo` | 文生图 | mflux fork | DiT W8A8（注意力＋前馈），文本编码器／VAE BF16 | 11,000 | 8.0–8.8 GiB | 按需 | 是 |

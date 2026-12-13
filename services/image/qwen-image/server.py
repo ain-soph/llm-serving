@@ -291,7 +291,9 @@ DEFAULT_ENHANCE = os.environ.get("QWEN_IMAGE_DEFAULT_ENHANCE", "off")
 # llm: the chat model rewrites the prompt with the official Qwen-Image-2.1 prompt-rewrite system prompts
 # (QwenLM/Qwen-Image-2.1 prompt_rewrite/prompts, copied to ./prompt_rewrite).
 LLM_URL = os.environ.get("QWEN_IMAGE_LLM_URL", "http://127.0.0.1:8080/v1/chat/completions")
-LLM_MODEL = os.environ.get("QWEN_IMAGE_LLM_MODEL", "qwen3.8-flash-next")
+# The resident chat model (qwen4-35b-a3b since 2026-12-04; was qwen3.8-flash-next, whose weights are archived since
+# 2026-12-13: a rewrite then restored them and unloaded the resident model). Qwen4 stays loaded beside this entry.
+LLM_MODEL = os.environ.get("QWEN_IMAGE_LLM_MODEL") or "qwen4-35b-a3b"
 LLM_KEY_FILE = Path(os.environ.get("QWEN_IMAGE_LLM_KEY_FILE") or Path(__file__).resolve().parents[3] / "platform/llama-swap/.api_key")
 # Not redistributed here (no license stated upstream): docs/qwen-image.md shows where to download them.
 SYSTEM_PROMPTS = Path(os.environ.get("QWEN_IMAGE_SYSTEM_PROMPTS") or Path(__file__).resolve().parent / "prompt_rewrite/prompts")
@@ -340,7 +342,7 @@ def llm_rewrite(prompt, references=()):
         small.save(buf, format="JPEG", quality=90)
         content.append({"type": "image_url",
                         "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}})
-    # 8192 (was 4096, 2026-11-18): Flash-Next thinks before the JSON; on the Qwen-Image-Bench s23 prompts the rewrites
+    # 8192 (was 4096, 2026-11-18): the chat model thinks before the JSON (measured with Flash-Next); on the Qwen-Image-Bench s23 prompts the rewrites
     # took 2068-3810 tokens (median 3631), so 4096 left almost no margin and a longer one would fail with a 400
     body = json.dumps({"model": LLM_MODEL, "temperature": 0.7, "max_tokens": 8192,
                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]})

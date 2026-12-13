@@ -12,17 +12,25 @@
 # revision 35603d4b, 17.9 GB, MiniMax-H3-Image Community License) on mlx_vlm.server 0.8.0 (W4A16, BF16 KV; S1
 # 2026-11-18: 46.8 tok/s decode, prefix cache hit 0.13-0.19 s prefill). Capacity 30000 = wired peak +28.5 GB at 8
 # concurrent requests with the prefix cache (+23.2 GB single) + margin; --max-num-seqs 8 keeps it there.
-# It does not fit next to Flash-Next (69500): an expansion unloads the chat model, which reloads on its next request.
-# The -pe image entry gets evict_cost 1: room for the expander then costs least as {Flash-Next} (100) and never
-# {Flash-Next + the image entry} (101), so the image entry whose request waits on the expansion stays loaded. Above
-# Flash-Next (tried 150 on 2026-11-23) it made other loads evict Flash-Next instead, and qwen-image-2.1-turbo-pe, which
-# waits on Flash-Next, then deadlocked for 600 s.
+# Residency (re-derived 2026-12-13 for the resident qwen4-35b-a3b, 51000, evict_cost 100; pool 82032): the expander does
+# not fit beside Qwen4 + this image entry (51000 + 10000 + 30000 = 91000). The router unloads the set with the least
+# summed evict_cost (then the fewest models, then by id) and waits for its in-flight requests, so the image entry, whose
+# request is waiting on the expansion, must cost more than the chat model: evict_cost 101 makes room for the expander
+# cost least as {qwen4-35b-a3b} (100) or {a Flash-Next / uncensored entry} (50), never a set containing this entry.
+# With the old evict_cost 1 (set for Flash-Next, 69500, when freeing this entry alone was not enough) the cheapest set
+# became {minimax-h3-image-pe} (21032 free + 10000 >= 30000): the expansion waited for the image request, which waited
+# for the expansion. Side effect of 101: while this entry idles (ttl 600) next to Qwen4, another load that needs room
+# unloads Qwen4 rather than this entry; Qwen4 + this entry + any Qwen-Image entry (72000) still fit, so the 2026-11-23
+# deadlock of the cost-150 trial (qwen-image-2.1-turbo-pe waiting on an evicted Flash-Next) cannot recur: Qwen4 fits
+# beside every image entry set that it is evicted for. Checked by tests/test_image_prompt_enhance.py (router model).
 # Expander evict_cost 10: a returning chat model unloads it first.
-# Own stage-cache dirs (no two processes writing one cache). Weights not archived (no ~/models/*.archive manifest).
+# Own stage-cache dirs (no two processes writing one cache). Weights: local copies (restored 2026-12-13; H3 stays local,
+# user rule); archive copies on the mini SSD (manifests ~/models/minimax-h3-image{,-pe}.archive, 12-02 / 12-03), which
+# bin/archive-restore copies back (17.9 GB + 46 GB) only when a local copy is missing or incomplete.
 models:
   "minimax-h3-image-pe-expander":
     name: "MiniMax H3 Image PE (prompt expansion model)"
-    description: "Official prompt expansion for MiniMax H3 Image (used by minimax-h3-image-pe); unloads Flash-Next"
+    description: "Official prompt expansion for MiniMax H3 Image (used by minimax-h3-image-pe); unloads the chat model"
     ttl: 300
     checkEndpoint: /health
     useModelName: "${env.LLM_MODELS}/minimax-h3-image-pe"   # mlx_vlm.server serves the model under its path
@@ -59,4 +67,4 @@ models:
       --default-enhance official
     capacities:
       gpu: 10000
-    evict_cost: 1
+    evict_cost: 101        # above qwen4-35b-a3b (100): see the header; was 1 while Flash-Next was resident

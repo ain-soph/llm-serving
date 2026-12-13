@@ -22,7 +22,7 @@ Qwen-Image-2.1，提供 OpenAI 兼容的 `/v1/images/generations` 和 `/v1/image
 
 提示词增强（默认关）：
 - `prompt_enhance: mflux`：文本编码器自己逐 token 改写提示词（权重逐层流式）。
-- `prompt_enhance: llm`：请聊天模型（默认 `qwen3.8-flash-next`，经本机 :8080）用 Qwen 官方改写系统提示词改写；编辑时附参考图。
+- `prompt_enhance: llm`：请聊天模型（默认常驻的 `qwen4-35b-a3b`，经本机 :8080；2026-12-13 前是 `qwen3.8-flash-next`，其权重已归档，改写一次就要从 mini 拷回并换下常驻模型）用 Qwen 官方改写系统提示词改写；编辑时附参考图。
   需要先下载官方系统提示词（上游未写许可证，所以本仓库不附带）：
 
   ```sh

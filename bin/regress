@@ -374,10 +374,11 @@ def cases():
                     quick=False, order=1))
     out.append(case("smoke-qwen-image-2.1-turbo-pe", "smoke", "qwen-image-2.1-turbo-pe", img, order=1,
                     path="/v1/images/generations", expect="revised_prompt",
-                    needs=["qwen3.8-flash-next"]))   # the prompt is rewritten by the chat model
+                    needs=["qwen4-35b-a3b"]))   # rewritten by the resident chat model (Flash-Next before 12-13)
     out.append(case("image-minimax-h3-image", "image", "minimax-h3-image", img, order=1))
     # official PE (2026-11-23): the expansion samples (T 1.0), so only success, revised_prompt and the size are checked;
-    # it unloads Flash-Next (order 3: after the cases that run beside it)
+    # the expander unloads the resident chat model, not this entry (evict_cost 101, 2026-12-13; order 3: after the cases
+    # that run beside it)
     out.append(case("smoke-minimax-h3-image-pe", "smoke", "minimax-h3-image-pe", img, order=3,
                     path="/v1/images/generations", expect="revised_prompt", image_size=(512, 512)))
     out.append(case("image-z-image-turbo", "image", "z-image-turbo", img, order=1))
