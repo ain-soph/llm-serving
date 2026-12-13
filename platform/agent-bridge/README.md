@@ -171,7 +171,7 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - 注册：Claude Code（user scope）、Codex（`$CODEX_HOME` 或 `~/.codex`）、Antigravity（`~/.gemini/config/mcp_config.json`），
   都通过各自的 CLI 写入，已指向 `<bridge>/mcp` 时不动。委派 Codex 的 `state/codex/config.toml` 由 Bridge 每次按白名单重写，
   不能也不应该在那里注册（否则委派回合会递归调用 llm-collab）。在委派会话里运行安装器时，继承来的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 若指向 bridge 目录内部会被忽略，改用 `<home>` 下的默认位置。`--no-register` 跳过注册，`--no-bridge` 跳过整个 bridge。
-- 回滚 2026-12-13 本地 worker provider + Sonnet 备用 + Fable 平等 + Codex 只做 L3（llm-collab `b3700ea`、local-agent-bridge `8a80ef5` + `2ff4a8d`）：
+- 回滚 2026-12-13 本地 worker provider + Sonnet 备用 + Fable 平等 + Codex 只做 L3（llm-collab `b3700ea` + `0569763`、local-agent-bridge `8a80ef5` + `2ff4a8d`）：
   `pins.json` 恢复为 llm-collab `499269ac959042408d0bad8d450f7f2e28db9428`、local-agent-bridge `f961b99d6e0595e50482d5e460876a81be9538b3`，
   `llm-collab.env`、`llm-collab.json` 用备份 `.backup/platform/agent-bridge/{pins.json,llm-collab.env,llm-collab.json}.20261213-local-provider`
   恢复（或 git 退回对应 commit），再跑安装器并重连客户端的 llm-collab。`global-CLAUDE.md`、`docs/multi-agent.md` 用 git 退回后重跑安装器。
