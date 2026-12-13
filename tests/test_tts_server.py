@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -459,7 +461,7 @@ class RefinerTests(unittest.TestCase):
             n = len(fake.calls)
             text, info = r.refine("先这样，然后那样。")
             self.assertEqual((text, info["method"], info["fallback"], len(fake.calls)),
-                             ("先这样，然后那样。", "rules", "llm not loaded", n))
+                             ("先这样，然后那样。", "rules", "llm not loaded (chat)", n))
         finally:
             fake.close()
 
@@ -626,6 +628,149 @@ class BreathTests(unittest.TestCase):
         on = s.Refiner(dict(cfg["refiner"], breath=True), cfg)                 # config default on, request off
         self.assertEqual(on.refine(f"{ten}，{ten}，好", "rules")[1]["breaths_added"], 1)
         self.assertNotIn("breaths_added", on.refine(f"{ten}，{ten}，好", "rules", False)[1])
+
+
+class RefinerModelSelectionTests(unittest.TestCase):
+    """2026-12-13: refiner.model named an on-demand chat model that was later archived, so refine_method=llm quietly
+    answered with the rules. The refiner calls only the model voice.json names, and only while llama-swap lists it
+    ready (it never asks for a load); the fallback reason names the model so a stale config is visible."""
+    RESIDENT, OTHER = "qwen4-35b-a3b", "qwen3.8-flash-next"
+
+    def setUp(self):
+        self.server = load_server()
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.key = Path(self.dir.name) / "key"
+        self.key.write_text("k\n")
+
+    def voice(self, url, model=RESIDENT, **extra):
+        v = Path(self.dir.name) / "voice.json"
+        v.write_text(json.dumps({"voice": "V", "speaker": "narrator", "punctuation": "prosodic", "inline_tags": "drop",
+                                 "refiner": {"default": "rules", "model": model, "api_key_file": str(self.key),
+                                             "url": url, **extra}}))
+        return self.server.load_voice_config(str(v))
+
+    def fake(self, loaded, reply=lambda t: t.replace("不错", "不错，")):
+        f = FakeLLM(reply, loaded=loaded)
+        self.addCleanup(f.close)
+        return f
+
+    def test_unit_model_from_voice_json_and_ready_check(self):
+        import time
+        fake = self.fake(("embeddinggemma-2", self.RESIDENT))
+        cfg = self.voice(fake.url)
+        self.assertEqual(cfg["refiner"]["model"], self.RESIDENT)
+        r = self.server.Refiner(cfg["refiner"], cfg)
+        self.assertEqual(r.methods, ["rules", "llm"])
+        dl = time.time() + 5
+        self.assertIsNone(r._llm_unavailable(dl))                            # named model listed ready: use it
+        fake.loaded = ("embeddinggemma-2", self.OTHER)                       # another chat model ready: not ours
+        self.assertEqual(r._llm_unavailable(dl), f"llm not loaded ({self.RESIDENT})")
+        fake.loaded = ()
+        self.assertEqual(r._llm_unavailable(dl), f"llm not loaded ({self.RESIDENT})")
+        stale = self.server.Refiner(self.voice(fake.url, model=self.OTHER)["refiner"], cfg)
+        fake.loaded = ("embeddinggemma-2", self.RESIDENT)                    # the bug: a config naming a gone model
+        self.assertEqual(stale._llm_unavailable(dl), f"llm not loaded ({self.OTHER})")
+        self.assertEqual([h for h in fake.headers if "Authorization" not in h], [])
+        self.assertEqual(fake.calls, [])                                     # status checks only, no chat call
+
+    def test_unit_starting_model_is_not_ready(self):
+        import http.server
+        import threading
+        import time
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"running": [{"model": RefinerModelSelectionTests.RESIDENT,
+                                                "state": "starting"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        cfg = self.voice(f"http://127.0.0.1:{httpd.server_address[1]}")
+        r = self.server.Refiner(cfg["refiner"], cfg)
+        self.assertEqual(r._llm_unavailable(time.time() + 5), f"llm not loaded ({self.RESIDENT})")
+
+    def test_fallback_when_named_model_absent(self):
+        fake = self.fake(("embeddinggemma-2", self.OTHER))
+        cfg = self.voice(fake.url)
+        text, info = self.server.Refiner(cfg["refiner"], cfg).refine("今天天气不错我们走吧", "llm")
+        self.assertEqual((text, info["method"], info["fallback"]),
+                         ("今天天气不错我们走吧", "rules", f"llm not loaded ({self.RESIDENT})"))
+        self.assertEqual(fake.calls, [])
+
+    def test_scenario_http_refine_llm_with_resident_model(self):
+        import http.client
+        import threading
+        s = self.server
+        fake = self.fake(("embeddinggemma-2", self.RESIDENT))
+        cfg = self.voice(fake.url)
+        e = engine(s, config=cfg)
+        e.refiner, e.ready, e.sr = s.Refiner(cfg["refiner"], cfg), True, 24000
+        httpd = s.Server(("127.0.0.1", 0), s.Handler)
+        httpd.engine, httpd.model_id = e, "voice-model"
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def call(body):
+            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+            c.request("POST", "/v1/audio/speech", json.dumps(body), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            try:
+                return r.status, json.loads(r.read())
+            finally:
+                c.close()
+        status, out = call({"model": "voice-model", "input": "今天天气不错我们走吧", "refine_only": True,
+                            "refine_method": "llm"})
+        self.assertEqual((status, out["method"], out["fallback"], out["refined"]),
+                         (200, "llm", None, "今天天气不错，我们走吧"))
+        req = fake.calls[-1]
+        self.assertEqual((req["model"], req["temperature"], req["chat_template_kwargs"]), (self.RESIDENT, 0,
+                                                                                         {"enable_thinking": False}))
+        self.assertTrue(all(h.get("Authorization") == "Bearer k" for h in fake.headers))
+        spoken, orig = [], s.Handler._speech                                # refine: true synthesizes the LLM text
+        s.Handler._speech = lambda h, opts, fmt, sse: (spoken.append(opts), h._send(200, "application/json", {}))
+        try:
+            self.assertEqual(call({"input": "今天天气不错我们走吧", "refine": True, "refine_method": "llm"})[0], 200)
+        finally:
+            s.Handler._speech = orig
+        self.assertIn("今天天气不错，我们走吧", json.dumps(spoken[0], ensure_ascii=False))
+        fake.loaded, n = ("embeddinggemma-2",), len(fake.calls)               # resident swapped out: rules, no load
+        status, out = call({"input": "今天天气不错我们走吧", "refine_only": True, "refine_method": "llm"})
+        self.assertEqual((out["method"], out["fallback"], len(fake.calls)),
+                         ("rules", f"llm not loaded ({self.RESIDENT})", n))
+
+    def test_deployed_voice_configs_name_a_resident_model(self):
+        # Every --voice-config a llama-swap entry passes (private fragments; none in a public checkout) whose refiner
+        # has an LLM must name a model llama-swap preloads: the refiner never loads one, so an on-demand or retired
+        # model would make refine_method=llm fall back to the rules without an error.
+        conf = Path(__file__).resolve().parents[1] / "platform/llama-swap"
+        m = re.search(r"preload:\s*\n((?:[ \t]+-[^\n]*\n)+)", (conf / "config.yaml").read_text())
+        preload = set(re.findall(r'-\s*"?([\w.\-]+)"?', m.group(1))) if m else set()
+        models = os.environ.get("LLM_MODELS") or str(Path.home() / "models")
+        checked, bad = 0, []
+        for f in sorted((conf / "conf.d").glob("*.yaml")):
+            for path in re.findall(r"--voice-config (\$\{env\.LLM_MODELS\}/\S+\.json)", f.read_text()):
+                p = Path(path.replace("${env.LLM_MODELS}", models))
+                if not p.is_file():
+                    continue
+                refiner = (json.loads(p.read_text(encoding="utf-8")).get("refiner") or {})
+                if isinstance(refiner, dict) and refiner.get("model"):
+                    checked += 1
+                    if refiner["model"] not in preload:
+                        bad.append(f"{p}: {refiner['model']}")
+        if not checked:
+            self.skipTest("no deployed voice config with an LLM refiner")
+        self.assertTrue(preload)
+        self.assertEqual(bad, [])
 
 
 class MultiVoiceUnchangedTests(unittest.TestCase):

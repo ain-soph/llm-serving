@@ -650,7 +650,7 @@ class Refiner:
         except Exception as e:  # noqa: BLE001 - any failure means: use the rules
             return f"llm status unavailable ({type(e).__name__})"
         if not any(m.get("model") == self.cfg["model"] and m.get("state") == "ready" for m in running):
-            return "llm not loaded"
+            return f"llm not loaded ({self.cfg['model']})"     # named: a retired/on-demand model shows in the reply
         return None
 
     def _chunk(self, chunk: str, deadline: float, stop: threading.Event) -> tuple[str | None, str | None]:
