@@ -192,7 +192,7 @@ cleanup() {
 }
 run_status=setup
 trap cleanup EXIT
-trap 'exit 143' INT TERM
+trap 'run_status=stopped; exit 143' INT TERM   # cleanup ignores a second signal
 
 finish() { exit_code=$1; run_status=$2; log "$3"; exit $1; }
 

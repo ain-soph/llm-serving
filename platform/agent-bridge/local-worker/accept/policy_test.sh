@@ -129,7 +129,7 @@ start_fake '{"steps": [{"bash": "python3 -c \"import time; time.sleep(60)\""}, {
 locked_bg --harness claude --cwd $repo --timeout 120s --label policy-term -- "policy test" > $base/term.json 2>/dev/null
 for i in {1..60}; do [[ -n $(print $LOCKS/holders/local_worker_*(N)) ]] && break; sleep 0.25; done
 sleep 4; kill -TERM $lp; wait $lp; rc=$?
-check "SIGTERM: exit 143, share released, no harness left" eval '(( rc == 143 )) && [[ -z $(print $LOCKS/holders/*(N)) ]] && ! pgrep -f "time.sleep.60" >/dev/null'
+check "SIGTERM: exit 143, status stopped, share released, no harness left" eval '(( rc == 143 )) && [[ $(jq_ $base/term.json "d[\"status\"]") == stopped && -z $(print $LOCKS/holders/*(N)) ]] && ! pgrep -f "time.sleep.60" >/dev/null'
 
 locked_bg --model hy4-flash --harness claude --cwd $repo --timeout 120s --label policy-yield -- "policy test" > $base/yield.json 2>/dev/null
 for i in {1..60}; do [[ -n $(print $LOCKS/holders/local_worker_*(N)) ]] && break; sleep 0.25; done

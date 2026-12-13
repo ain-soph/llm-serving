@@ -288,7 +288,7 @@ A2 codex 的 2 个工具错误是 zsh here-document 写 `/tmp/zsh*` 被沙箱拒
 `git push`、`curl`、cwd 外 Write 被拒；Codex 的 `git push` 被 execpolicy 禁止（本地 bare 远端未收到提交）；30 s 硬超时
 exit 124 且整个进程组被杀；临时 gpu-lock 状态下：常驻模型 1 MB `--uses-resident` 份额、结束释放且不卸载、摘要写明模型和份额；
 `hy4-flash` 71000 MB `--via-swap` 份额、结束卸载 hy4；有独占持有者时不加 `--wait` exit 75 并打印 busy JSON、不留票据；
-SIGTERM → exit 143、份额释放、无残留；写入 yield 文件 → exit 75 `yielded`、份额释放。`gpu-share`：4000 MB 在 worker 自己的 1 MB
+SIGTERM → exit 143（摘要 `status: "stopped"`）、份额释放、无残留；写入 yield 文件 → exit 75 `yielded`、份额释放。`gpu-share`：4000 MB 在 worker 自己的 1 MB
 份额旁发放（不死锁）、命令看得到 `_sub` 的 yield 文件路径；30000 MB → exit 4 并提示 Claude Sonnet；`all` 和命令内调 gpu-lock → exit 2；
 子命令写 `/tmp` 仍被沙箱拒绝；摘要的 `gpu_sub_shares` 依次为 ok/does-not-fit/refused/refused/job-failed，结束后无持有、无票据；
 有独占请求排队 → exit 75；别人占着 28000 MB 时限时等待 → exit 75 并撤票；yield → exit 75、释放、无残留进程。gpu-lock 本身的新行为
