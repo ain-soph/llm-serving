@@ -3,8 +3,11 @@
 # (default: the resident qwen4-35b-a3b). See README.md next to this file. Prints one JSON summary on stdout; everything
 # else goes to stderr and logs/<run>/.
 #
-#   run [--model ID] [--harness claude|codex] --cwd DIR [--timeout 60m] [--wait] [--max-turns N] [--label TEXT]
-#       [--task-file FILE | -- "task text"]
+#   run [--model ID] [--harness claude|codex] --cwd DIR [--timeout 60m] [--wait | --wait-max SECONDS] [--read-only]
+#       [--max-turns N] [--label TEXT] [--task-file FILE | -- "task text"]
+#   --wait-max N: wait for the GPU like --wait, but give up after N s (exit 75 busy). --read-only: the sandbox
+#   allows no writes in --cwd (review turns, e.g. the llm-collab "local" provider in review mode).
+#   Inside the run, small GPU jobs go through `gpu-share MB -- CMD` (lib/bin/gpu-share -> lib/gpu_share_broker.py).
 #
 # Exit: 0 harness finished (check the task yourself), 2 usage (incl. unknown model), 3 setup/model error,
 #       75 GPU busy (no --wait), gpu-lock refused, or asked to yield to a returning user; 124 hard timeout,
@@ -23,7 +26,7 @@ MAX_TIMEOUT=3600
 MAX_CTX=262144                                          # harness context cap (worker tasks are small)
 PY=/usr/bin/python3
 
-model=$DEFAULT_MODEL harness=claude cwd= timeout_s=3600 wait=0 max_turns=100 label= task= task_file= under_lock=
+model=$DEFAULT_MODEL harness=claude cwd= timeout_s=3600 wait=0 wait_max=0 read_only=0 max_turns=100 label= task= task_file= under_lock=
 die() { print -u2 -- "local-worker: $*"; exit 2; }
 to_seconds() {
   local v=$1
@@ -40,11 +43,13 @@ while (( $# )); do
     --cwd) cwd=${2:-}; shift 2 ;;
     --timeout) timeout_s=$(to_seconds ${2:-}) || die "bad --timeout '${2:-}' (use 90s, 45m, 1h)"; shift 2 ;;
     --wait) wait=1; shift ;;
+    --wait-max) wait=1 wait_max=${2:-}; [[ $wait_max == <-> && $wait_max -gt 0 ]] || die "--wait-max needs a number of seconds"; shift 2 ;;
+    --read-only) read_only=1; shift ;;
     --max-turns) max_turns=${2:-}; shift 2 ;;
     --label) label=${2:-}; shift 2 ;;
     --task-file) task_file=${2:-}; shift 2 ;;
     --under-lock) under_lock=${2:-}; shift 2 ;;   # caller already holds share NAME, as the only holder (accept/)
-    -h|--help) sed -n '2,12p' $0; exit 0 ;;
+    -h|--help) sed -n '2,15p' $0; exit 0 ;;
     --) shift; task="$*"; break ;;
     *) die "unknown argument '$1' (task text goes after --)" ;;
   esac
@@ -110,10 +115,10 @@ mkdir -p $RUN_DIR/tmp
 LOCK_NAME=local_worker_$$
 log() { print -u2 -- "[local-worker $(date +%H:%M:%S)] $*"; print -- "$(date +%FT%T) $*" >> $RUN_DIR/run.log; }
 jstr() { $PY -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
-log "run $RUN_ID: harness=$harness model=$model ($m_backend, ${m_gpu:-?} MB, resident=$m_resident) cwd=$cwd timeout=${timeout_s}s"
+log "run $RUN_ID: harness=$harness model=$model ($m_backend, ${m_gpu:-?} MB, resident=$m_resident) cwd=$cwd timeout=${timeout_s}s$( (( read_only )) && echo ' read-only')"
 
 # ---------------------------------------------------------------- cleanup (EXIT trap; INT/TERM -> exit)
-held=0 hb_pid= proxy_pid= api_pid= job_pid= exit_code=0 t_start=$(date +%s) t_lock= t_ready= t_end= preloaded=1
+held=0 hb_pid= proxy_pid= api_pid= gs_pid= gs_dir= job_pid= exit_code=0 t_start=$(date +%s) t_lock= t_ready= t_end= preloaded=1
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
@@ -121,6 +126,9 @@ cleanup() {
   [[ -n $hb_pid ]] && { kill $hb_pid 2>/dev/null; pkill -P $hb_pid 2>/dev/null; }
   [[ -n $proxy_pid ]] && kill $proxy_pid 2>/dev/null
   [[ -n $api_pid ]] && kill $api_pid 2>/dev/null
+  # the gpu-share broker: its running job (if any) is stopped by gpu-lock run when the broker's request ends
+  [[ -n $gs_pid ]] && { kill $gs_pid 2>/dev/null; wait $gs_pid 2>/dev/null; pkill -TERM -f "gpu-lock-run.* ${LOCK_NAME}_sub " 2>/dev/null; }
+  [[ -n $gs_dir ]] && rm -rf $gs_dir
   if (( held )); then
     # A model this run loaded goes again, so the resident default comes back (gpu-lock reloads it after the release);
     # never the resident one, never a model that was loaded before, never one serving a user's answer (2026-12-04).
@@ -174,6 +182,7 @@ else
       if $GPU_LOCK status 2>/dev/null | grep -q '^llama-swap: paused for the holders'; then
         $GPU_LOCK release $LOCK_NAME >/dev/null 2>&1; held=0
         (( wait )) || finish 75 busy "llama-swap is paused for other holders; not waiting"
+        (( wait_max && $(date +%s) - t_start + 60 > wait_max )) && finish 75 busy "llama-swap is paused for other holders; not waiting past --wait-max ${wait_max}s"
         log "llama-swap is paused for other holders; waiting"; sleep 60; continue
       fi
       break
@@ -183,6 +192,11 @@ else
       finish 75 busy "gpu-lock refused (deadlock check): ${out%%$'\n'*}"
     fi
     (( rc == 2 )) && finish 3 lock-error "gpu-lock: $out"
+    if (( wait_max && $(date +%s) - t_start >= wait_max )); then
+      $GPU_LOCK cancel $LOCK_NAME >/dev/null 2>&1
+      print -- "{\"status\":\"busy\",\"reason\":$(jstr "still waiting after ${wait_max}s (--wait-max): $out")}"
+      finish 75 busy "GPU still busy after ${wait_max}s (--wait-max): ${out%%$'\n'*}"
+    fi
     if [[ $out == *"user request"* || $out == *"making room"* ]]; then   # users' answers finish first (no time limit): always wait
       log "gpu-lock: ${out%%$'\n'*}"; sleep 10; continue
     fi
@@ -191,7 +205,9 @@ else
       print -- "{\"status\":\"busy\",\"reason\":$(jstr "$out"),\"hint\":\"retry later or pass --wait\"}"
       finish 75 busy "GPU busy: ${out%%$'\n'*}"
     fi
-    log "waiting for the GPU: ${out%%$'\n'*}"; sleep 30
+    log "waiting for the GPU: ${out%%$'\n'*}"; nap=30
+    (( wait_max )) && nap=$(( wait_max - ($(date +%s) - t_start) )) && (( nap = nap < 1 ? 1 : (nap > 30 ? 30 : nap) ))
+    sleep $nap
   done
   t_lock=$(date +%s)
   share_desc="$share_kind $LOCK_NAME"
@@ -239,8 +255,12 @@ DUMMY_KEY=local-worker   # the real key stays in the API proxy (outside the sand
 PREAMBLE="You are a local worker agent running headless with no human to ask. Rules:
 - Work only inside the current directory ($cwd). Do not read or change files elsewhere unless the task names them.
 - There is no network access. Do not install packages, download anything, push, or change git remotes or git config.
-- Writes outside the current directory are blocked; for scratch files use \$TMPDIR (not /tmp).
+- $( (( read_only )) && echo 'This run is READ-ONLY: do not create, edit or delete files; every write in this directory is blocked. Scratch files go to $TMPDIR.' || echo 'Writes outside the current directory are blocked; for scratch files use $TMPDIR (not /tmp).')
 - You may run ordinary shell commands here (tests, linters, scripts). Keep going until the task is done or clearly impossible.
+- GPU: never load models or use the GPU directly (no gpu-lock, no llama-swap calls). A SMALL GPU job the task asks for runs
+  as \`gpu-share MB -- COMMAND\` (MB = the job's declared peak GPU memory). Exit 4 = it does not fit beside the resident
+  model, 75 = GPU busy or yielded, 2 = not allowed here (exclusive, benchmarks, llama-swap/deployment): then stop and report
+  that this task needs Claude Sonnet instead of the local worker. Never time or benchmark anything.
 - Finish with a short plain-text report: files changed, commands run, final test result, anything left undone.
 
 Task:
@@ -249,7 +269,7 @@ PROMPT="$PREAMBLE$task"
 
 typeset -a ENVV CMD
 ENVV=(HOME=$HOME USER=$USER LOGNAME=$USER LANG=en_US.UTF-8 TERM=dumb SHELL=/bin/zsh
-      PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin TMPDIR=$RUN_DIR/tmp/ TMPPREFIX=$RUN_DIR/tmp/zsh CLAUDE_CODE_TMPDIR=$RUN_DIR/tmp
+      PATH=$HERE/lib/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin TMPDIR=$RUN_DIR/tmp/ TMPPREFIX=$RUN_DIR/tmp/zsh CLAUDE_CODE_TMPDIR=$RUN_DIR/tmp
       HTTP_PROXY=$PROXY HTTPS_PROXY=$PROXY ALL_PROXY=$PROXY http_proxy=$PROXY https_proxy=$PROXY all_proxy=$PROXY
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PIP_NO_INDEX=1 UV_OFFLINE=1)
 if [[ $harness == claude ]]; then
@@ -273,12 +293,30 @@ else
        -o $RUN_DIR/last-message.txt "$PROMPT")
 fi
 print -r -- "$PROMPT" > $RUN_DIR/prompt.txt
+# --read-only: the sandbox's writable task directory is the run's own scratch dir, so nothing in --cwd can change
+sb_work=$cwd; (( read_only )) && sb_work=$RUN_DIR/tmp
+
+# ---------------------------------------------------------------- gpu-share broker (outside the sandbox; README "小 GPU 任务")
+# Small GPU jobs of the task: lib/bin/gpu-share in the sandbox -> this broker -> gpu-lock run <LOCK_NAME>_sub MB
+# --fit-resident -- <the same sandbox> COMMAND. Not offline (no gpu-lock) and not under a caller's exclusive share.
+if (( ! offline )) && [[ -z $under_lock ]]; then
+  gs_dir=$(mktemp -d /tmp/lwgs.XXXXXX) && chmod 700 $gs_dir   # short path: unix socket paths are limited to 104 bytes
+  $PY $HERE/lib/gpu_share_broker.py --socket $gs_dir/s --run-dir $RUN_DIR --lock-name $LOCK_NAME --own-mb $LOCK_MB \
+      --deadline $(( $(date +%s) + timeout_s )) --work $sb_work --sandbox-profile $HERE/lib/sandbox.sb \
+      --sandbox-param API_PORT=$API_PORT --sandbox-param PROXY_PORT=$PROXY_PORT --sandbox-param WORK=$sb_work \
+      --sandbox-param HARNESS_HOME=$HHOME --sandbox-param RUN_DIR=$RUN_DIR --sandbox-param KEY_FILE=$KEY_FILE \
+      > $RUN_DIR/tmp/gpu-share.ready 2>> $RUN_DIR/run.log &
+  gs_pid=$!
+  for i in {1..50}; do [[ -s $RUN_DIR/tmp/gpu-share.ready ]] && break; sleep 0.1; done
+  [[ -s $RUN_DIR/tmp/gpu-share.ready ]] || finish 3 setup-error "the gpu-share broker did not start"
+  ENVV+=(LOCAL_WORKER_GPU_SHARE_SOCKET=$gs_dir/s)
+fi
 
 # ---------------------------------------------------------------- run, with a hard deadline on the whole process group
 run_status=running
 log "starting $harness (events: $RUN_DIR/events.jsonl)"
 ( cd $cwd && exec $PY -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' env -i "${ENVV[@]}" sandbox-exec -f $HERE/lib/sandbox.sb -D API_PORT=$API_PORT -D PROXY_PORT=$PROXY_PORT \
-    -D WORK=$cwd -D HARNESS_HOME=$HHOME -D RUN_DIR=$RUN_DIR -D KEY_FILE=$KEY_FILE "${CMD[@]}" ) < /dev/null > $RUN_DIR/events.jsonl 2> $RUN_DIR/stderr.log &
+    -D WORK=$sb_work -D HARNESS_HOME=$HHOME -D RUN_DIR=$RUN_DIR -D KEY_FILE=$KEY_FILE "${CMD[@]}" ) < /dev/null > $RUN_DIR/events.jsonl 2> $RUN_DIR/stderr.log &
 job_pid=$!
 deadline=$(( $(date +%s) + timeout_s )) next_note=$(( $(date +%s) + 300 ))
 stop_job() { kill -TERM -- -$job_pid 2>/dev/null; sleep 10; kill -KILL -- -$job_pid 2>/dev/null; wait $job_pid 2>/dev/null; job_pid=; t_end=$(date +%s); }

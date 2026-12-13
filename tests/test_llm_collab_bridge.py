@@ -241,6 +241,19 @@ class TemplateTests(unittest.TestCase):
             self.assertRegex(pin["commit"], r"^[0-9a-f]{40}$")
             self.assertTrue(pin["url"].startswith("https://github.com/ain-soph/"))
 
+    def test_role_defaults_user_decisions_20261213(self):
+        # Codex only does L3 (Astra xhigh, no Sol); L1 fallback is Claude Sonnet; Fable has a standing authorization.
+        env = (bridge_mod.TEMPLATES / "llm-collab.env").read_text()
+        self.assertIn("BRIDGE_CODEX_MODEL='gpt-6.3-astra'", env)
+        self.assertIn("BRIDGE_CODEX_REASONING_EFFORT='xhigh'", env)
+        self.assertIn("LLM_COLLAB_L1_FALLBACK_MODEL='claude-sonnet-5-5'", env)
+        self.assertNotIn("gpt-6.2-sol'", env)
+        config = json.loads((bridge_mod.TEMPLATES / "llm-collab.json").read_text())
+        self.assertEqual(config.get("claudeFable"), "standing")
+        rules = (bridge_mod.TEMPLATES / "global-CLAUDE.md").read_text()
+        self.assertNotIn("顾问和审阅", rules)
+        self.assertNotIn("Codex Sol", rules)
+
     def test_shell_syntax(self):
         for name in ("mcp", "codex-select"):
             subprocess.run(["sh", "-n", str(bridge_mod.TEMPLATES / name)], check=True)

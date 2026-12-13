@@ -217,6 +217,8 @@ def main():
         "api": api,
         "engine": eng,
         "external_network_attempts": len(net), "external_network_samples": net[:10],
+        # small GPU jobs run through lib/bin/gpu-share (one record per request: MB, command, outcome, exit, cap)
+        "gpu_sub_shares": read_jsonl(os.path.join(a.run_dir, "gpu-share.jsonl"))[:50],
         "unparsed_event_lines": sum(1 for e in events if "_unparsed" in e),
         "git": git_state(a.cwd) if a.cwd else None,
     }

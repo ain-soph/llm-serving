@@ -3,8 +3,9 @@
 用本机 llama-swap 上的一个对话模型驱动无头编码 agent，harness 可选 **Claude Code CLI** 或 **Codex CLI**（两者平等可选，
 共用同一套加锁、沙箱、超时、日志逻辑）。**默认模型是常驻的 `qwen4-35b-a3b`**（Qwen4-35B-A3B，Strata，见
 `platform/llama-swap/conf.d/qwen4.yaml`）；`--model` 可换成 llama-swap 能服务的任意模型（2026-12-13 起；之前绑死
-Qwen 3.8 Flash-Next，用户已不再用它）。定位：团队里 Codex Sol 之下的一层，只做**清单式机械活**，结果必须由
-Claude/调度者自己核对。
+Qwen 3.8 Flash-Next，用户已不再用它）。定位（用户 2026-12-13）：**L1 打杂的首选**，只做**清单式机械活**，用不了时
+改用 Claude Sonnet（`claude-sonnet-5-5`）；结果必须由 Claude（Opus）/调度者自己核对。经 llm-collab 时是 provider `local`
+（见下文“经 llm-collab 使用”），也可由编排者用 Bash 直接调用。
 
 代码在公开仓库 [ain-soph/llm-serving](https://github.com/ain-soph/llm-serving) 的 `platform/agent-bridge/local-worker/`，
 部署时就在 `~/llm-serving/platform/agent-bridge/local-worker`（见 `docs/multi-agent.md`）。
@@ -150,9 +151,42 @@ Claude Code 和 Codex CLI 都不能设 temperature；实测两者的请求**都�
 适用（清单式机械活，验收标准由派活方写清）：按明确清单做小范围代码修改、重命名、格式/样板代码、补 docstring、
 按给定命令跑测试并修到通过、收集命令输出、批量文本替换、整理日志。
 
-不适用：实验设计、决定跑哪些测试、判定结果/结论、任何 GPU 工作（任务里不能再加载模型或跑 benchmark）、
+也适用（2026-12-13 起）：**小 GPU 任务**——放得进常驻模型旁空余额度、不计时、不碰 llama-swap 模型和配置的 GPU 命令，
+在任务里写成 `gpu-share <MB> -- <命令>`（见下节）。
+
+不适用（改交 Claude Sonnet）：实验设计、决定跑哪些测试、判定结果/结论；要独占份额的 GPU 工作（benchmark、测速、
+`lsw-apply`、部署、重启）、llama-swap 暂停/恢复/加载/卸载模型、超过上限的 GPU 份额、超过 60 分钟的 GPU 活；
 生产配置（llama-swap/网关/LaunchAgent）、git push 或任何联网操作、安装依赖（没有网络；需要的环境由派活方事先在
 `--cwd` 里准备好，如 `.venv`）。
+
+## 小 GPU 任务：`gpu-share`（2026-12-13）
+
+用户决定：Qwen4 没占满 GPU，很小的 GPU 任务可以交给本地 worker。做法：
+
+- worker 沙箱里的 PATH 有 `gpu-share`（`lib/bin/gpu-share`）：`gpu-share <MB> -- <命令>`。它把请求（连同 stdin/stdout/stderr
+  的文件描述符）经 unix socket 交给 `run` 在沙箱**外**起的代理 `lib/gpu_share_broker.py`（沙箱里不能直接调 gpu-lock）。
+- 代理检查后执行 `gpu-lock run <锁名>_sub <MB> --fit-resident --lease-min … -- sandbox-exec <同一沙箱> <命令>`：命令仍在同样的
+  沙箱里（只能写 `--cwd`、无网络），子份额结束即释放。锁名是 worker 自己的锁名加 `_sub`（gpu-lock 名字不能含连字符）。
+- 上限（不写死）：`gpu-lock status` 里 `resident:` 行给出常驻模型旁的共享空余（现在 31000 MB），减去 worker 自己的份额
+  （常驻默认 1 MB；用非常驻模型时是该模型的 `capacities.gpu`）再减 1000 MB 余量；没有常驻行时用整个池。份额按 1000 MB 取整后比较。
+- 退出码：命令自己的退出码；**4** = 放不下（超过上限，或 gpu-lock `--fit-resident` 判定永远放不进常驻模型旁）；**2** = 拒绝
+  （`all`/非正数 = 独占；命令里有 gpu-lock、gpu-lock-run、lsw-apply、lsw-ballast、regress、launchctl、memguard、
+  `/api/models/pause|resume|unload`、`/upstream/`）；**75** = 忙（等待超过 `LOCAL_WORKER_GPU_SHARE_WAIT_S`，默认 300 s；或有独占请求
+  排队/持有，worker 自己的 1 MB 份额会让它永远等不到，直接退出避免死锁）或**让出**（用户回来，gpu-lock 写了 yield 文件，
+  宽限 `LOCAL_WORKER_GPU_SHARE_YIELD_GRACE_S` 默认 30 s 后停掉命令）。worker 的提示词要求遇到 4/2/75 就停下并报告
+  “需要 Claude Sonnet”；经 llm-collab 时这类结果让回合明确失败，备用的 Sonnet 接手。
+- 命令能读到 `GPU_LOCK_YIELD_FILE`、`GPU_LOCK_DEADLINE_EPOCH_S`（可在安全点检查 yield 文件后保存退出）。
+- 每次请求记在 `logs/<run>/gpu-share.jsonl`（结果、退出码、上限、空余、自身份额、等了多久、持有多久），JSON 摘要的
+  `gpu_sub_shares` 里也有。一次只处理一个请求。
+
+## 经 llm-collab 使用（provider `local`，2026-12-13）
+
+- `start_collaboration` 传 `"agents": ["local"]`、`"mode": "work"`：llm-collab 让本地 worker 当写入者，并自动把 Claude Sonnet
+  挂为备用（`l1Fallback: false` 可关）；本地明确失败时 Sonnet 在同一个检出上接手。review 模式里 `local` 只参与、不投票。
+- 一回合 = 一次 `run --task-file`；时限来自 `turnTimeoutSeconds`（减 60 s，夹在 30 s..60 min）；`models.local` 选模型。
+  JSON 摘要就是回合证据。代码在 fork local-agent-bridge `src/local-worker*.mjs`，llm-collab 侧在 `src/local.mjs`。
+- llm-collab 在开始/续接时先拦一遍（独占、`lsw-apply`、换模型、超上限、超 60 分钟 → 报错并提示改用 Claude Sonnet）；任务可写
+  `GPU: 6000 MB, 20 min` 或传 `gpu: {"mb": 6000, "minutes": 20}` 声明需求。细节见 `platform/agent-bridge/README.md`。
 
 ## 限制与注意
 
@@ -235,11 +269,14 @@ H1/H2 是加了“临时文件用 `$TMPDIR`”提示后的任务 2 codex 复测�
 当时的结论：两种 harness 6 次全部完成、0 格式错误、0 外网；默认 claude（请求更少、0 工具错误、权限可细分）。
 A2 codex 的 2 个工具错误是 zsh here-document 写 `/tmp/zsh*` 被沙箱拒绝，已用 `TMPPREFIX` 修好。
 
-离线策略测试（`accept/policy_test.sh`，2026-12-13，34/34 通过，输出 `logs/policy-20261213.out`）：未知模型 / `--variant` /
+离线策略测试（`accept/policy_test.sh`，2026-12-13，42/42 通过；第 6 节为 `gpu-share` 的 8 项）：未知模型 / `--variant` /
 `--cwd ~/llm-serving` → exit 2；两种 harness 写 cwd 外被沙箱拒绝、读 `.api_key` 被拒、事件里没有真 key、Python `urllib`
 外联被拒绝代理 403 并记录、直连上游（绕过 API 代理）被内核拒绝、上游收到的是真 key 和固定的模型 ID；Claude 的
 `git push`、`curl`、cwd 外 Write 被拒；Codex 的 `git push` 被 execpolicy 禁止（本地 bare 远端未收到提交）；30 s 硬超时
 exit 124 且整个进程组被杀；临时 gpu-lock 状态下：常驻模型 1 MB `--uses-resident` 份额、结束释放且不卸载、摘要写明模型和份额；
 `hy4-flash` 71000 MB `--via-swap` 份额、结束卸载 hy4；有独占持有者时不加 `--wait` exit 75 并打印 busy JSON、不留票据；
-SIGTERM → exit 143、份额释放、无残留；写入 yield 文件 → exit 75 `yielded`、份额释放。gpu-lock 本身的新行为由
-`tests/test_gpu_top.py` 覆盖（39 个测试全过）。
+SIGTERM → exit 143、份额释放、无残留；写入 yield 文件 → exit 75 `yielded`、份额释放。`gpu-share`：4000 MB 在 worker 自己的 1 MB
+份额旁发放（不死锁）、命令看得到 `_sub` 的 yield 文件路径；30000 MB → exit 4 并提示 Claude Sonnet；`all` 和命令内调 gpu-lock → exit 2；
+子命令写 `/tmp` 仍被沙箱拒绝；摘要的 `gpu_sub_shares` 依次为 ok/does-not-fit/refused/refused/job-failed，结束后无持有、无票据；
+有独占请求排队 → exit 75；别人占着 28000 MB 时限时等待 → exit 75 并撤票；yield → exit 75、释放、无残留进程。gpu-lock 本身的新行为
+（`run --fit-resident`、status 的 `resident:` 行）由 `tests/test_gpu_top.py` 覆盖（40 个测试全过）。

@@ -141,6 +141,8 @@ def parse_args(argv):
     parser.add_argument("--from-slice", type=positive, default=1, help="resume at a slice number")
     parser.add_argument("--via-swap", action="store_true",
                         help="the share is for models llama-swap serves (:8080): no placeholder for it")
+    parser.add_argument("--fit-resident", action="store_true",
+                        help="exit 4 instead of waiting when the share can never fit beside the resident models")
     separator = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:separator])
     args.command = argv[separator + 1:]
@@ -165,6 +167,8 @@ def run(args):
         request.extend(("--eta-min", str(args.eta_min)))
     if args.via_swap:
         request.append("--via-swap")
+    if args.fit_resident:
+        request.append("--fit-resident")
     env = dict(os.environ, GPU_LOCK_RUN_TOKEN=token, GPU_LOCK_RUN_PID=str(os.getpid()),
                GPU_LOCK_RUN_LEASE_S=str(lease_s), GPU_LOCK_RUN_SLICES=str(args.slices))
     held = queued = False
@@ -179,7 +183,9 @@ def run(args):
                 if result != 1:
                     return result
                 queued = True
-                time.sleep(poll_s)
+                wake = time.monotonic() + poll_s      # a signal stops the wait at once (the ticket is cancelled below)
+                while not interrupted and time.monotonic() < wake:
+                    time.sleep(0.2)
             if interrupted:
                 return 128 + int(interrupted)
             worker = subprocess.Popen([sys.executable, "-I", str(HERE), "_guard", args.name, *args.command],

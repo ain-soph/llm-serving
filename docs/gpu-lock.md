@@ -160,7 +160,11 @@ conf.d/qwen4.yaml、strata.yaml），qwen4 也不是被它重启的：23:38:56 �
   watcher（`gpu-lock _resident_watch`，每 10 s 做一次 `sync`，模型回来就退出）。用户有请求在途时绝不换出。
 - **比常驻模型旁边剩下的还大的请求不会饿死，也不会卡住别人**：它在等用户闲置时不占位置、不触发"禁止插队"；
   用户闲置满 10 分钟后它就是普通请求，排队超过 20 分钟的回填保护会让持有者放手，它拿到份额（常驻模型换出）。
-  想直接失败而不是等的调用方加 `--fit-resident`（exit 4）。超过整个池：exit 2，"more than the whole pool"。
+  想直接失败而不是等的调用方加 `--fit-resident`（exit 4；`acquire`、`try`、`run` 都接受，`run` 自 2026-12-13 起）。超过整个池：
+  exit 2，"more than the whole pool"。
+- **查空余**：`gpu-lock status` 在有常驻模型时多打一行（2026-12-13）：
+  `resident: <模型> <MB> MB; shared shares beside them at most <N> MB in all while users are around (pool <池> MB)`。
+  本地 worker 的 `gpu-share` 和 llm-collab 的 `local` 闸门从这一行算上限，不写死 31000。
 - **用户回来**（有用户请求因为没地方而在 llama-swap 里排队）：
   1. 不再发放放不下常驻模型旁边的新份额（用户不闲置，上面的限制恢复）；
   2. 请持有者让出：给每个持有者（`--priority high` 除外）写 `.locks/yield/NAME`。`gpu-lock run` 的任务从环境变量

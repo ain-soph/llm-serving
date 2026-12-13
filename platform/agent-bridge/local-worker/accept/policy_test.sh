@@ -132,5 +132,55 @@ mkdir -p $LOCKS/yield; print "user is back (test)" > $LOCKS/yield/${h:t}
 wait $lp; rc=$?
 check "yield: exit 75 status yielded, share released" eval '(( rc == 75 )) && [[ $(jq_ $base/yield.json "d[\"status\"]") == yielded && -z $(print $LOCKS/holders/*(N)) ]]'
 
+# ---- 6. gpu-share (small GPU jobs inside the worker; README "小 GPU 任务"): grant beside the run's own 1 MB pin (no
+# deadlock), cap from the resident headroom (exit 4 -> Claude Sonnet), exclusive/gpu-lock refused, exclusive queued ->
+# 75 at once, bounded wait, yield. The broker uses this checkout's gpu-lock (run --fit-resident).
+GLOCK_HERE=${here:h:h:h:h}/bin/gpu-lock
+[[ -x $GLOCK_HERE ]] || GLOCK_HERE=~/llm-serving/bin/gpu-lock
+gs() { env $LOCKENV LOCAL_WORKER_GPU_LOCK=$GLOCK_HERE LOCAL_WORKER_GPU_SHARE_WAIT_S=6 LOCAL_WORKER_GPU_SHARE_YIELD_GRACE_S=2 \
+         LOCAL_WORKER_API_URL=$FAKE_URL $W "$@"; }
+repo=$(newrepo gpushare)
+start_fake '{"steps": [
+  {"bash": "gpu-share 4000 -- python3 -c \"import os; print(\u0027job-ok\u0027, os.environ.get(\u0027GPU_LOCK_YIELD_FILE\u0027))\" > job.out; echo a=$? >> rcs.txt"},
+  {"bash": "gpu-share 30000 -- true 2> fit.err; echo b=$? >> rcs.txt"},
+  {"bash": "gpu-share all -- true; echo c=$? >> rcs.txt"},
+  {"bash": "gpu-share 1000 -- gpu-lock status; echo d=$? >> rcs.txt"},
+  {"bash": "gpu-share 1000 -- sh -c \"echo x > /tmp/lw-gpushare-outside.txt\"; echo e=$? >> rcs.txt"},
+  {"text": "done"}]}'
+gs --harness claude --cwd $repo --timeout 120s --label policy-gpushare -- "policy test" > $base/gs1.json 2>/dev/null
+rcs=$(tr '\n' ' ' < $repo/rcs.txt 2>/dev/null)
+check "gpu-share: 4000 MB beside the 1 MB pin granted and run (a=0)" eval '[[ $rcs == *a=0* ]] && grep -q "^job-ok .*/yield/local_worker_[0-9]*_sub$" $repo/job.out'
+check "gpu-share: 30000 MB above the cap -> exit 4 (Claude Sonnet)" eval '[[ $rcs == *b=4* ]] && grep -q "Claude Sonnet" $repo/fit.err'
+check "gpu-share: all -> exit 2; gpu-lock inside -> exit 2" eval '[[ $rcs == *c=2* && $rcs == *d=2* ]]'
+check "gpu-share: the job is still sandboxed (no write outside --cwd)" test ! -e /tmp/lw-gpushare-outside.txt
+check "gpu-share: summary lists the requests, nothing held or queued after" eval '[[ $(jq_ $base/gs1.json "[r[\"outcome\"] for r in d[\"gpu_sub_shares\"]]") == "['"'"'ok'"'"', '"'"'does-not-fit'"'"', '"'"'refused'"'"', '"'"'refused'"'"', '"'"'job-failed'"'"']" && -z $(print $LOCKS/holders/*(N) $LOCKS/queue/*(N)) ]]'
+
+rm -f $repo/rcs.txt
+start_fake '{"steps": [{"bash": "python3 -c \"import time; time.sleep(5)\""}, {"bash": "gpu-share 2000 -- true; echo e=$? >> rcs.txt"}, {"text": "done"}]}'
+gs_bg() { env $LOCKENV LOCAL_WORKER_GPU_LOCK=$GLOCK_HERE LOCAL_WORKER_GPU_SHARE_WAIT_S=6 LOCAL_WORKER_GPU_SHARE_YIELD_GRACE_S=2 \
+            LOCAL_WORKER_API_URL=$FAKE_URL $W "$@" & lp=$!; }
+gs_bg --harness claude --cwd $repo --timeout 120s --label policy-gs-excl -- "policy test" > $base/gs2.json 2>/dev/null
+for i in {1..60}; do [[ -n $(print $LOCKS/holders/local_worker_*(N)) ]] && break; sleep 0.25; done
+glock_detached try exclusive_test       # queues behind the worker's own share
+wait $lp
+check "gpu-share: exclusive queued -> exit 75 at once (no self-wait)" eval '[[ $(cat $repo/rcs.txt) == e=75 ]]'
+glock cancel exclusive_test >/dev/null 2>&1
+
+rm -f $repo/rcs.txt
+glock_detached try other_holder 28000   # shared, leaves 31000 - 28000 - 1 MB: a 4000 MB job waits
+start_fake '{"steps": [{"bash": "gpu-share 4000 -- true; echo f=$? >> rcs.txt"}, {"text": "done"}]}'
+gs --harness claude --cwd $repo --timeout 120s --label policy-gs-wait -- "policy test" > $base/gs3.json 2>/dev/null
+check "gpu-share: no room now -> bounded wait, exit 75, ticket cancelled" eval '[[ $(cat $repo/rcs.txt) == f=75 && -z $(print $LOCKS/queue/*_sub(N)) ]]'
+glock release other_holder >/dev/null 2>&1
+
+rm -f $repo/rcs.txt
+start_fake '{"steps": [{"bash": "gpu-share 2000 -- python3 -c \"import time; time.sleep(60)\"; echo y=$? >> rcs.txt"}, {"text": "done"}]}'
+gs_bg --harness claude --cwd $repo --timeout 120s --label policy-gs-yield -- "policy test" > $base/gs4.json 2>/dev/null
+for i in {1..80}; do [[ -n $(print $LOCKS/holders/local_worker_*_sub(N)) ]] && break; sleep 0.25; done
+sub=$(print $LOCKS/holders/local_worker_*_sub(N))
+mkdir -p $LOCKS/yield; [[ -n $sub ]] && print "user is back (test)" > $LOCKS/yield/${sub:t}
+wait $lp
+check "gpu-share: yield -> job stopped, exit 75, sub-share released" eval '[[ -n $sub && $(cat $repo/rcs.txt) == y=75 && -z $(print $LOCKS/holders/*(N)) ]] && ! pgrep -f "time.sleep.60" >/dev/null'
+
 print -- "---- $fails failed (logs: $base)"
 (( fails == 0 ))

@@ -909,6 +909,28 @@ class GpuTopTests(unittest.TestCase):
         self.assertEqual(path, str(self.locks / "yield/j"))
         self.assertLessEqual(int(deadline) - time.time(), 15 * 60 + 5)     # 15-minute slices for low priority
 
+    def test_run_fit_resident_refuses_and_status_shows_the_resident_headroom(self):
+        # local-worker's gpu-share broker: `gpu-lock run ... --fit-resident` exits 4 (nothing queued) for a share that
+        # can never fit beside the resident model, and `status` prints the headroom it computes its cap from
+        env = self.lock_env(GPU_LOCK_PRELOAD="res:5000", GPU_LOCK_ACTIVITY_DB=str(self.home / "none.sqlite"))
+        ran = self.home / "ran"
+        r = subprocess.run([str(LOCK_SCRIPT), "run", "big", "6000", "--fit-resident", "--", "/usr/bin/touch", str(ran)],
+                           env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("REFUSED (--fit-resident)", r.stdout)
+        self.assertFalse(ran.exists())
+        self.assertEqual(list((self.locks / "queue").iterdir()), [])
+        r = subprocess.run([str(LOCK_SCRIPT), "run", "small", "4000", "--fit-resident", "--", "/usr/bin/touch", str(ran)],
+                           env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(ran.exists())
+        self.assertEqual(list((self.locks / "holders").iterdir()), [])
+        out = subprocess.run([str(LOCK_SCRIPT), "status"], env=env, capture_output=True, text=True, timeout=30).stdout
+        self.assertIn(f"resident: res 5000 MB; shared shares beside them at most {POOL - 5000} MB in all", out)
+        out = subprocess.run([str(LOCK_SCRIPT), "status"], env=self.lock_env(GPU_LOCK_PRELOAD=""),
+                             capture_output=True, text=True, timeout=30).stdout
+        self.assertNotIn("resident:", out)
+
     def test_resident_model_is_loaded_again_after_a_release(self):
         marker = self.home / "warm.log"
         warm = self.home / "warm"

@@ -1,0 +1,58 @@
+#!/usr/bin/python3 -I
+"""gpu-share MB -- COMMAND [ARGS...]: run a SMALL GPU job from inside a local-worker run (README "小 GPU 任务").
+
+The worker's sandbox has no way to gpu-lock or llama-swap; this asks the run's broker (lib/gpu_share_broker.py, outside
+the sandbox) to take a gpu-lock share of MB (measured peak + margin) beside the resident model, run COMMAND under it
+(still sandboxed, same rules) and release it. stdin/stdout/stderr are the command's own; gpu-share's notes go to stderr.
+Exit: the command's exit code; 2 refused (exclusive / all, or the command manages the GPU, llama-swap or the
+deployment); 4 does not fit beside the resident model (task not for the local worker: Claude Sonnet); 75 GPU busy or
+yielded to a returning user (retry later); 124 lease deadline; 137 memguard (used more than MB).
+"""
+import json
+import os
+import socket
+import sys
+
+def die(code, msg):
+    print(f"gpu-share: {msg}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+args = sys.argv[1:]
+if not args or args[0] in ("-h", "--help"):
+    print(__doc__.strip())
+    sys.exit(0 if args else 2)
+if "--" not in args or args.index("--") != 1 or len(args) < 3:
+    die(2, "usage: gpu-share MB -- COMMAND [ARGS...]")
+try:
+    mb = int(args[0])
+except ValueError:
+    mb = args[0]            # "all" etc.: the broker refuses it with the reason
+path = os.environ.get("LOCAL_WORKER_GPU_SHARE_SOCKET")
+if not path:
+    die(75, "no gpu-share broker in this run (offline test mode or read-only turn)")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(path)
+except OSError as e:
+    die(75, f"cannot reach the gpu-share broker: {e}")
+req = {"mb": mb, "argv": args[2:], "cwd": os.getcwd(), "env": dict(os.environ)}
+socket.send_fds(s, [json.dumps(req).encode()], [0, 1, 2])
+buf = b""
+code = 75
+while True:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        msg = json.loads(line)
+        if "event" in msg:
+            if msg["event"] == "granted":
+                print(f"gpu-share: {mb} MB granted after {msg.get('after_s')} s", file=sys.stderr, flush=True)
+            continue
+        code = msg.get("exit", 75)
+        if code != 0 or msg.get("outcome") != "ok":
+            print(f"gpu-share: exit {code}: {msg.get('message')}", file=sys.stderr, flush=True)
+        sys.exit(code if 0 <= code < 256 else 1)
+die(75, "the broker closed the connection without a result")

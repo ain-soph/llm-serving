@@ -8,13 +8,14 @@
 #   gpu-lock try NAME [MB]      join/keep your place in the queue; take a share only if MB fits now
 #   gpu-lock heartbeat NAME     refresh your share during long sessions (stale after 60 min without one)
 #   gpu-lock release NAME       give your share back
-#   gpu-lock status             show holders, reserved/free MB, the queue and llama-swap's placeholders
+#   gpu-lock status             show holders, reserved/free MB, the queue, the resident models' shared headroom
+#                               ("resident: ... at most N MB ...") and llama-swap's placeholders
 #   gpu-lock sync               repair the llama-swap placeholders of the shared reservations (also done by every call)
 #   --via-swap (acquire/try/run) the share is for models llama-swap serves (e.g. local-worker): no placeholder for it
 #   --uses-resident (acquire/try; implies --via-swap) the share is for work on the resident model(s) through llama-swap
 #     (local-worker on qwen4-35b-a3b): MB = what the work adds beside their own capacity (local-worker: 1); while it is
 #     held or queued they are not unloaded for idle eviction, and it is granted only when they fit
-#   gpu-lock run NAME [MB] [--lease-min N] [--slices N] [--via-swap] -- COMMAND
+#   gpu-lock run NAME [MB] [--lease-min N] [--slices N] [--via-swap] [--fit-resident] -- COMMAND
 #     supervise one process group per slice and yield to waiting work between slices
 #   Add --eta-min MINUTES to acquire/try to publish an estimated GPU session length, or to heartbeat
 #   to update the estimated minutes remaining. gpu-top displays the estimates.
@@ -1155,6 +1156,9 @@ case $cmd in
       for t in $HOLDERS/*(N); do echo "  ${t:t}: $(mb_of $t) MB$([[ $(field $t ballast) == no ]] && echo ' (via llama-swap)'), $(sed -n '1s/^[0-9]* //p' $t), agent $(agent_of $t || true) (idle $(( $(now) - $(mtime $t) ))s)"; done
     fi
     echo -n "queue:"; for t in ${(f)"$(queue_order "$(now)" "$(grant_seq)")"}; do echo -n " ${t#*-}=$(mb_of "$QUEUE/$t")MB(waiting $(( $(now) - ${t%%-*} ))s)"; done; echo
+    # the shared headroom beside the resident models (read by local-worker's gpu-share broker and llm-collab's guard)
+    preload_info
+    (( PRELOAD_MB )) && echo "resident: $(preload_models | sed 's/,$//') $PRELOAD_MB MB; shared shares beside them at most $(resident_limit) MB in all while users are around (pool $POOL MB)"
     swap_line ;;
   *) echo "usage: gpu-lock run NAME [MB|all] [options] -- COMMAND | try|acquire NAME [MB|all] [--via-swap] [--uses-resident] [--fit-resident] [--priority LEVEL] [--eta-min MINUTES] | heartbeat NAME [--eta-min MINUTES] | release|cancel NAME | status | sync"; exit 2 ;;
 esac
