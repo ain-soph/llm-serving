@@ -22,7 +22,7 @@ Left open (no evict_cost can tell a waiting entry from an idle one of the same c
 and only one of them can stay beside Qwen4; a gpu-lock placeholder (evict_cost 1000000) in the way.
 
 The router model is a line-by-line port of llama-swap v273 internal/router/capacity.go evictionFor (single pool gpu).
-Run: .venv/bin/python -m unittest tests.test_lsw_eviction      (LSW_EXHAUSTIVE=1: every loaded multiset, ~10 min)
+Run: .venv/bin/python -m unittest tests.test_lsw_eviction      (LSW_EXHAUSTIVE=1: every loaded multiset, ~15 min)
 """
 import itertools
 import os
@@ -211,7 +211,7 @@ class StallScenarioTests(Setup):
         for w, t, o, ev, alt in bad:      # what is left needs a second image entry loaded
             self.assertTrue(any(x in self.callers for x in o), (w, o))
 
-    @unittest.skipUnless(os.environ.get("LSW_EXHAUSTIVE"), "set LSW_EXHAUSTIVE=1 (every loaded multiset, ~10 min)")
+    @unittest.skipUnless(os.environ.get("LSW_EXHAUSTIVE"), "set LSW_EXHAUSTIVE=1 (every loaded multiset, ~15 min)")
     def test_no_avoidable_stall_any_loaded_set(self):
         """Entries with the same (gpu, evict_cost) are interchangeable to the router except for id ties, which cannot
         involve the waiting entry (its cost is not a multiple of 10): enumerate multisets of those classes."""
