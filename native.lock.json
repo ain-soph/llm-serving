@@ -3,12 +3,12 @@
   "sources": {
     "strata": {
       "url": "https://github.com/ain-soph/Strata.git",
-      "revision": "e341c658b7ca1dbf4071c6abcff3ecf80f54f4e5",
+      "revision": "05fb7b91265baa90993773dcd1a336512c2e7f73",
       "license": "MIT"
     },
     "strata-qwen4": {
       "url": "https://github.com/ain-soph/Strata.git",
-      "revision": "e341c658b7ca1dbf4071c6abcff3ecf80f54f4e5",
+      "revision": "05fb7b91265baa90993773dcd1a336512c2e7f73",
       "license": "MIT"
     },
     "h3": {

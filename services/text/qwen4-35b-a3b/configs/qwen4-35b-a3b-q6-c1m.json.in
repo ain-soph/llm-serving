@@ -38,6 +38,7 @@
  "backend": "metal",
  "env": {
   "STRATA_METAL_STREAM": "0",
+  "STRATA_METAL_CHAIN": "1",
   "STRATA_HC_Q8": "0",
   "STRATA_PREFILL_CPU_SHARE": "0",
   "STRATA_METAL_MTP_GGUF": "@MODELS@/qwen4-35b-a3b/mtp-20261207/mtp-q8_0.gguf"

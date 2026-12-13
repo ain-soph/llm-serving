@@ -39,7 +39,7 @@
 | `qwen3.8-flash-next`（12-04 前默认，现按需） | 聊天、视觉、工具，262K × 2 路 | Strata Metal | AD-4.27 混合（专家 IQ4_NL／IQ3_S／IQ2_S，dense Q8_0，主体约 3.57 bpw），MTP Q2_0，KV INT8 | 69,500 | +68,468–68,489 MiB（11-24） | 按需（ttl 600，12-04 起；之前常驻） | — |
 | `qwen3.8-flash-next-uncensored` | 同上，去审查权重 | 同上 | 同上 | 69,500 | +65,684 MiB（11-22，chunk 2048 之前） | 按需，**本机常驻权重**（用户 11-28：永不归档） | 否（互斥） |
 | `hy4-flash` | 按需聊天、视觉，128K，一次一个请求 | Strata Hy4 Metal | SQ-64（路由专家约 3.0 bpw）+ Engram Q8（页缓存，不 wired），KV fp16 MLA | 71,000 | +68,037 MiB（服务峰值，11-23） | 按需，**归档**（122 GB，11-30） | **否**（分时切换） |
-| `qwen4-35b-a3b` | 按需聊天、视觉、工具、思考档位 off/low/high/xhigh，原生 1M（1,048,576）× 1 路 | Strata Metal（与 Flash-Next 共用 e341c658b 源码，独立 q4_lite 构建） | unsloth UD-Q6_K_XL：路由专家 Q6_K（6.56 bpw），dense Q8_0；n-gram 表 Q8_0（页缓存，不 wired）；MTP 草稿头 q8_0；KV INT8 | 51,000 | +48,325 MiB（917K token 请求，12-04）；+48,904（195K 测试会话） | **常驻（预加载，默认，12-04 起）**；本机权重约 51 GiB，主干另有归档副本 | **否**（分时切换） |
+| `qwen4-35b-a3b` | 按需聊天、视觉、工具、思考档位 off/low/high/xhigh，原生 1M（1,048,576）× 1 路 | Strata Metal（与 Flash-Next 共用 05fb7b912 源码，独立 q4_lite 构建，GPU 驱动解码轮开） | unsloth UD-Q6_K_XL：路由专家 Q6_K（6.56 bpw），dense Q8_0；n-gram 表 Q8_0（页缓存，不 wired）；MTP 草稿头 q8_0；KV INT8 | 51,000 | +48,325 MiB（917K token 请求，12-04）；+48,904（195K 测试会话） | **常驻（预加载，默认，12-04 起）**；本机权重约 51 GiB，主干另有归档副本 | **否**（分时切换） |
 | `qwen4-35b-a3b-uncensored` | AtomicChat 聊天、视觉与工具，1M × 1 路 | 同上 | AtomicChat AD-Q6_K，Q8_0 PLE，12 月 7 日 Q8_0 MTP，INT8 KV | 53,500 | +50,906 MiB（917K 输入） | 本机按需（ttl 600） | 否 |
 | `embeddinggemma-2` | 文本嵌入（RAG） | MLX | BF16 权重，FP32 激活 | 不占池（预留 3,160） | +2,680 MiB | **常驻** | 是 |
 | `embeddinggemma-2-multimodal` | 图片／音频／视频嵌入 | llama.cpp | BF16 | 3,500 | +2,996 MiB | 按需 | 是 |
@@ -86,6 +86,7 @@ Flash-Next 和两套 Qwen4 使用同一个 Strata 源码版本和 Python 服务�
 Metal 按模型几何构建两个可执行文件。两套 Qwen4 使用 `q4_lite`，Flash-Next 使用 `flash_next`。
 
 - Qwen4 继续使用 1,048,576 token 单槽。两套 Qwen4 的模型配置都指向 Qwen 12 月 7 日更新的 MTP。
+- 2026-12-13 起源码为 `05fb7b912`（fork `serving-unify`，release `chain-slim-05fb7b912-20261213`）。两套 Qwen4 开 `STRATA_METAL_CHAIN=1`（GPU 驱动的解码轮，短提示 decode 约 +10%，输出与关链相同）；Flash-Next 不开。
 - Flash-Next 继续使用每槽 262,144 token、双槽的紧凑批处理。
 - AtomicChat 使用 [发布者的 AD-Q6_K GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/220263cd4e7087d6f95292b1facd6445b2326a07) 的两个分片和 BF16 视觉投影。用共享 Strata 的 `terminal/tools/qwen4_split_gguf.py` 把第一个分片转换为 `trunk40.gguf`，用 `terminal/tools/iq_pack.py --compat-bf16` 生成 `pack/`。第二个分片直接作为 PLE 表。准备后的文件布局见 `models.required.json`。
 - MTP 从 [Qwen 的 1207 权重修订](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/e45bb9529f2e6c3f4c2c91984926a3e1619f296d) 提取。用共享 Strata 的 `terminal/tools/mtp_fetch.py fetch --repo` 指向该修订，再用 `mtp_pack.py --experts q8_0` 和 `mtp_rt.py` 生成 GGUF 和运行目录。
