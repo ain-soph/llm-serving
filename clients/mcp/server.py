@@ -7,7 +7,8 @@ Media (videos, images) is stored and served by the Mac Studio itself (its gatewa
 links handed out are PUBLIC/media/<id> (behind an optional authenticating proxy). Nothing is cached here.
 
 Tools: list_models, chat, web_search, fetch_url, generate_image, edit_image, generate_video, extend_video, get_video,
-transcribe, separate_vocals, speak, embed, rerank, decide, list_attachments, inspect_file, server_status.
+transcribe, analyze_audio, separate_vocals, speak, generate_music, get_music, embed, rerank, decide, list_attachments,
+inspect_file, server_status.
 - Models come from llama-swap's /v1/models (refreshed every minute, classified by its modalities); a "model" argument
   is a free string with a default, checked against the live list (an unknown id gets the list back), so a changed
   llama-swap config needs no restart here and no client has to re-fetch tool schemas.
@@ -70,15 +71,19 @@ PRESET_MODEL = {"fast": "minimax-h3-video-fast", "turbo": "minimax-h3-video-turb
 # Defaults per kind, in order of preference: an empty "model" argument takes the first one llama-swap lists. Never
 # an arbitrary other model: archived entries (qwen3.8-flash-next*, hy4-flash; 2026-12-13) are still listed, and a
 # request to one restores tens of GiB of weights and unloads the resident chat model (qwen4-35b-a3b since 2026-12-04).
+# Images: only models whose weights are on the Mac Studio (2026-12-13: z-image-turbo, text-to-image only;
+# minimax-h3-image(-pe), qwen-image-2.1*, flux-3-image-klein and moss-image-* are archived). "image-edit" = the default
+# of edit_image among models that take images: none is local now, so an empty model there asks for one; put
+# minimax-h3-image (then qwen-image-2.1-turbo) back here when its weights are local again.
 DEFAULT_MODEL = {"chat": ("qwen4-35b-a3b", "qwen4-35b-a3b-uncensored"), "asr": ("qwen3-asr-1.7b",),
-                 "embedding": ("embeddinggemma-2",), "image": ("minimax-h3-image",), "tts": ("qwen3-tts",),
-                 "rerank": ("qwen3-reranker-4b",), "decision": ("elephant-1",), "separation": ("bs-roformer-leap-xe",)}
-KINDS = ("chat", "image", "video", "asr", "tts", "separation", "embedding", "rerank", "decision")
-# Listed entries with no endpoint behind the tool their modalities suggest (shown by no tool): ace-music-v1-flash
-# (text->audio, but only its native /upstream/ace-music-v1-flash/api/sessions, no /v1/audio/speech), audio-analysis
-# (audio->text, but /v1/audio/{alignments,vad,...}, no transcription) and *-expander (a prompt-expansion LLM inside an
-# image pipeline, not an image model).
-HIDDEN = {"ace-music-v1-flash", "audio-analysis"}
+                 "embedding": ("embeddinggemma-2",), "image": ("z-image-turbo",), "image-edit": (),
+                 "tts": ("qwen3-tts",), "music": ("ace-music-v1-flash",), "rerank": ("qwen3-reranker-4b",),
+                 "decision": ("elephant-1",), "separation": ("bs-roformer-leap-xe",)}
+KINDS = ("chat", "image", "video", "asr", "tts", "music", "separation", "embedding", "rerank", "decision")
+# Listed entries with no endpoint behind the tool their modalities suggest (shown by no tool): audio-analysis
+# (audio->text, but /v1/audio/{alignments,vad,...}, no transcription; analyze_audio uses it) and *-expander (a
+# prompt-expansion LLM inside an image pipeline, not an image model).
+HIDDEN = {"audio-analysis"}
 # The model card's sampling ("Best Practices") per thinking state, as Strata's MODEL_CARD_SAMPLING["qwen4exp"] and
 # ["qwen4exp_q4_lite"] (terminal/serve/server_parts/http_api.py) have it. Since the 2026-12-13 release
 # (chain-slim-05fb7b912) Strata fills these in itself for a request without any sampling field; chat still sends the
@@ -110,9 +115,11 @@ mcp = MCPServer(
     "local-models",
     instructions=(
         "Tools backed by the user's own models on a Mac Studio: chat models, web search and page fetching, image "
-        "generation and editing (MiniMax-H3 up to 4096x4096; Qwen-Image 2.1 for text in images, masks and transparent "
-        "PNGs), video with synchronized sound (up to 15 s per render; longer by continuing with extend_video), "
-        "speech-to-text, text-to-speech (speak), vocal separation (separate_vocals: vocals and accompaniment of a "
+        "generation (Z-Image-Turbo) and editing (MiniMax-H3, Qwen-Image 2.1; archived, restored on first use), video "
+        "with synchronized sound (up to 15 s per render; longer by continuing with extend_video), "
+        "speech-to-text, text-to-speech (speak), songs with vocals or instrumentals from a description and lyrics "
+        "(generate_music), audio analysis (analyze_audio: speech / singing / music, sounds, speakers, recording "
+        "quality), vocal separation (separate_vocals: vocals and accompaniment of a "
         "song), text embeddings, reranking, decision probabilities (decide) and file "
         "inspection. Files the user attached "
         "in this chat are used automatically when a file argument is left empty (list_attachments shows them). "
@@ -120,7 +127,7 @@ mcp = MCPServer(
         "tell them the expected time, then call the tool once. Model arguments may be left empty for the default; "
         "list_models shows what is available right now. "
         "Showing media in the chat (Open WebUI renders only these forms; anything else appears as raw HTML text): "
-        "images as markdown ![image](URL). Audio from speak and separate_vocals is saved in the chat as "
+        "images as markdown ![image](URL). Audio from speak, generate_music and separate_vocals is saved in the chat as "
         "/api/v1/files/<id>/content: call "
         "display_file with that path when you have that tool (a playable card; then do not repeat the file in your "
         "reply), otherwise write the line <div><audio>URL</audio></div>. Videos (this server's /media/... .mp4 links, "
@@ -176,6 +183,8 @@ def kind_of(m):
         return "embedding"
     if "decisions" in outs or mid.startswith("drex"):
         return "decision"
+    if mid.startswith("ace-music"):
+        return "music"           # text->audio, but the native song API (generate_music), not /v1/audio/speech
     if "audio" in outs:
         return "separation" if ins == ["audio"] else "tts"
     if "video" in outs or "-video" in mid:
@@ -190,18 +199,36 @@ def kind_of(m):
 def default_model(kind, ids):
     """The first of DEFAULT_MODEL[kind] in `ids`; the first preference when the list is unknown (empty); else None."""
     prefs = DEFAULT_MODEL[kind]
-    return next((p for p in prefs if p in ids), None) if ids else prefs[0]
+    return next((p for p in prefs if p in ids), None) if ids else (prefs[0] if prefs else None)
 
 
-async def pick_model(kind, asked):
-    ids = [m["id"] for m in await live_models() if kind_of(m) == kind]
+def takes_images(m):
+    """Whether an image model accepts input images (can edit). Entries without declared input modalities
+    (flux-3-image-klein, moss-image-*) are let through: their server decides."""
+    ins = (m.get("architecture") or {}).get("input_modalities")
+    return not ins or "image" in ins
+
+
+async def pick_model(kind, asked, edit=False):
+    """The model id for a tool: `asked` if it is a live `kind` model, else the kind's default. edit=True (image
+    editing) keeps only image models that take images (z-image-turbo is text-to-image only)."""
+    models = [m for m in await live_models() if kind_of(m) == kind]
+    ids = [m["id"] for m in models if not edit or takes_images(m)]
     if not asked:
-        model = default_model(kind, ids)
+        model = default_model("image-edit" if edit else kind, ids)
         if model is None:
+            if edit:
+                raise ToolInputError(
+                    "no image-editing model is on the Mac Studio right now: the ones that edit (" + ", ".join(ids)
+                    + ") have their weights archived, and the first request restores them (several minutes, tens of "
+                    "GB). Ask the user, then pass model= one of them.")
             raise ToolInputError(f"no default {kind} model is available now; pass one of: {', '.join(ids)}")
         return model
     if asked in ids:
         return asked
+    if edit and asked in {m["id"] for m in models}:
+        raise ToolInputError(f"{asked} makes images from text only and cannot edit; image models that edit: "
+                             + ", ".join(ids))
     raise ToolInputError(f"unknown {kind} model {asked!r}; available now: {', '.join(ids) or 'none'}")
 
 
@@ -415,7 +442,7 @@ async def post_video(req):
 @mcp.tool()
 @friendly
 async def list_models() -> str:
-    """The models available on the Mac Studio right now, by use (chat, image, video, asr, embedding), with their
+    """The models available on the Mac Studio right now, by use (chat, image, video, asr, tts, music, ...), with their
     names and descriptions, plus the HTTP API they are served on (for agents that can make HTTP requests themselves).
     Model ids for the other tools come from here; left empty, each tool uses its default."""
     groups = {}
@@ -428,6 +455,8 @@ async def list_models() -> str:
         note = {"chat": f"tool: chat; HTTP API: {CHAT_ENDPOINTS}", "image": "tools: generate_image, edit_image",
                 "video": "tools: generate_video, extend_video (choose quality, not a model id)",
                 "asr": "tool: transcribe", "tts": "tool: speak; HTTP API: /v1/audio/speech",
+                "music": "tools: generate_music, get_music; HTTP API: the native ACE Music song API under "
+                         "/upstream/<id>/api/sessions",
                 "separation": "tool: separate_vocals; HTTP API: /v1/audio/separations",
                 "embedding": "tool: embed", "rerank": "tool: rerank; HTTP API: /v1/rerank",
                 "decision": "tool: decide; HTTP API: /v1/decisions (OpenAI) and /v1/systemone"}[kind]
@@ -578,27 +607,33 @@ def _qwen_extras(model, prompt_enhance, background):
 async def generate_image(prompt: str, size: str = "1024x1024", seed: int = -1, model: str = "",
                          prompt_enhance: Literal["", "off", "llm", "mflux"] = "",
                          background: Literal["auto", "transparent"] = "auto", ctx: Context = None) -> list:
-    """Generate an image. 1024x1024 takes ~10-20 s (MiniMax-H3) or ~9 s (Qwen-Image turbo).
+    """Generate an image from text. 1024x1024 takes ~5.5 s with the default Z-Image-Turbo (plus its loading time when it
+    is not loaded yet).
 
     Prompting: describe subject, composition, style, lighting and camera; put any text to render in quotes. For
     Qwen-Image a detailed English or Chinese description works best; short prompts gain from prompt_enhance="llm".
 
     Args:
         prompt: detailed description: subject, composition, style, lighting, text to render (if any)
-        size: WxH, e.g. 1024x1024, 1536x1024, 1024x1536, 2048x2048 (MiniMax-H3 up to 4096 per side), or "auto"
-            for Qwen-Image with prompt_enhance (the rewrite picks the aspect ratio)
+        size: WxH, e.g. 1024x1024, 1536x1024, 1024x1536, 2048x2048 (Z-Image 256-2048 per side; MiniMax-H3 up to 4096
+            per side), or "auto" for Qwen-Image with prompt_enhance (the rewrite picks the aspect ratio)
         seed: -1 for random
-        model: an image model id from list_models; empty = minimax-h3-image
+        model: an image model id from list_models; empty = z-image-turbo
         prompt_enhance: Qwen-Image only: "" = the model's default, "off", "llm" (rewritten by the chat model, best),
             "mflux" (rewritten by Qwen-Image's own text encoder)
         background: Qwen-Image only: "transparent" for an RGBA PNG with a transparent background
 
     Image models (pick with `model`; list_models shows what is up):
-        - minimax-h3-image (default): MiniMax-H3, any size up to 4096x4096, strong photorealism.
+        - z-image-turbo (default, on the Mac Studio): Z-Image-Turbo, 9 steps, 1024x1024 ~5.5 s, 2048x2048 ~34 s;
+          text-to-image only (no editing).
+        Archived (weights restored on the first request: several minutes; use them only when the user asks):
+        - minimax-h3-image: MiniMax-H3, any size up to 4096x4096, strong photorealism; minimax-h3-image-pe adds
+          the official prompt expansion (returns revised_prompt).
         - qwen-image-2.1-turbo: Qwen-Image 2.1, 8 steps, ~9 s at 1024x1024; best at rendering text (Chinese and
           English) inside images, masks and transparent backgrounds; 256-2752 per side, area up to 2400x1792.
-        - qwen-image-2.1-turbo-pe: the same, but a short prompt is first expanded by the chat model (+20-30 s).
+          qwen-image-2.1-turbo-pe: a short prompt is first expanded by the chat model (+20-30 s).
         - qwen-image-2.1: Qwen-Image 2.1 base, 40 steps (~30 s at 1024x1024).
+        - flux-3-image-klein, moss-image-sft, moss-image-base.
     """
     model = await pick_model("image", model)
     body = {"model": model, "prompt": prompt, "size": size, "n": 1, **_qwen_extras(model, prompt_enhance, background)}
@@ -630,14 +665,17 @@ async def edit_image(prompt: str, images: list[str] = [], size: str = "auto", se
             or a generated one). MiniMax-H3 takes up to 16, Qwen-Image up to 10.
         size: WxH or "auto" (the first image's size)
         seed: -1 for random
-        model: an image model id from list_models; empty = minimax-h3-image. qwen-image-2.1-turbo is fast (~10 s)
-            and keeps everything outside the edited region unchanged; good for text edits.
+        model: an image model id from list_models that takes images: minimax-h3-image, qwen-image-2.1-turbo (fast,
+            ~10 s, keeps everything outside the edited region unchanged; good for text edits), qwen-image-2.1,
+            flux-3-image-klein. Their weights are archived now: the first request restores them (several minutes),
+            so ask the user which one; empty = an editing model on the Mac Studio, an error while there is none.
+            z-image-turbo cannot edit.
         prompt_enhance: Qwen-Image only: "" = the model's default, "off", "llm" (the chat model looks at the images
             and rewrites the instruction), "mflux"
         background: Qwen-Image only: "transparent" for an RGBA PNG
     """
     refs = images or [""]
-    model = await pick_model("image", model)
+    model = await pick_model("image", model, edit=True)
     files = [("prompt", (None, prompt)), ("size", (None, size)), ("n", (None, "1")), ("model", (None, model))]
     files += [(k, (None, v)) for k, v in _qwen_extras(model, prompt_enhance, background).items()]
     if seed >= 0:
@@ -808,6 +846,188 @@ async def transcribe(audio: str = "", language: str = "", timestamps: bool = Fal
     if timestamps and d.get("segments"):
         return "\n".join(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text'].strip()}" for s in d["segments"])
     return d.get("text", "")
+
+
+# ---------------------------------------------------------------------------------------------------- audio analysis
+# llama-swap audio-analysis (services/audio/analysis/server.py), reached through the gateway's /v1/audio/<endpoint>
+# routes. One request per endpoint and model; the answers are condensed here into a few lines of text.
+ANALYSIS_ASPECTS = ("overview", "events", "sounds", "speakers", "quality", "voice")
+ANALYSIS_TIMEOUT = 1800
+
+
+def _ts(t):
+    t = float(t)
+    return f"{int(t // 60)}:{t % 60:04.1f}" if t >= 60 else f"{t:.1f}s"
+
+
+def _spans(segs, limit):
+    """"a-b, c-d, ..." for [[start, end], ...], at most `limit` (then how many more)."""
+    segs = [s for s in segs or [] if len(s) >= 2]
+    shown = ", ".join(f"{_ts(a)}-{_ts(b)}" for a, b in segs[:limit])
+    return shown + (f" (+{len(segs) - limit} more)" if len(segs) > limit else "") if segs else "none"
+
+
+def summarize_events(d, detail):
+    f = (d.get("files") or [{}])[0]
+    ev = f.get("events") or {}
+    parts = [f"{name} {round(100 * (ev[name].get('ratio') or 0))}%" for name in ("speech", "singing", "music")
+             if name in ev]
+    lines = ["Content (share of the time): " + ", ".join(parts)]
+    for name in ("speech", "singing", "music"):
+        if name in ev and ev[name].get("segments"):
+            lines.append(f"  {name}: {_spans(ev[name]['segments'], 30 if detail else 8)}")
+    return lines
+
+
+def summarize_tags(d, detail):
+    items = d.get("items") or []
+    if not items:
+        return ["Sounds: no answer"]
+    if len(items) == 1 or not detail:
+        top = items[0].get("top") or []
+        return ["Main sounds (AudioSet tags, probability): "
+                + ", ".join(f"{t['label']} {t['probability']:.2f}" for t in top[:5])]
+    lines = ["Sounds per 10 s window (top 3):"]
+    for it in items[:60]:
+        lines.append(f"  {_ts(it.get('start', 0))}-{_ts(it.get('end', 0))}: "
+                     + ", ".join(f"{t['label']} {t['probability']:.2f}" for t in (it.get("top") or [])[:3]))
+    if len(items) > 60:
+        lines.append(f"  (+{len(items) - 60} more windows)")
+    return lines
+
+
+def summarize_speakers(d, detail):
+    f = (d.get("files") or [{}])[0]
+    segs = f.get("segments") or []
+    talk = {}
+    for s in segs:
+        talk[s["speaker"]] = talk.get(s["speaker"], 0.0) + max(0.0, float(s["end"]) - float(s["start"]))
+    n = len(f.get("speakers") or talk)
+    lines = [f"Speakers: {n} (diarization, at most 8; labels only hold within this file)"
+             + ("" if not talk else "; talk time " + ", ".join(f"{k} {v:.0f} s" for k, v in talk.items()))]
+    limit = 60 if detail else 15
+    if segs:
+        lines.append("  who spoke when: " + ", ".join(
+            f"{s['speaker']} {_ts(s['start'])}-{_ts(s['end'])}" for s in segs[:limit])
+            + (f" (+{len(segs) - limit} more)" if len(segs) > limit else ""))
+    return lines
+
+
+def summarize_voice(d, detail):
+    f = (d.get("files") or [{}])[0]
+    segs = f.get("segments") or []
+    return [f"Voice activity: speech in {round(100 * (f.get('ratio') or 0))}% of the time, {len(segs)} stretches: "
+            + _spans(segs, 30 if detail else 10)]
+
+
+def summarize_aesthetics(d, detail):
+    it = (d.get("items") or [{}])[0]
+    sc = it.get("scores") or {}
+    names = {"PQ": "production quality", "PC": "production complexity", "CE": "content enjoyment",
+             "CU": "content usefulness"}
+    return ["Audiobox Aesthetics (1-10): " + ", ".join(f"{names[k]} {sc[k]:.1f}" for k in names if k in sc)]
+
+
+BROUHAHA_MIN_SPEECH_FRAMES = 60    # ~1 s of 16.875 ms frames: SNR and C50 are measured on speech
+
+
+def summarize_brouhaha(d, detail):
+    it = (d.get("items") or [{}])[0]
+    sc = it.get("scores") or {}
+    c50, snr = sc.get("C50"), sc.get("SNR")
+    frames = sc.get("speech_frames")
+    if frames is not None and frames < BROUHAHA_MIN_SPEECH_FRAMES:
+        # with under 10 speech frames the service falls back to all frames, which says nothing about a song or noise
+        return [f"Recording (Brouhaha): too little speech ({frames * 0.016875:.1f} s) to measure SNR and reverb "
+                f"(C50); both are speech measures"]
+    room = ("" if c50 is None else " (dry, close-miked)" if c50 > 40 else " (some room sound)" if c50 > 25
+            else " (clearly reverberant)" if c50 > 15 else " (very reverberant / distant)")
+    return [f"Recording (Brouhaha, over speech frames): SNR {snr:.0f} dB, C50 {c50:.0f} dB{room}, speech in "
+            f"{round(100 * (sc.get('speech_ratio') or 0))}% of the frames" if c50 is not None and snr is not None
+            else "Recording (Brouhaha): no speech frames to measure"]
+
+
+# aspect -> [(endpoint, form fields, summarizer)]
+ANALYSIS_CALLS = {
+    "events": [("events", {"probabilities": "none"}, summarize_events)],
+    "sounds": [("tags", {"top_k": "5"}, summarize_tags)],
+    "speakers": [("diarizations", {"probabilities": "none"}, summarize_speakers)],
+    "quality": [("quality", {"model": "audiobox-aesthetics"}, summarize_aesthetics),
+                ("quality", {"model": "brouhaha", "frames": "none"}, summarize_brouhaha)],
+    "voice": [("vad", {"probabilities": "none"}, summarize_voice)],
+}
+
+
+async def analysis_call(c, endpoint, fields, data, name):
+    """One audio-analysis request: its JSON, or {"error": text}. Requests over 30 s answer 200 at once and put a
+    later failure in the body, so the body is checked even on 200."""
+    r = await c.post(f"{LSW}/v1/audio/{endpoint}", data={**fields, "encoding": "base64"},
+                     files={"file": (name or "audio", data)}, headers=AUTH)
+    try:
+        d = r.json()
+    except ValueError:
+        d = {"error": r.text[:300] or f"HTTP {r.status_code}"}
+    if r.status_code != 200 or "error" in d:
+        e = d.get("error")
+        return {"error": f"HTTP {r.status_code}: " + (e.get("message", str(e)) if isinstance(e, dict) else str(e))}
+    return d
+
+
+@mcp.tool()
+@friendly
+async def analyze_audio(audio: str = "",
+                        aspects: list[Literal["overview", "events", "sounds", "speakers", "quality", "voice"]] = [
+                            "overview"],
+                        detail: bool = False, ctx: Context = None) -> str:
+    """Describe a recording without transcribing it: is there speech, singing or music and when; which sounds;
+    how many speakers and who spoke when; recording quality (noise, reverb, production quality). Specialised small
+    models (FireRedAED, CED AudioSet tags, Nemotron diarization, FireRedVAD, Audiobox Aesthetics, Brouhaha); any
+    length, a few seconds per hour of audio. Scores are for comparing recordings, not hard pass/fail limits. It
+    does not recognise emotions or describe content in words (use transcribe for the words).
+
+    Args:
+        audio: "" = the newest audio or video attachment in this chat, "att:N", or a URL / data: URL
+        aspects: any of "overview" (= events + sounds + quality), "events" (speech / singing / music share and
+            time ranges), "sounds" (top AudioSet sound tags), "speakers" (number of speakers, who spoke when),
+            "quality" (Audiobox production quality 1-10, SNR and C50 reverb in dB), "voice" (speech activity)
+        detail: true for longer time lines (more ranges, sound tags per 10 s window)
+    """
+    wanted = []
+    for a in aspects or ["overview"]:
+        for x in (("events", "sounds", "quality") if a == "overview" else (a,)):
+            if x not in ANALYSIS_CALLS:
+                raise ToolInputError(f"unknown aspect {x!r}; use: {', '.join(ANALYSIS_ASPECTS)}")
+            if x not in wanted:
+                wanted.append(x)
+    try:
+        data, name, _ = await resolve_input(audio, ctx, "audio", "audio")
+    except ToolInputError:
+        if audio:
+            raise
+        data, name, _ = await resolve_input("", ctx, "video", "audio")
+    calls = []
+    for a in wanted:
+        for endpoint, fields, summarize in ANALYSIS_CALLS[a]:
+            fields = dict(fields)
+            if a == "sounds" and detail:
+                fields.update(window="10", hop="10", top_k="3")
+            calls.append((a, endpoint, fields, summarize))
+    t0 = time.time()
+    async with httpx.AsyncClient(timeout=httpx.Timeout(ANALYSIS_TIMEOUT, connect=30)) as c:
+        answers = await heartbeat(ctx, asyncio.ensure_future(asyncio.gather(
+            *(analysis_call(c, endpoint, fields, data, name) for _, endpoint, fields, _ in calls))), "analysing", t0)
+    lines, duration = [], None
+    for (a, endpoint, fields, summarize), d in zip(calls, answers):
+        if "error" in d:
+            lines.append(f"{a}: failed ({d['error']})")
+            continue
+        duration = duration or (d.get("durations") or [None])[0]
+        try:
+            lines += summarize(d, detail)
+        except (KeyError, TypeError, ValueError, IndexError) as e:
+            lines.append(f"{a}: unexpected answer from /v1/audio/{endpoint} ({e})")
+    head = f"Audio analysis of {name if name not in ('', 'data') else 'the audio'}" + (f" ({duration:.1f} s)" if duration else "") + ":"
+    return "\n".join([head] + lines)
 
 
 @mcp.tool()
@@ -1019,6 +1239,280 @@ async def speak(text: str, voice: str = "", instructions: str = "", model: str =
     else:
         out.append(f"Speech ready (~{seconds:.0f} s, {kind}), attached above as audio.")
     return out
+
+
+# ---------------------------------------------------------------------------------------------------- music
+# ACE Music V1 Flash (llama-swap ace-music-v1-flash; services/audio/ace-music/server.py): only its native song API,
+# under /upstream/<id>/api/sessions. Any request there loads the model (16000 MB, beside the resident chat model).
+MUSIC_RATE, MUSIC_CHANNELS = 48000, 2
+PCM_MAX_FRAMES = 1_536_000           # one /pcm request covers at most 32 s
+MUSIC_WAIT = 900                     # the wrapper's wait=1 deadline (then 202)
+MUSIC_PROMPT_MAX = 4096              # caption + lyrics, characters
+HEARTBEAT_S, SONG_POLL_S = 10.0, 3.0
+SONG_ID = re.compile(r"[0-9a-f]{32}")
+SONG_DONE = ("complete", "stopped")
+MUSIC_FORMATS = {"wav": ("wav", "audio/wav", "wav"), "flac": ("flac", "audio/flac", "flac"),
+                 "mp3": ("mp3", "audio/mpeg", "mpeg")}      # ext, content type, MCP Audio format
+
+
+def music_base(model):
+    return f"{LSW}/upstream/{model}/api/sessions"
+
+
+def float_wav(pcm, rate=MUSIC_RATE, channels=MUSIC_CHANNELS):
+    """A WAV (WAVE_FORMAT_IEEE_FLOAT, 32-bit, with the fact chunk float WAVs need) around raw f32le interleaved PCM."""
+    import struct
+    frames = len(pcm) // (4 * channels)
+    fmt = struct.pack("<HHIIHHH", 3, channels, rate, rate * 4 * channels, 4 * channels, 32, 0)
+    body = (b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"fact" + struct.pack("<II", 4, frames)
+            + b"data" + struct.pack("<I", len(pcm)) + pcm)
+    return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WAVE" + body
+
+
+def music_body(caption, lyrics, duration, seed, count, bpm, keyscale):
+    """The POST /api/sessions body (ToolInputError for what the service would refuse)."""
+    if not caption.strip():
+        raise ToolInputError("caption: describe the song (style, instruments, mood, voice, tempo)")
+    if len(caption) + len(lyrics) > MUSIC_PROMPT_MAX:
+        raise ToolInputError(f"caption + lyrics are {len(caption) + len(lyrics)} characters; the model takes at most "
+                             f"{MUSIC_PROMPT_MAX}: shorten them")
+    body = {"caption": caption}
+    if lyrics.strip():
+        body["lyrics"] = lyrics
+    if duration > 0:
+        body["duration"] = body["max_duration"] = max(1.0, min(600.0, float(duration)))
+    if seed >= 0:
+        body["seed"] = int(seed)
+    n = max(1, min(4, int(count)))
+    if n > 1:
+        body["batch"] = body["concurrency"] = n
+    if bpm > 0:
+        body["bpm"] = bpm
+    if keyscale.strip():
+        body["keyscale"] = keyscale.strip()
+    return body
+
+
+def song_info(events):
+    """From a song's events: total samples, the plan's metadata, the last error message and the generation time."""
+    info = {"samples": 0, "metadata": {}, "error": "", "elapsed": None}
+    for e in events:
+        kind = e.get("event")
+        if kind == "audio":
+            info["samples"] = max(info["samples"], int(e.get("end") or 0))
+        elif kind == "status" and e.get("samples"):
+            info["samples"] = int(e["samples"])
+        elif kind == "metadata":
+            info["metadata"] = e.get("metadata") or {}
+        elif kind == "error":
+            info["error"] = e.get("message") or ""
+        if e.get("elapsed") is not None:
+            info["elapsed"] = e["elapsed"]
+    return info
+
+
+async def song_events(c, base, sid):
+    """All events of a song (the API pages them 256 at a time)."""
+    out, since = [], 0
+    while True:
+        r = await c.get(f"{base}/{sid}/events", params={"since": since}, headers=AUTH)
+        r.raise_for_status()
+        page = r.json().get("events") or []
+        out += page
+        if len(page) < 256:
+            return out
+        since = page[-1].get("seq", since + len(page))
+
+
+async def song_audio(c, base, sid, fmt, samples):
+    """The song as bytes: "wav" = the model's raw 32-bit float stereo 48 kHz samples (fetched as /pcm pieces of at
+    most 32 s, in the final mix), "flac" / "mp3" = the service's own files."""
+    if fmt != "wav":
+        r = await c.get(f"{base}/{sid}/{fmt}", headers=AUTH)
+        if r.status_code != 200:
+            raise RuntimeError(f"song {sid}: the {fmt} file failed (HTTP {r.status_code}): {r.text[:200]}")
+        return r.content
+    if samples <= 0:
+        raise RuntimeError(f"song {sid} has no audio yet")
+    pcm = bytearray()
+    for start in range(0, samples, PCM_MAX_FRAMES):
+        end = min(samples, start + PCM_MAX_FRAMES)
+        r = await c.get(f"{base}/{sid}/pcm", params={"start": start, "end": end, "mix": "track"}, headers=AUTH)
+        if r.status_code != 200:
+            raise RuntimeError(f"song {sid}: samples {start}-{end} failed (HTTP {r.status_code}): {r.text[:200]}")
+        if len(r.content) != (end - start) * 4 * MUSIC_CHANNELS:
+            raise RuntimeError(f"song {sid}: samples {start}-{end} came back with {len(r.content)} bytes")
+        pcm += r.content
+    return float_wav(bytes(pcm))
+
+
+async def heartbeat(ctx, task, label, t0, every=None):
+    """Await `task`, sending a progress notification every `every` s (and a log line each minute) so clients keep
+    the call open, as wait_video does."""
+    last_log, every = time.time(), every or HEARTBEAT_S
+    while True:
+        try:
+            done, _ = await asyncio.wait({task}, timeout=every)
+        except asyncio.CancelledError:      # the client went away: do not leave the request running here
+            task.cancel()
+            raise
+        if done:
+            return task.result()
+        if ctx:
+            el = time.time() - t0
+            await ctx.report_progress(el, None, f"{label}, {int(el)} s")
+            if time.time() - last_log > 60:
+                await ctx.info(f"{label}, {int(el)} s")
+                last_log = time.time()
+
+
+async def wait_song(c, base, sid, ctx, t0, deadline=None):
+    """Follow a song until it ends; a paused one (its model was unloaded or someone paused it) is resumed.
+    Returns the song object; status still running etc. when `deadline` seconds passed."""
+    song, deadline = {"id": sid, "status": "running"}, deadline or MUSIC_WAIT
+    while time.time() - t0 < deadline:
+        r = await c.get(f"{base}/{sid}", headers=AUTH)
+        r.raise_for_status()
+        song = r.json()
+        st = song.get("status")
+        if st in SONG_DONE or st == "failed":
+            return song
+        if st == "paused":
+            (await c.post(f"{base}/{sid}/resume", json={}, headers=AUTH)).raise_for_status()
+        if ctx:
+            el = time.time() - t0
+            await ctx.report_progress(el, None, f"composing ({st}), {int(el)} s")
+        await asyncio.sleep(SONG_POLL_S)
+    return song
+
+
+async def deliver_songs(c, base, songs, fmt, ctx, t0):
+    """MCP result for finished / unfinished songs: each finished one stored in the Open WebUI chat (or inline
+    audio for other clients) with a summary line."""
+    ext, ctype, afmt = MUSIC_FORMATS[fmt]
+    out, lines, saved = [], [], False
+    for song in songs:
+        sid, st = song.get("id", ""), song.get("status")
+        events = await song_events(c, base, sid) if sid else []
+        info = song_info(events)
+        if st not in SONG_DONE:
+            why = f": {info['error']}" if st == "failed" and info["error"] else ""
+            lines.append(f"Song {sid}: {st}{why}" + ("" if st == "failed" else
+                         f" (not finished; call get_music with song_id {sid} later)"))
+            continue
+        data = await song_audio(c, base, sid, fmt, info["samples"])
+        opts, meta = song.get("options") or {}, info["metadata"]
+        title = (song.get("song") or {}).get("title") or "song"
+        seconds = info["samples"] / MUSIC_RATE
+        name = (re.sub(r"[^\w-]+", "-", title).strip("-")[:60] or "song") + f"-{opts.get('seed', sid[:8])}.{ext}"
+        url = await owui_upload(ctx, data, name, ctype)
+        plan = ", ".join(f"{k} {meta[k]}" for k in ("bpm", "keyscale", "timesignature", "language")
+                         if meta.get(k) not in (None, "", "unknown"))
+        caption = (meta.get("caption") or "").strip()
+        took = info["elapsed"] if info["elapsed"] is not None else time.time() - t0
+        kind = {"wav": "WAV 32-bit float, 48 kHz stereo", "flac": "FLAC, 48 kHz stereo",
+                "mp3": "MP3 320 kbit/s"}[fmt]
+        line = (f"\"{title}\": {seconds:.1f} s, {kind}, seed {opts.get('seed')}"
+                + (f", {plan}" if plan else "") + f", generated in {took:.0f} s, song id {sid}"
+                + (f"\n  the model's plan: {caption[:300]}{'...' if len(caption) > 300 else ''}" if caption else ""))
+        if url:
+            saved = True
+            lines.append(f"{line}\n  saved in this chat: {url}")
+        else:
+            out.append(Audio(data=data, format=afmt))
+            lines.append(f"{line}\n  attached above as audio")
+    head = "\n".join(lines)
+    if saved:
+        head += ("\nTo let the user play them, call display_file once per file path above (Open WebUI's built-in tool: "
+                 "a playable card; then do not repeat the files in your reply). If you have no display_file tool, put "
+                 "one line per file in your reply, each alone with a blank line before and after it: "
+                 "<div><audio>URL</audio></div>\nNever write <audio controls src=...>: Open WebUI ignores the src "
+                 "attribute and shows the tag as raw text.")
+    if any(s.get("status") in SONG_DONE for s in songs):
+        head += ("\nOffer what can come next: get_music fetches a song again (another format), the same request "
+                 "with another seed gives a new version.")
+    out.append(head)
+    return out
+
+
+@mcp.tool()
+@friendly
+async def generate_music(caption: str, lyrics: str = "", duration: float = 0, seed: int = -1, count: int = 1,
+                         bpm: float = 0, keyscale: str = "",
+                         output_format: Literal["wav", "flac", "mp3"] = "wav", model: str = "",
+                         ctx: Context = None) -> list:
+    """Make a whole song, with vocals or instrumental, from a description and lyrics (ACE Music V1 Flash: 48 kHz
+    stereo, up to 10 minutes). Agree on style, lyrics and length with the user first. Time: a 30-60 s song ~7-15 s,
+    180 s ~22 s, plus ~20 s when the model is not loaded yet. Returns the model's own output by default: WAV 32-bit
+    float, 48 kHz stereo (about 23 MB per minute); every format is loudness-matched to -16 LUFS by the service.
+
+    Args:
+        caption: what it should sound like: genre, instruments, mood, voice (e.g. "warm female vocal"), tempo;
+            English or Chinese. The model writes its own detailed plan from it.
+        lyrics: lyrics with section tags such as [Verse], [Chorus], [Bridge] on their own lines; "" = instrumental.
+            caption + lyrics at most 4096 characters.
+        duration: target length in seconds (up to 600); 0 = the model decides
+        seed: -1 for random; the same seed and inputs give the same song
+        count: 1-4 versions at once (seeds seed, seed+1, ...)
+        bpm: tempo, 0 = the model's choice
+        keyscale: key, e.g. "A minor" or "B♭ major"; "" = the model's choice
+        output_format: "wav" (default, 32-bit float, lossless), "flac" (lossless, ~10 MB per minute) or "mp3"
+            (320 kbit/s); only ask for mp3 when the user wants smaller files
+        model: a music model id from list_models; empty = ace-music-v1-flash
+    """
+    model = await pick_model("music", model)
+    body = music_body(caption, lyrics, duration, seed, count, bpm, keyscale)
+    base, t0 = music_base(model), time.time()
+    if ctx:
+        await ctx.info("composing")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(MUSIC_WAIT + 60, connect=30)) as c:
+        r = await heartbeat(ctx, asyncio.ensure_future(
+            c.post(base, params={"wait": "1"}, json=body, headers=AUTH)), "composing", t0)
+        try:
+            d = r.json()
+        except ValueError:
+            d = {}
+        if r.status_code not in (200, 202) or "id" not in d:
+            msg = d.get("error") if isinstance(d.get("error"), str) else (d.get("error") or {}).get("message")
+            return [f"Error: music generation failed (HTTP {r.status_code}): {msg or r.text[:300]}"]
+        ids = d.get("batch") or [d["id"]]
+        results = d.get("results") or {}
+        songs = []
+        for sid in ids:
+            song = results.get(sid) or {"id": sid, "status": d.get("status") if sid == d["id"] else "queued"}
+            if song.get("status") not in SONG_DONE and song.get("status") != "failed":
+                # 202 (still running after the service's wait) or paused (unloaded mid-song): follow it a bit more
+                song = await wait_song(c, base, sid, ctx, t0, deadline=MUSIC_WAIT + 300)
+            songs.append(song)
+        return await deliver_songs(c, base, songs, output_format, ctx, t0)
+
+
+@mcp.tool()
+@friendly
+async def get_music(song_id: str, output_format: Literal["wav", "flac", "mp3"] = "wav", model: str = "",
+                    ctx: Context = None) -> list:
+    """Fetch a song made by generate_music again (e.g. in another format), or wait for one that was not finished
+    when generate_music returned (a paused one is resumed). Loads the music model if it is not loaded (~20 s).
+
+    Args:
+        song_id: the song id (32 hex characters) from generate_music
+        output_format: "wav" (default, 32-bit float), "flac" or "mp3"
+        model: a music model id from list_models; empty = ace-music-v1-flash
+    """
+    sid = (song_id or "").strip().lower()
+    if not SONG_ID.fullmatch(sid):
+        raise ToolInputError("song_id: the 32-character hex id generate_music returned")
+    model = await pick_model("music", model)
+    base, t0 = music_base(model), time.time()
+    async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=30)) as c:
+        r = await c.get(f"{base}/{sid}", headers=AUTH)
+        if r.status_code == 404:
+            return [f"No song {sid}."]
+        r.raise_for_status()
+        song = r.json()
+        if song.get("status") not in SONG_DONE and song.get("status") != "failed":
+            song = await wait_song(c, base, sid, ctx, t0)
+        return await deliver_songs(c, base, [song], output_format, ctx, t0)
 
 
 @mcp.tool()

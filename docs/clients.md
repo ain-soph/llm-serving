@@ -487,18 +487,20 @@ Mac mini 流水线接入要点：网关地址 `http://<Mac Studio>:8080`（或�
 ## MCP 服务（`clients/mcp/server.py`）
 
 把本机模型包装成 MCP 工具（streamable HTTP，`/mcp`，Bearer 令牌）。工具：`list_models`、`chat`、`web_search`、`fetch_url`、
-`generate_image`／`edit_image`、`generate_video`／`extend_video`／`get_video`、`transcribe`、`separate_vocals`、`speak`、`embed`、`rerank`、`decide`、
-`list_attachments`、`inspect_file`、`server_status`。
+`generate_image`／`edit_image`、`generate_video`／`extend_video`／`get_video`、`transcribe`、`analyze_audio`、`separate_vocals`、`speak`、
+`generate_music`／`get_music`、`embed`、`rerank`、`decide`、`list_attachments`、`inspect_file`、`server_status`。
 
 | 工具 | 后端 | 默认 |
 | --- | --- | --- |
 | `chat` | `/v1/chat/completions` | `qwen4-35b-a3b`（常驻模型；2026-12-13 起，之前是 `qwen3.8-flash-next`）；`model` 留空时按偏好表取第一个在列的（`qwen4-35b-a3b`，再 `qwen4-35b-a3b-uncensored`），都不在就报错列出可选 ID，**不再退回列表里第一个模型**（那会是已归档的 `hy4-flash`／Flash-Next，一次请求就从 mini 恢复几十 GiB 权重并换下常驻模型）。归档的 `qwen3.8-flash-next*`、`hy4-flash` 只在明确指定时使用。`qwen4-35b-a3b*`、`qwen3.8-flash-next*` 按思考状态带模型卡采样（服务端 12-13 的版本也会自己补齐，这里只为让调用方的 `temperature` 覆盖在各入口一致） |
-| `list_models` | `/v1/models`（每分钟刷新） | 按模态分组；没有对应工具接口的入口不列出、各工具也不接受（2026-12-13）：`ace-music-v1-flash`（只有原生 `/upstream/ace-music-v1-flash/api/sessions`）、`audio-analysis`（`/v1/audio/{alignments,vad,…}`，不是转写）、`*-expander`（生图管道里的提示词扩写模型）。测试 `clients/mcp-tests/test_model_kinds.py`、`test_chat_sampling.py`（本机，不公开；冻结的模型列表 `models-20261213.json`） |
+| `list_models` | `/v1/models`（每分钟刷新） | 按模态分组；没有对应工具接口的入口不列出、各工具也不接受（2026-12-13）：`audio-analysis`（`/v1/audio/{alignments,vad,…}`，不是转写；由 `analyze_audio` 使用）、`*-expander`（生图管道里的提示词扩写模型）。`ace-music-v1-flash` 单独成类 `music`（`generate_music`）。测试 `clients/mcp-tests/test_model_kinds.py`、`test_chat_sampling.py`、`test_music.py`、`test_analyze_audio.py`（本机，不公开；冻结的模型列表 `models-20261213.json`） |
+| `generate_music`／`get_music` | 原生 ACE Music 接口 `/upstream/<id>/api/sessions`（2026-12-13） | `ace-music-v1-flash`（16000 MB，能和常驻 Qwen4 同驻）。`caption`（风格、乐器、情绪、人声、速度）、`lyrics`（带 `[Verse]`／`[Chorus]` 标签，空 = 纯音乐；两者合计 ≤ 4096 字符，本地先查）、`duration`（0 = 模型决定，最长 600 s）、`seed`、`count` 1–4（`batch` + `concurrency`）、`bpm`、`keyscale`。发 `POST …?wait=1`（包装层最多等 900 s），等待中每 10 s 发进度通知保活；回 202 或歌曲 `paused`（被换出）时改为每 3 s 查一次状态、`paused` 就 `resume`，仍没完成就告诉模型稍后调 `get_music(song_id)`；`failed` 给出最后一条 error 事件。`output_format` 默认 `wav`：按 `/pcm` 每 32 s 一块取原始 f32（`mix=track`，即最终响度）拼成 32 位浮点 WAV（48 kHz 立体声，约 23 MB／分钟，带 fact 块）；`flac`、`mp3` 取服务自己的文件（三种都归一到 −16 LUFS）。展示方式同 `speak`（存进 Open WebUI 对话文件库 + `display_file`；其他客户端内嵌音频）。摘要：标题、实际时长、seed、计划的 bpm／调性／语言、扩写后的 caption、耗时、song id。`get_music` 重取文件（可换格式）或等没完成的歌；对 `/upstream/ace-music-v1-flash/…` 的任何请求都会把模型加载起来。`retake` 暂未接 |
+| `analyze_audio` | 网关 `/v1/audio/{events,tags,diarizations,quality,vad}` → `audio-analysis`（2026-12-13） | `aspects`：`overview`（= events + sounds + quality，默认）、`events`（说话／唱歌／音乐占比和区间）、`sounds`（AudioSet 标签前 5；`detail=true` 时每 10 s 窗前 3）、`speakers`（分说话人：人数、发言时长、谁在何时说）、`quality`（Audiobox Aesthetics PQ／PC／CE／CU + Brouhaha SNR／C50 混响，按 C50 分档说明）、`voice`（VAD）。音频解析同 `transcribe`（附件／`att:N`／URL／data URL，视频取音轨），multipart 上传，各请求都带 `encoding=base64`、`probabilities=none`／`frames=none`，只把几行文字交给模型；一个方面失败（包括先回 200、错误写在正文里的长请求）只在那一行报错，其他照常。没有情感识别 |
 | `speak` | `/v1/audio/speech` | `qwen3-tts`、`vivian`；`-design` 用 `instructions` 描述音色（粤语用它）；`-clone` 用参考音频 + 文字稿；`fish-drama-3` 可给参考音频 / 文字稿列表（多说话人，见上节）；`output_format` 默认 `wav`（模型原样的 32 位浮点，24 kHz 约 5.8 MB／分钟），可选 `flac`（24 位）、`mp3`／`aac`／`opus`（最高码率）；2026-11-29 以前固定 MP3 128k |
 | `separate_vocals` | `/v1/audio/separations` | `bs-roformer-leap-xe`；`stems` = both／vocals／instrumental，`output_format` 默认 wav（32 位浮点，见上节） |
 | `rerank` | `/v1/rerank` | `qwen3-reranker-4b`，返回按分数排序的 `[{index, score, text}]` |
 | `decide` | `/v1/decisions`（或 SystemOne） | `elephant-1`（能与聊天模型共存）；`joey-1`（2B，最快，也能共存，16K token 约 0.95 s）；`mammoth-1` 会卸下聊天模型 |
-| `generate_image`／`edit_image` | `/v1/images/*` | `prompt_enhance`、`background=transparent` 只对 `qwen-image-*` 生效（transparent 返回 RGBA，默认 `auto` 为 RGB），返回 `revised_prompt` |
+| `generate_image`／`edit_image` | `/v1/images/*` | 默认只取权重在本机的模型（2026-12-13）：`generate_image` 留空 = `z-image-turbo`（之前是 `minimax-h3-image`，12-03 起已归档，留空调用会先从 mini 恢复权重）。`edit_image` 只接受输入含图片的模型（`z-image-turbo` 只能文生图，指定它会报错）；能编辑的 `minimax-h3-image`、`qwen-image-2.1*`、`flux-3-image-klein` 现在都已归档，所以留空时报错并列出可选 ID，让模型先问用户，不自动恢复。偏好表 `DEFAULT_MODEL["image"]`／`["image-edit"]`，权重恢复后把 ID 加回去。`prompt_enhance`、`background=transparent` 只对 `qwen-image-*` 生效（transparent 返回 RGBA，默认 `auto` 为 RGB），返回 `revised_prompt` |
 | `extend_video` | `/v1/videos`（`extend_from` 或上传 `video`） | `context_seconds` 默认 3，夹到 2.34–8（服务端下限 56 帧 = 2.33 s，由 24 fps 与 h3 的 5+17k 帧规则推出；以前夹到 2 s，必然失败）；`seconds` 1–13，再按 362 帧上限减去上下文帧数夹住 |
 
 **在 Open WebUI 里显示媒体**（0.13.5 实测/核对源码，2026-11-27；工具返回文案和 MCP `instructions` 都按此写）：
@@ -507,7 +509,7 @@ Mac mini 流水线接入要点：网关地址 `http://<Mac Studio>:8080`（或�
 issue open-webui#34074）。所以：
 
 - 图片：markdown `![image](URL)`。
-- `speak` 的语音：默认 32 位浮点 WAV（长度字段补成真实值后）存进对话文件库（`/api/v1/files/<id>/content`；浏览器能直接播放），
+- `speak` 的语音（`generate_music`、`separate_vocals` 同样）：默认 32 位浮点 WAV（长度字段补成真实值后）存进对话文件库（`/api/v1/files/<id>/content`；浏览器能直接播放），
   模型调用 Open WebUI 内置工具 `display_file` 显示可播放的文件卡片（模型开着内置工具时才有这个工具）；没有时写一行
   `<div><audio>URL</audio></div>`。有对话文件库时工具结果里不再内嵌音频（MCP 返回里的音频内容 Open WebUI 只接受 WAV，不出播放器）；
   其他 MCP 客户端收到内嵌音频。
@@ -538,6 +540,13 @@ python clients/mcp-tests/mcp_call.py http://127.0.0.1:8000/mcp <token> '[["list_
 ```
 
 MCP 服务在容器里运行（Python 3.12，`clients/mcp/requirements.txt`），不用部署环境 `.venv`。
+
+没有 Open WebUI 对话上下文的客户端收到内嵌音频（`speak`、`separate_vocals`、`generate_music`、`get_music`）。默认的 32 位浮点 WAV 很大
+（20 s 立体声歌曲 7.7 MB，base64 后约 10 MB）：Python MCP SDK 的客户端默认每个 SSE 事件最多 1 MiB，超过会报
+“Server-sent event exceeded the 1048576 byte limit”，需要 `streamable_http_client(..., max_sse_event_size=None)`。
+2026-12-13 实测（容器内客户端，经网关）：20 s 纯音乐 `generate_music` 端到端 19.9 s（含 ACE 冷启动；生成本身 7 s），WAV 头
+为 IEEE float／2 声道／48 kHz／32 位；`get_music` 取 FLAC 0.4 s；`analyze_audio` 三类（overview + speakers + voice）11.3 s（含
+audio-analysis 冷启动）；全程 `qwen4-35b-a3b` 保持加载。
 
 ## 已知限制（2026-11-23）
 

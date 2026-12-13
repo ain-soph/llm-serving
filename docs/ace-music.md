@@ -18,6 +18,12 @@ curl -fsS "$base/api/sessions/$SONG_ID/flac" \
 
 省略 `wait=1` 可立即拿到会话 ID，再用 `GET /api/sessions/$SONG_ID` 或 `GET /api/sessions/$SONG_ID/events?since=0` 查询。异步任务可能随显存换出而暂停，可调用同一会话的 `POST /api/sessions/$SONG_ID/resume` 接续。使用 `lyrics` 提供歌词，`duration` 指定目标秒数。HTTP 响应里的资源路径相对于该模型的 `/upstream/ace-music-v1-flash` 前缀。[官方请求字段](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/v0.1.0/docs/API.md)
 
+## MCP 工具（2026-12-13）
+
+聊天模型经 llm-mcp 的 `generate_music`（描述、歌词、时长、seed、1–4 首）和 `get_music`（重取文件或等没完成的歌）使用它，
+默认返回 32 位浮点 WAV（由 `/pcm` 原始样点拼成），也可选 `flac`、`mp3`；在 Open WebUI 里存进对话文件库、用 `display_file` 播放。
+细节见 `docs/clients.md` 的“MCP 服务”。
+
 ## 恢复运行文件
 
 从仓库根目录运行以下命令。Python 依赖由共享的 `uv.lock` 固定。模型和原生程序分别固定到官方快照和 v0.1.0 发布包。
