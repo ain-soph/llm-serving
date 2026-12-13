@@ -236,7 +236,6 @@
 !/platform/llama-swap/conf.d/
 !/platform/launchd/
 !/platform/agent-bridge/local-worker/
-!/services/subtitles/
 
 # private or generated even inside public directories
 __pycache__/
