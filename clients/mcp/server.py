@@ -73,11 +73,14 @@ PRESET_MODEL = {"fast": "minimax-h3-video-fast", "turbo": "minimax-h3-video-turb
 # request to one restores tens of GiB of weights and unloads the resident chat model (qwen4-35b-a3b since 2026-12-04).
 # Images: only models whose weights are on the Mac Studio (2026-12-13: z-image-turbo, text-to-image only, and
 # minimax-h3-image(-pe), restored 13:00; qwen-image-2.1*, flux-3-image-klein and moss-image-* are archived).
-# "image-edit" = the default of edit_image among models that take images: minimax-h3-image (up to 16 references,
-# 1 reference 1024² ~9 s, fits beside the resident chat model). Not minimax-h3-image-pe: its prompt expander
-# (30000 MB) unloads the resident chat model. Add qwen-image-2.1-turbo after it when its weights are local again.
+# "image" = generate_image's default: minimax-h3-image (2026-12-13; 1024² 3.2 s vs z-image-turbo 5.5 s, 10000 MB,
+# fits beside the resident chat model), z-image-turbo when H3 is not listed. "image-edit" = the default of
+# edit_image among models that take images: minimax-h3-image (up to 16 references, 1 reference 1024² ~9 s). Never
+# minimax-h3-image-pe: its prompt expander (30000 MB) unloads the resident chat model. Add qwen-image-2.1-turbo
+# after H3 in "image-edit" when its weights are local again.
 DEFAULT_MODEL = {"chat": ("qwen4-35b-a3b", "qwen4-35b-a3b-uncensored"), "asr": ("qwen3-asr-1.7b",),
-                 "embedding": ("embeddinggemma-2",), "image": ("z-image-turbo",), "image-edit": ("minimax-h3-image",),
+                 "embedding": ("embeddinggemma-2",), "image": ("minimax-h3-image", "z-image-turbo"),
+                 "image-edit": ("minimax-h3-image",),
                  "tts": ("qwen3-tts",), "music": ("ace-music-v1-flash",), "rerank": ("qwen3-reranker-4b",),
                  "decision": ("elephant-1",), "separation": ("bs-roformer-leap-xe",)}
 KINDS = ("chat", "image", "video", "asr", "tts", "music", "separation", "embedding", "rerank", "decision")
@@ -116,7 +119,7 @@ mcp = MCPServer(
     "local-models",
     instructions=(
         "Tools backed by the user's own models on a Mac Studio: chat models, web search and page fetching, image "
-        "generation (Z-Image-Turbo, MiniMax-H3) and editing (MiniMax-H3; Qwen-Image 2.1 archived), video "
+        "generation (MiniMax-H3, Z-Image-Turbo) and editing (MiniMax-H3; Qwen-Image 2.1 archived), video "
         "with synchronized sound (up to 15 s per render; longer by continuing with extend_video), "
         "speech-to-text, text-to-speech (speak), songs with vocals or instrumentals from a description and lyrics "
         "(generate_music), audio analysis (analyze_audio: speech / singing / music, sounds, speakers, recording "
@@ -611,7 +614,7 @@ def _qwen_extras(model, prompt_enhance, background):
 async def generate_image(prompt: str, size: str = "1024x1024", seed: int = -1, model: str = "",
                          prompt_enhance: Literal["", "off", "llm", "mflux"] = "",
                          background: Literal["auto", "transparent"] = "auto", ctx: Context = None) -> list:
-    """Generate an image from text. 1024x1024 takes ~5.5 s with the default Z-Image-Turbo (plus its loading time when it
+    """Generate an image from text. 1024x1024 takes ~3 s with the default MiniMax-H3 (plus its loading time when it
     is not loaded yet).
 
     Prompting: describe subject, composition, style, lighting and camera; put any text to render in quotes. For
@@ -622,17 +625,18 @@ async def generate_image(prompt: str, size: str = "1024x1024", seed: int = -1, m
         size: WxH, e.g. 1024x1024, 1536x1024, 1024x1536, 2048x2048 (Z-Image 256-2048 per side; MiniMax-H3 up to 4096
             per side), or "auto" for Qwen-Image with prompt_enhance (the rewrite picks the aspect ratio)
         seed: -1 for random
-        model: an image model id from list_models; empty = z-image-turbo
+        model: an image model id from list_models; empty = minimax-h3-image (z-image-turbo if H3 is not listed)
         prompt_enhance: Qwen-Image only: "" = the model's default, "off", "llm" (rewritten by the chat model, best),
             "mflux" (rewritten by Qwen-Image's own text encoder)
         background: Qwen-Image only: "transparent" for an RGBA PNG with a transparent background
 
     Image models (pick with `model`; list_models shows what is up):
-        - z-image-turbo (default, on the Mac Studio): Z-Image-Turbo, 9 steps, 1024x1024 ~5.5 s, 2048x2048 ~34 s;
+        - minimax-h3-image (default, on the Mac Studio): MiniMax-H3, 6 steps, any size up to 4096x4096
+          (1024x1024 ~3 s warm, ~11 s on first load; 2048x2048 ~10 s; 4096x4096 ~60 s), strong photorealism;
+          minimax-h3-image-pe adds the official prompt expansion (returns revised_prompt; +20-30 s, and it unloads
+          the chat model meanwhile: only when the user asks).
+        - z-image-turbo (on the Mac Studio): Z-Image-Turbo, 9 steps, 1024x1024 ~5.5 s, 2048x2048 ~34 s;
           text-to-image only (no editing).
-        - minimax-h3-image (on the Mac Studio): MiniMax-H3, 6 steps, any size up to 4096x4096 (1024x1024 ~3-11 s,
-          4096x4096 ~60 s), strong photorealism; minimax-h3-image-pe adds the official prompt expansion (returns
-          revised_prompt; +20-30 s, and it unloads the chat model meanwhile: only when the user asks).
         Archived (weights restored on the first request: several minutes; use them only when the user asks):
         - qwen-image-2.1-turbo: Qwen-Image 2.1, 8 steps, ~9 s at 1024x1024; best at rendering text (Chinese and
           English) inside images, masks and transparent backgrounds; 256-2752 per side, area up to 2400x1792.
