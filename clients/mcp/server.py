@@ -71,12 +71,13 @@ PRESET_MODEL = {"fast": "minimax-h3-video-fast", "turbo": "minimax-h3-video-turb
 # Defaults per kind, in order of preference: an empty "model" argument takes the first one llama-swap lists. Never
 # an arbitrary other model: archived entries (qwen3.8-flash-next*, hy4-flash; 2026-12-13) are still listed, and a
 # request to one restores tens of GiB of weights and unloads the resident chat model (qwen4-35b-a3b since 2026-12-04).
-# Images: only models whose weights are on the Mac Studio (2026-12-13: z-image-turbo, text-to-image only;
-# minimax-h3-image(-pe), qwen-image-2.1*, flux-3-image-klein and moss-image-* are archived). "image-edit" = the default
-# of edit_image among models that take images: none is local now, so an empty model there asks for one; put
-# minimax-h3-image (then qwen-image-2.1-turbo) back here when its weights are local again.
+# Images: only models whose weights are on the Mac Studio (2026-12-13: z-image-turbo, text-to-image only, and
+# minimax-h3-image(-pe), restored 13:00; qwen-image-2.1*, flux-3-image-klein and moss-image-* are archived).
+# "image-edit" = the default of edit_image among models that take images: minimax-h3-image (up to 16 references,
+# 1 reference 1024² ~9 s, fits beside the resident chat model). Not minimax-h3-image-pe: its prompt expander
+# (30000 MB) unloads the resident chat model. Add qwen-image-2.1-turbo after it when its weights are local again.
 DEFAULT_MODEL = {"chat": ("qwen4-35b-a3b", "qwen4-35b-a3b-uncensored"), "asr": ("qwen3-asr-1.7b",),
-                 "embedding": ("embeddinggemma-2",), "image": ("z-image-turbo",), "image-edit": (),
+                 "embedding": ("embeddinggemma-2",), "image": ("z-image-turbo",), "image-edit": ("minimax-h3-image",),
                  "tts": ("qwen3-tts",), "music": ("ace-music-v1-flash",), "rerank": ("qwen3-reranker-4b",),
                  "decision": ("elephant-1",), "separation": ("bs-roformer-leap-xe",)}
 KINDS = ("chat", "image", "video", "asr", "tts", "music", "separation", "embedding", "rerank", "decision")
@@ -115,7 +116,7 @@ mcp = MCPServer(
     "local-models",
     instructions=(
         "Tools backed by the user's own models on a Mac Studio: chat models, web search and page fetching, image "
-        "generation (Z-Image-Turbo) and editing (MiniMax-H3, Qwen-Image 2.1; archived, restored on first use), video "
+        "generation (Z-Image-Turbo, MiniMax-H3) and editing (MiniMax-H3; Qwen-Image 2.1 archived), video "
         "with synchronized sound (up to 15 s per render; longer by continuing with extend_video), "
         "speech-to-text, text-to-speech (speak), songs with vocals or instrumentals from a description and lyrics "
         "(generate_music), audio analysis (analyze_audio: speech / singing / music, sounds, speakers, recording "
@@ -461,6 +462,9 @@ async def list_models() -> str:
                 "embedding": "tool: embed", "rerank": "tool: rerank; HTTP API: /v1/rerank",
                 "decision": "tool: decide; HTTP API: /v1/decisions (OpenAI) and /v1/systemone"}[kind]
         default = default_model(kind, [m["id"] for m in groups[kind]]) if kind in DEFAULT_MODEL else None
+        if kind == "image":
+            edit = default_model("image-edit", [m["id"] for m in groups[kind] if takes_images(m)])
+            default = f"{default or '-'}, edit_image default {edit or '-'}"
         lines.append(f"{kind} ({note}; default {default or '-'}):")
         for m in groups[kind]:
             lines.append(f"  - {m['id']}: {m.get('name', '')}" + (f" - {m['description']}" if m.get("description") else ""))
@@ -626,9 +630,10 @@ async def generate_image(prompt: str, size: str = "1024x1024", seed: int = -1, m
     Image models (pick with `model`; list_models shows what is up):
         - z-image-turbo (default, on the Mac Studio): Z-Image-Turbo, 9 steps, 1024x1024 ~5.5 s, 2048x2048 ~34 s;
           text-to-image only (no editing).
+        - minimax-h3-image (on the Mac Studio): MiniMax-H3, 6 steps, any size up to 4096x4096 (1024x1024 ~3-11 s,
+          4096x4096 ~60 s), strong photorealism; minimax-h3-image-pe adds the official prompt expansion (returns
+          revised_prompt; +20-30 s, and it unloads the chat model meanwhile: only when the user asks).
         Archived (weights restored on the first request: several minutes; use them only when the user asks):
-        - minimax-h3-image: MiniMax-H3, any size up to 4096x4096, strong photorealism; minimax-h3-image-pe adds
-          the official prompt expansion (returns revised_prompt).
         - qwen-image-2.1-turbo: Qwen-Image 2.1, 8 steps, ~9 s at 1024x1024; best at rendering text (Chinese and
           English) inside images, masks and transparent backgrounds; 256-2752 per side, area up to 2400x1792.
           qwen-image-2.1-turbo-pe: a short prompt is first expanded by the chat model (+20-30 s).
@@ -665,11 +670,10 @@ async def edit_image(prompt: str, images: list[str] = [], size: str = "auto", se
             or a generated one). MiniMax-H3 takes up to 16, Qwen-Image up to 10.
         size: WxH or "auto" (the first image's size)
         seed: -1 for random
-        model: an image model id from list_models that takes images: minimax-h3-image, qwen-image-2.1-turbo (fast,
-            ~10 s, keeps everything outside the edited region unchanged; good for text edits), qwen-image-2.1,
-            flux-3-image-klein. Their weights are archived now: the first request restores them (several minutes),
-            so ask the user which one; empty = an editing model on the Mac Studio, an error while there is none.
-            z-image-turbo cannot edit.
+        model: an image model id from list_models that takes images; empty = minimax-h3-image (on the Mac Studio;
+            1 image ~9 s at 1024x1024, 4 images ~33 s). Archived (the first request restores the weights, several
+            minutes; only when the user asks): qwen-image-2.1-turbo (~10 s, keeps everything outside the edited
+            region unchanged; good for text edits), qwen-image-2.1, flux-3-image-klein. z-image-turbo cannot edit.
         prompt_enhance: Qwen-Image only: "" = the model's default, "off", "llm" (the chat model looks at the images
             and rewrites the instruction), "mflux"
         background: Qwen-Image only: "transparent" for an RGBA PNG
