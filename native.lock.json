@@ -8,7 +8,7 @@
     },
     "strata-qwen4": {
       "url": "https://github.com/ain-soph/Strata.git",
-      "revision": "d8798b7f00b74319b95a410c78c88107fb04aea0",
+      "revision": "7b2a21ba3b292d014655097e57bc42c562c31eef",
       "license": "MIT"
     },
     "h3": {
