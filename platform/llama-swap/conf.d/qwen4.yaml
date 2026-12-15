@@ -1,9 +1,9 @@
 # Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B rev 849378c8, Apache-2.0, released 2026-12-03): the RESIDENT default chat model (preloaded, config.yaml hooks; user 2026-12-04 「常驻模型换成qwen 4」).
-# Shared Strata Metal base: 05fb7b912 + fork hc-opt-20261214 (8bc1a7438; since 2026-12-14),
-# release releases/hc-opt-8bc1a7438-20261214. Adds QSA dense IQ skip, coherent router_route + MoE overlap,
+# Shared Strata Metal base: upstream a88dd1868 + fork hc-opt-rebased-20261214 (d8798b7f0; rebased 2026-12-14),
+# release releases/hc-opt-d8798b7f0-20261214. Adds QSA dense IQ skip, coherent router_route + MoE overlap,
 # T>=3 pure-SIMD HC kernels (gr_simd.metal), STRATA_METAL_MOE_DN=4,1,4, and --lookup-max-t 8 alongside STRATA_METAL_CHAIN=1.
-# Rollback: QWEN4_RELEASE = releases/chain-slim-05fb7b912-20261213 (05fb7b912), drop STRATA_METAL_MOE_DN / --lookup-max-t 8,
-# or set STRATA_METAL_QSA_IQ_SKIP=0 STRATA_METAL_ROUTER_FUSE=0 STRATA_METAL_HC_FAST=0.
+# Rollback: QWEN4_RELEASE = releases/hc-opt-8bc1a7438-20261214 (8bc1a7438) or releases/chain-slim-05fb7b912-20261213 (05fb7b912),
+# drop STRATA_METAL_MOE_DN / --lookup-max-t 8, or set STRATA_METAL_QSA_IQ_SKIP=0 STRATA_METAL_ROUTER_FUSE=0 STRATA_METAL_HC_FAST=0.
 # The q4_lite build and the vision reader are below the same release directory.
 # Engine config services/text/qwen4-35b-a3b/configs/qwen4-35b-a3b-q6-c1m.json(.in):
 #   weights unsloth UD-Q6_K_XL trunk (routed experts Q6_K 6.56 bpw, dense/attention/GDN/HC Q8_0; ~/models/qwen4-35b-a3b-ud-q6kxl,
