@@ -242,17 +242,21 @@ class TemplateTests(unittest.TestCase):
             self.assertTrue(pin["url"].startswith("https://github.com/ain-soph/"))
 
     def test_role_defaults_user_decisions_20261213(self):
-        # Codex only does L3 (Astra xhigh, no Sol); L1 fallback is Claude Sonnet; Fable has a standing authorization.
+        # Codex only does L3 (Astra xhigh, no Sol); L1 fallback is Claude Sonnet; L3 Claude seat is Opus, Fable not used
+        # (2026-12-19: no standing Fable authorization, Opus default model).
         env = (bridge_mod.TEMPLATES / "llm-collab.env").read_text()
         self.assertIn("BRIDGE_CODEX_MODEL='gpt-6.3-astra'", env)
         self.assertIn("BRIDGE_CODEX_REASONING_EFFORT='xhigh'", env)
         self.assertIn("LLM_COLLAB_L1_FALLBACK_MODEL='claude-sonnet-5-5'", env)
         self.assertNotIn("gpt-6.2-sol'", env)
         config = json.loads((bridge_mod.TEMPLATES / "llm-collab.json").read_text())
-        self.assertEqual(config.get("claudeFable"), "standing")
+        self.assertNotIn("claudeFable", config)
+        self.assertIn("ANTHROPIC_MODEL='claude-opus-5-5'", env)
         rules = (bridge_mod.TEMPLATES / "global-CLAUDE.md").read_text()
         self.assertNotIn("顾问和审阅", rules)
         self.assertNotIn("Codex Sol", rules)
+        self.assertNotIn("claude-fable", rules)
+        self.assertIn("所有讨论都不用 Fable", rules)
 
     def test_shell_syntax(self):
         for name in ("mcp", "codex-select"):

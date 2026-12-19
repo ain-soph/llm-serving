@@ -31,20 +31,20 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 | `ANTHROPIC_MODEL` / `CLAUDE_CODE_EFFORT_LEVEL` | `claude-opus-5-5` / `high` | `llm-collab.env` |
 | `BRIDGE_CODEX_MODEL` / `BRIDGE_CODEX_REASONING_EFFORT` | `gpt-6.3-astra` / `xhigh`（Codex 只做 L3，2026-12-13 起；`gpt-6.2-sol` 不再使用） | `llm-collab.env`（Bridge 每次启动 Codex 时写入 `state/codex/config.toml`） |
 | `LLM_COLLAB_L1_FALLBACK_MODEL` / `_EFFORT` | `claude-sonnet-5-5` / `medium`（`local` 当写入者时备用 Claude 的模型和等级） | `llm-collab.env` |
-| Fable 长期授权 | `claudeFable: "standing"`（删掉即回到逐次 `allowClaudeFable`） | `llm-collab.json` |
+| Fable 长期授权 | 不设（2026-12-19 起不用 Fable，Bridge 逐次 `allowClaudeFable`，不传即 false；加回 `claudeFable: "standing"` 可恢复） | `llm-collab.json` |
 | 完全控制、Codex 无沙箱 | `fullControl: true`、`codexYolo: true` | `llm-collab.json` |
 | 任意目录可作工作区 | `workspaceRoot: "/"` | `llm-collab.json` |
 | 单个任务的推理等级（可选） | `start_collaboration` 的 `reasoningEffort`：`codex` ∈ low/medium/high/xhigh，`claude` ∈ low/medium/high/xhigh/max | 存在任务状态里（见下） |
 
 ### 单个任务的推理等级 `reasoningEffort`（2026-12-04 起）
 
-上表 env 里的等级是所有任务的默认值；某个任务要别的模型或等级时（例如 L3 圆桌让 Claude 席位跑 Fable，或 L1 直接交 Claude Sonnet），
+上表 env 里的等级是所有任务的默认值；某个任务要别的模型或等级时（例如 L3 圆桌让 Opus 席位用 max，或 L1 直接交 Claude Sonnet），
 不改 env，在该任务上传：
 
 ```json
 { "agents": ["claude", "antigravity", "codex"], "mode": "review",
   "chair": { "provider": "claude", "allowSameProviderDelegation": true },
-  "models": { "claude": "claude-fable-5-2" }, "reasoningEffort": { "claude": "high" } }
+  "reasoningEffort": { "claude": "max", "codex": "xhigh" } }
 ```
 
 - Codex：在 app-server 的 `thread/start` / `thread/resume` 上带 config 覆盖 `model_reasoning_effort`，覆盖
@@ -55,12 +55,12 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - 核对：`get_collaboration`（`detail: "full"`）的 `turns[].metadata.modelRouting.reasoningEffort` = `{ requested, effective }`；
   `effective` 是 Codex 为该 thread 报告的等级（Claude 为传入的 `--effort`）。codex-bridge 的 stderr 也打一行
   `Codex thread … started: model …, reasoning effort …`，进度里有 `Codex session started (model …, reasoning effort …)`。
-- 角色（用户 2026-12-13，llm-collab Roles 策略每个任务都带）：L1 先交本地 worker（provider `local`，见下节），用不了时交
-  Claude Sonnet（`models.claude: "claude-sonnet-5-5"`）；L3 由 Fable（`models.claude: "claude-fable-5-2"`，high）、agy、Codex Astra
-  （env 默认 `gpt-6.3-astra` xhigh）三方平等出方案、互审、投票（三个模型家族）；agy/Astra/Fable 不打杂。Claude（Opus）在 L3 不出方案、
-  不投票，主持圆桌时当原生 chair（如上例），负责整理结论和实现。一个协作只有一个 Claude 席位，归 Fable；Fable 本周额度用完时才由
-  Opus 临时顶上（不传 `models.claude`）。`tally_team_vote` 每席一票（Claude 席的票由 Fable 投时标 `model: "fable"`），原生 chair
-  回执里的 `VOTE:` 不算票。
+- 角色（用户 2026-12-13，L3 席位 2026-12-19；llm-collab Roles 策略每个任务都带）：L1 先交本地 worker（provider `local`，见下节），
+  用不了时交 Claude Sonnet（`models.claude: "claude-sonnet-5-5"`）；L3 由 Claude Opus（`agents` 含 `claude`，不传 `models.claude`，
+  即 env 默认 Opus high，`allowClaudeFable` 为 false）、agy（Neon/Hydrogen）、Codex Astra（env 默认 `gpt-6.3-astra` xhigh）三方平等
+  出方案、互审、投票（三个模型家族）；所有讨论都不用 Fable。agy/Astra/Opus L3 席位不打杂。Opus 的 L3 席位是派进协作的参与者，和主窗口
+  不是同一个角色：主窗口（编排者）在 L3 不出方案、不投票，主持圆桌时当原生 chair（如上例），负责整理三方结论、实现定案、验收 L1 产出。
+  一个协作只有一个 Claude 席位；`tally_team_vote` 每席一票，原生 chair 回执里的 `VOTE:` 不算票。
   核对模型可用：`~/.codex/models_cache.json` 和 `state/codex/models_cache.json` 里都有 `gpt-6.3-astra`（支持 xhigh）。
 - 代码在 fork local-agent-bridge `serving`（见 fork README 差异表）；llm-collab 原样转发，无改动。schema 由客户端的
   llm-collab MCP 进程启动时加载，部署后要在客户端重连 llm-collab（Claude Code：`/mcp` → llm-collab → Reconnect）才能看到并传这个字段；
@@ -139,9 +139,11 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - `team_status` 的 `executors` 里有 `local`：没有外部额度；gpu-lock 有独占份额持有或排队、或 llama-swap 暂停时为 `unavailable`
   （只读 `gpu-lock status`）。
 
-## Fable（2026-12-13 起与 agy、Codex Astra 平等）
+## Fable（2026-12-13 至 12-19 为 L3 席位；2026-12-19 起不用）
 
-- Bridge 的 Fable 闸门（上游 #54：Fable 默认要逐次 `allowClaudeFable` 才放行，防止无意中花 Fable 额度）保留不改。用户的长期授权记在
+- 用户 2026-12-19：所有讨论都不用 Fable，L3 的 Claude 席位改为 Opus。`llm-collab.json` 已去掉 `"claudeFable": "standing"`，下面的
+  长期授权功能保留但不启用。
+- Bridge 的 Fable 闸门（上游 #54：Fable 默认要逐次 `allowClaudeFable` 才放行，防止无意中花 Fable 额度）保留不改。长期授权（启用时）记在
   `llm-collab.json` 的 `"claudeFable": "standing"`：llm-collab 对 `models.claude` 或 `modelFallbacks.claude` 是 Fable 的协作，在开始和
   每次续接时带上 `allowClaudeFable: true`（显式传 `false` 时不改）；机器级禁用 `bridge models disable claude fable` 仍然优先。
   关掉：删掉这一项，重跑安装器并重连 llm-collab。
@@ -183,6 +185,9 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - 注册：Claude Code（user scope）、Codex（`$CODEX_HOME` 或 `~/.codex`）、Antigravity（`~/.gemini/config/mcp_config.json`），
   都通过各自的 CLI 写入，已指向 `<bridge>/mcp` 时不动。委派 Codex 的 `state/codex/config.toml` 由 Bridge 每次按白名单重写，
   不能也不应该在那里注册（否则委派回合会递归调用 llm-collab）。在委派会话里运行安装器时，继承来的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 若指向 bridge 目录内部会被忽略，改用 `<home>` 下的默认位置。`--no-register` 跳过注册，`--no-bridge` 跳过整个 bridge。
+- 回滚 2026-12-19 不用 Fable（llm-collab `95b59d3`：Roles 策略 L3 Claude 席位改为 Opus；`llm-collab.json` 去掉 `claudeFable`）：
+  `pins.json`、`llm-collab.json` 用备份 `.backup/platform/agent-bridge/{pins.json,llm-collab.json}.20261219-no-fable` 恢复（llm-collab 回到
+  `7d47174e7a957891e49e8773081413370426dfc1`），`global-CLAUDE.md`、文档用 git 退回，再跑安装器并重连客户端的 llm-collab。
 - 回滚 2026-12-13 审查修复（llm-collab `7d47174`：Permissions/GPU 行对 `local` 例外、`models.local` 只许常驻模型、闸门只认命令形式、
   L3 三方投票（Opus 不投、原生 chair 回执不算票）；local-agent-bridge `d205da7`：adapter 停止前先停 run 并等它释放份额、`--resident-only`、
   `--exit-with-parent`）：`pins.json` 恢复为 llm-collab `056976321812d2307e5e0f6dab3f44fc0ff9be02`、local-agent-bridge

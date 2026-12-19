@@ -10,6 +10,5 @@
     "claude": "claude",
     "antigravity": "agy",
     "codex": "./codex-select"
-  },
-  "claudeFable": "standing"
+  }
 }

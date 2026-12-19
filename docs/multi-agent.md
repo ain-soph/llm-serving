@@ -7,12 +7,13 @@
 ## 分工规则
 
 - 正文：[`platform/agent-bridge/global-CLAUDE.md`](../platform/agent-bridge/global-CLAUDE.md)，装进 `~/.claude/CLAUDE.md`，对所有
-  Claude Code 会话生效。要点（用户 2026-12-13）：主窗口只编排；L1 打杂先交本地 worker（llm-collab provider `local`），
+  Claude Code 会话生效。要点（用户 2026-12-13；L3 席位 2026-12-19）：主窗口只编排；L1 打杂先交本地 worker（llm-collab provider `local`），
   它用不了（独占锁、benchmark/测速、`lsw-apply`/部署、换 llama-swap 模型、超过常驻模型旁的空余额度、GPU 活超过 60 分钟、
-  联网/装依赖）时改用 Claude Sonnet（`claude-sonnet-5-5`）；L2 交给 Claude（Opus）subagent；L3 由 Fable（claude-fable-5-2 high，
-  用户长期授权）、agy、Codex Astra（gpt-6.3-astra xhigh）三方平等（三个模型家族）：各自出方案、互审、共同设计测试清单、投票；
-  Claude（Opus）在 L3 不出方案、不投票，负责编排、整理结论、实现定下来的方案（Fable 本周额度用完时才由 Opus 临时顶 Claude
-  这一席）；agy/Astra/Fable 不打杂。Codex Sol（gpt-6.2-sol）不再使用。性能分歧看 benchmark；L1 执行者（本地 worker、
+  联网/装依赖）时改用 Claude Sonnet（`claude-sonnet-5-5`）；L2 交给 Claude（Opus）subagent；L3 由 Claude Opus（`agents` 含 `claude`、
+  不传 `models.claude`，`allowClaudeFable` 为 false）、agy（Neon/Hydrogen）、Codex Astra（gpt-6.3-astra xhigh）三方平等（三个模型
+  家族）：各自出方案、互审、共同设计测试清单、投票；所有讨论都不用 Fable（用户 2026-12-19）。Opus 的 L3 席位是派进协作的参与者，
+  和主窗口不是同一个角色：主窗口（编排者）在 L3 不出方案、不投票，负责主持、整理三方结论、实现定下来的方案、验收 L1 产出；
+  agy/Astra/Opus L3 席位不打杂。Codex Sol（gpt-6.2-sol）不再使用。性能分歧看 benchmark；L1 执行者（本地 worker、
   Sonnet）只收集原始结果，由 Opus 验收；
   写审分离，work 模式每任务一个写入者；长任务和 gpu-lock 排队用一条后台命令等退出通知，不短间隔轮询（兜底 ≥30 分钟）；
   可能跨交接的长任务（训练、长评测）脱离启动（`nohup` + setsid，顶层拿锁循环和 release trap，结束写标记文件），agent 只用
@@ -22,11 +23,11 @@
   同一条等待规则也在生产 `AGENTS.md` 规则 1 和 [gpu-lock.md](gpu-lock.md)（含脱离启动模板）。
 - 模型和推理等级的默认值在 `platform/agent-bridge/llm-collab.env`（Codex = Codex Astra gpt-6.3-astra xhigh；Claude = Opus
   high；L1 备用 Sonnet 的模型/等级 `LLM_COLLAB_L1_FALLBACK_MODEL`/`_EFFORT`）。单个任务要别的模型时不改 env，在
-  `start_collaboration` 上传 `models` + `reasoningEffort`（如 Fable：`models.claude: "claude-fable-5-2"`、`reasoningEffort.claude:
-  "high"`；L1 Sonnet：`models.claude: "claude-sonnet-5-5"`），只作用于该任务及其续接；见 [bridge README](../platform/agent-bridge/README.md)。
-- Fable 的长期授权记在 `platform/agent-bridge/llm-collab.json` 的 `"claudeFable": "standing"`：llm-collab 对 Claude 路由到 Fable
-  的协作自动带上 Bridge 的 `allowClaudeFable`（开始和每次续接）；删掉这一项就回到逐次授权。Fable 回合另受 Claude `/usage` 的
-  “Current week (Fable)” 窗口约束（3% 闸门），不影响 Opus/Sonnet。
+  `start_collaboration` 上传 `models` + `reasoningEffort`（如 L1 Sonnet：`models.claude: "claude-sonnet-5-5"`；L3 的 Opus 席位不传
+  `models.claude`），只作用于该任务及其续接；见 [bridge README](../platform/agent-bridge/README.md)。
+- 不用 Fable（用户 2026-12-19）：`platform/agent-bridge/llm-collab.json` 不再有 `"claudeFable": "standing"`（2026-12-13 至 12-19
+  的长期授权），Bridge 的 Fable 闸门回到逐次 `allowClaudeFable`，不传即为 false。功能保留：加回这一项、重装并重连 llm-collab
+  即恢复。Fable 回合仍另受 Claude `/usage` 的 “Current week (Fable)” 窗口约束（3% 闸门）。
 - 同一套角色规则也写在 [llm-collab](https://github.com/ain-soph/llm-collab) 的 MCP 策略里，每个 bridge 任务都会带上，
   所以 Codex 和 agy 即使不读 CLAUDE.md 也会收到。
 
@@ -82,6 +83,7 @@
 | 配额、交接、投票（`team.mjs`）；投票/交接/状态四个本地工具 | llm-collab `src/team.mjs`（Claude/Codex 的配额收集器从 fork 动态加载，agy 的由 llm-collab 自带，2026-12-13 起读 `agy usage --json`）；2026-11-30 起读数失败时沿用上次成功读数直到该窗口重置（`team_status` 的 `source: last-reading`），未知时标 `unknownReason` |
 | （新增，2026-12-13）本地 worker 作 provider `local`（L1 执行者；work 写入者时 Claude Sonnet 自动备用，本地明确失败就接手同一检出；review 只参与不投票）；`local` 的 GPU 闸门（独占/`lsw-apply`/换模型/超过空余额度/超过 60 分钟 → 报错“改用 Claude Sonnet”）；`team_status.executors` | fork `src/local-worker*.mjs`、`provider-failover.mjs`（`conversationRoster`）；llm-collab `src/local.mjs`、`src/server.mjs`、`src/team.mjs`；worker 侧 `gpu-share` 代理 `local-worker/lib/gpu_share_broker.py` |
 | （新增，2026-12-13）Fable 与 agy/Astra 平等（L3 三方，Opus 不投票）：长期授权（`llm-collab.json` 的 `claudeFable`）自动带 `allowClaudeFable`；Fable 回合按 Fable 周窗口过 3% 闸门；投票时 Claude 席位（Fable，或额度用完时临时顶上的 Opus）只算一票，原生 chair 回执不算票；本地 worker 不受 Permissions/GPU/等待行约束（策略里单列一行），经 llm-collab 只用常驻模型 | llm-collab `src/server.mjs`、`src/team.mjs`、`src/provider.mjs`、`bin/llm-collab.mjs`；fork `src/provider-quota.mjs`（`modelWindows.fable`） |
+| （2026-12-19）L3 的 Claude 席位改为 Opus、不再用 Fable：Roles 策略文字和 L3 圆桌指引改写（Opus 席位出方案、互审、投票；主窗口只编排不投票）；`llm-collab.json` 去掉 `claudeFable`（`allowClaudeFable` 功能保留） | llm-collab `src/server.mjs`、`src/team.mjs`（`95b59d3`）；`llm-collab.json` |
 | `BRIDGE_LLM_COLLAB_CODEX`：Gatekeeper 卡住时改用 daemon 的 Codex 副本 | `codex-select`（`llm-collab.json` 的 `providers.codex`），每次启动时自动检测 |
 | provider 写死 `/opt/homebrew/bin/{claude,agy,codex}`；`PATH` 写死 | 启动器设固定 `PATH`（Homebrew、`~/.local/bin`、系统目录），provider 按名字查找 |
 | 私有 Node（`runtime/node`） | 启动器优先用它，否则用安装时的 node 或 Homebrew `node`（`Brewfile`） |
