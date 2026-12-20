@@ -255,7 +255,7 @@ class TemplateTests(unittest.TestCase):
         rules = (bridge_mod.TEMPLATES / "global-CLAUDE.md").read_text()
         for policy in (rules, (ROOT / "docs/multi-agent.md").read_text(), (bridge_mod.TEMPLATES / "README.md").read_text()):
             self.assertNotIn("所有项目的默认调度器", policy)
-            for phrase in ("每个 Claude 主窗口（聊天会话）各自运行独立的调度器实例",
+            for phrase in ("每个走调度器的 Claude 主窗口（聊天会话）各自运行独立的调度器实例",
                            "自己的会话、规则文件、状态台账、监视列表和收件箱", "不同窗口不共享调度器或子任务",
                            "不得派发、继续或跟踪其他窗口的任务", "换调度器按实例独立进行，只使用本窗口的交接摘要",
                            # User 2026-12-20: ordered scheduler chain with per-entry reserves.
@@ -268,6 +268,10 @@ class TemplateTests(unittest.TestCase):
                            "不写代码、不做研究", "其他提供方任一窗口 ≤ 3%"):
                 self.assertIn(phrase, policy)
             self.assertNotIn("Astra high 按实例独立接手", policy)
+        # User 2026-12-20: new conversations do not use the scheduler unless asked.
+        for policy in (rules, (ROOT / "docs/multi-agent.md").read_text()):
+            for phrase in ("**默认不用调度器**（用户 2026-12-20）", "调度器流程中只有调度器派发任务"):
+                self.assertIn(phrase, policy)
         self.assertEqual(config.get("scheduler"), "./scheduler/config.json")
         chain = json.loads((bridge_mod.TEMPLATES / "scheduler/config.json").read_text())
         self.assertEqual([(e["name"], e["reserve"], e["quota"]["provider"]) for e in chain["schedulers"]],
