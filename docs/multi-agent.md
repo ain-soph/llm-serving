@@ -6,8 +6,12 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
 
 [全局规则](../platform/agent-bridge/global-CLAUDE.md) 安装到 `~/.claude/CLAUDE.md`，适用于所有 Claude Code 会话。
 
-主窗口（Claude Opus 5.5 high）只与用户交流，把需求和事件转给调度器，再向用户转述结果。
-每个 Claude 主窗口（聊天会话）各自运行独立的调度器实例，分别使用自己的会话、规则文件、状态台账、监视列表和收件箱。
+**默认不用调度器**（用户 2026-12-20）：新对话里 Claude 窗口照常自己做任务，可按需用自己的 subagent；明显有帮助时
+（如要第二意见或审查）也可直接调用 llm-collab。只有用户要求（“用调度器”“交给调度器”等），或项目自己的说明已让该窗口
+走调度器时，才进入下面的调度器流程；已在跑调度器的窗口（如 new-ai、vera20k）照旧。
+
+调度器流程中，主窗口（Claude Opus 5.5 high）只与用户交流，把需求和事件转给调度器，再向用户转述结果。
+每个走调度器的 Claude 主窗口（聊天会话）各自运行独立的调度器实例，分别使用自己的会话、规则文件、状态台账、监视列表和收件箱。
 不同窗口不共享调度器或子任务。调度器不得派发、继续或跟踪其他窗口的任务。换调度器按实例独立进行，只使用本窗口的交接摘要。
 
 **调度器有序清单（用户 2026-12-20）**：每轮选额度高于自身预留线的第一项。
@@ -26,7 +30,7 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
   `sched backend <实例> [--order neon,opus,astra] [--reserve opus=10] [--hysteresis 5] [--reset]`（只改本实例）；
   当前判断：`sched quota [<实例>] [--current NAME] --json`。原生协调者调 `team_status`（可带 `currentScheduler`）。
 - 调度器只派发、跟进、汇总，不写代码、不做研究。委派回合的额度门槛不变：agy 5 小时 ≤ 5% 或每周 ≤ 2%，其他提供方任一窗口 ≤ 3%。
-只有调度器派发任务，委派回合不得递归调用 llm-collab。
+调度器流程中只有调度器派发任务；委派回合不得递归调用 llm-collab。
 
 | 谁 | 做什么 | 怎么派（llm-collab `start_collaboration`） |
 |---|---|---|
@@ -168,9 +172,10 @@ Mac mini（arm64，16 GB）上有一套独立的 llm-collab，三个 CLI 都在 
 
 所有 Rust 编译（build/test/check/clippy，任何仓库、任何 target 包括 wasm32）一律经 `~/workspace/vera-tools/cargo_run`（vera20k）或 `cargo_run --slot-only --`（其他仓库）；不得直接调用 cargo/rustc 编译，不得设 VERA20K_BUILD_SLOTS=1 或很短的 --wait-seconds；优先级按 README 分级（1 上游 PR 验证、2 用户在等/关键路径、3 常规、4 测量批次、5 诊断）。
 
-## 每个 Claude 主窗口独占一个调度器
+## 每个走调度器的 Claude 主窗口独占一个调度器
 
-在已配置 llm-collab 的机器上，每个窗口选一个新的小写实例名，替换下例的 window-a。绝不共享实例、会话或子任务。项目文件写明范围、路径和约束。
+只在用户要求或项目说明指定时启用（见上文“默认不用调度器”）。角色表、派发规则、等待与停放、Rust 编译规则在任何派发
+agent 的场合都适用。在已配置 llm-collab 的机器上，每个这样的窗口选一个新的小写实例名，替换下例的 window-a。绝不共享实例、会话或子任务。项目文件写明范围、路径和约束。
 
 ```sh
 sched=~/llm-serving/platform/agent-bridge/scheduler/sched

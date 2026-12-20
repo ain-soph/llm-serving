@@ -39,8 +39,8 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 
 ### 单个任务的推理等级 `reasoningEffort`（2026-12-04 起）
 
-2026-12-19 起主窗口 Opus high 只与用户交流。Astra medium 执行大多数任务，Opus medium 做简单任务，Sonnet medium 按清单打杂。委派回合不得再调用 llm-collab。完整参数见[分工表](../../docs/multi-agent.md)。
-每个 Claude 主窗口（聊天会话）各自运行独立的调度器实例，分别使用自己的会话、规则文件、状态台账、监视列表和收件箱。
+新对话默认由窗口自己做任务，用户要求或项目指定时才走调度器（2026-12-20）；走调度器时主窗口 Opus high 只与用户交流。Astra medium 执行大多数任务，Opus medium 做简单任务，Sonnet medium 按清单打杂。委派回合不得再调用 llm-collab。完整参数见[分工表](../../docs/multi-agent.md)。
+每个走调度器的 Claude 主窗口（聊天会话）各自运行独立的调度器实例，分别使用自己的会话、规则文件、状态台账、监视列表和收件箱。
 不同窗口不共享调度器或子任务。调度器不得派发、继续或跟踪其他窗口的任务。换调度器按实例独立进行，只使用本窗口的交接摘要。
 
 **调度器有序清单（用户 2026-12-20）**：每轮选额度高于自身预留线的第一项。
