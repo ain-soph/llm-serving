@@ -33,10 +33,6 @@ if a[0] == "exec":
     Path(a[a.index("-o")+1]).write_text("ok\\nATTN: main")
     print(json.dumps(dict(type="thread.started", thread_id="thread")))
     print(json.dumps(dict(type="turn.completed", usage=dict(cached_input_tokens=42))))
-elif "claude-opus-5-5" in a:
-    assert a[a.index("--effort")+1] == "high" and "--dangerously-skip-permissions" in a
-    print(json.dumps(dict(result="ok\\nATTN: main", session_id="opus-sid", is_error=bool(os.getenv("OPUS_ERROR")),
-                         usage=dict(cache_read_input_tokens=int(os.getenv("CACHE","10"))))))
 else:
     print(json.dumps(dict(response="ATTN: none", conversation_id=Path.cwd().name,
                          usage=dict(cache_read_tokens=int(os.getenv("CACHE","10"))))))
@@ -103,8 +99,8 @@ class Scheduler(unittest.TestCase):
 
     def test_switch(self):
         d = self.d
-        # neon ok; neon at its 20% reserve; still low; unknown source keeps opus; recovered but within
-        # hysteresis (24 <= 25) keeps opus; recovered past it (26) returns to neon.
+        # neon ok; neon at its 20% reserve; still low; unknown source keeps astra; recovered but within
+        # hysteresis (24 <= 25) keeps astra; recovered past it (26) returns to neon.
         for agy in (30, 20, 1.8, "broken", 24, 26):
             if agy == "broken":
                 (d / "quota").write_text("broken")
@@ -114,16 +110,16 @@ class Scheduler(unittest.TestCase):
         first, out, new, resume, partial, held, back, fresh = self.calls()
         self.assertIn("--conversation", out)
         self.assertNotIn("event payload", out[1])
-        self.assertIn("Claude Opus 5.5 high (opus)", out[1])
-        self.assertIn("No dispatch", back[1])
-        self.assertIn("claude-opus-5-5", new)
-        self.assertNotIn("--resume", new)
-        self.assertEqual(resume[-2:], ["--resume", "opus-sid"])
-        self.assertEqual(partial[-2:], resume[-2:])
-        self.assertEqual(held[-2:], resume[-2:])
+        self.assertIn("astra-high (astra)", out[1])
+        self.assertIn("No dispatch", back[-1])
+        self.assertIn("gpt-6.3-astra", new)
+        self.assertNotIn("resume", new)
+        self.assertEqual(resume[1:3], ["resume", "thread"])
+        self.assertEqual(partial[1:3], resume[1:3])
+        self.assertEqual(held[1:3], resume[1:3])
         self.assertNotIn("--conversation", fresh)
         self.assertEqual(s.read(d / "backend"), "neon")
-        self.assertEqual(s.read(d / "opus.session"), "opus-sid")
+        self.assertEqual(s.read(d / "astra.thread"), "thread")
         self.assertEqual(len(list((d / "attn").glob("*-switch"))), 2)
         self.assertIn("-switch", self.cli("watch", "a"))
         self.assertIn("-main", self.cli("watch", "a"))
@@ -152,51 +148,57 @@ class Scheduler(unittest.TestCase):
         self.assertTrue(s.deliver(d, {}, []))
         self.assertEqual(s.read(d / "backend"), "astra")
         self.assertEqual(len(list((d / "attn").glob("*-exhausted"))), 1)
-        # Unknown quota counts as above the reserve; opus needs 10 + 5 to move back up.
-        self.quota(15, claude=None, codex=5)
+        # Unknown quota counts as above the reserve; neon needs 20 + 5 to move back up.
+        self.quota(None, claude=90, codex=5)
         with patch("builtins.print") as printed:
             s.quota_command(d, s.argparse.Namespace(current=None, json=True))
         out = json.loads(printed.call_args[0][0])
         self.assertEqual(out["current"], "astra")
-        self.assertEqual(out["choice"], "opus")
-        self.assertEqual([r["name"] for r in out["chain"]], ["neon", "opus", "astra"])
+        self.assertEqual(out["choice"], "neon")
+        self.assertEqual([r["name"] for r in out["chain"]], ["neon", "astra"])
         self.assertEqual(out["chain"][0]["bar"], 25)
-        self.assertIn("unknown quota", out["chain"][1]["reason"])
+        self.assertIn("unknown quota", out["chain"][0]["reason"])
         self.assertFalse(out["exhausted"])
 
-    def test_opus_rotates_at_one_million_and_reports_errors(self):
+    def test_retired_opus_skipped_and_session_rotated(self):
         d = self.d
-        self.cli("backend", "a", "--order", "opus,neon")
-        self.assertTrue(s.deliver(d, {}, []))   # neon hands off to opus
-        with patch.dict(os.environ, CACHE="999999"):
-            self.assertTrue(s.deliver(d, {}, []))
-        self.assertFalse((d / "ROTATE").exists())
-        with patch.dict(os.environ, CACHE="1000000"):
-            self.assertTrue(s.deliver(d, {}, []))
-        self.assertTrue((d / "ROTATE").exists())
+        s.write(d / "backend", "opus")
+        s.write(d / "opus.session", "retired")
+        s.write(d / "astra.thread", "stale")
+        self.quota(1)
         self.assertTrue(s.deliver(d, {}, []))
-        self.assertNotIn("--resume", self.calls()[-1])
-        with patch.dict(os.environ, OPUS_ERROR="1"):
+        [new] = self.calls()
+        self.assertEqual(new[0], "exec")
+        self.assertNotIn("resume", new)
+        self.assertNotIn("retired", new)
+        self.assertEqual(s.read(d / "backend"), "astra")
+        self.assertIn('mcp_servers.llm-collab.env.LLM_SCHEDULER_INSTANCE="a"', new)
+        self.assertIn('dispatchBy="scheduler"', new[-1])
+        s.write(d / "routing.json", json.dumps({"models":{"astra-high":{"model":"test-replacement"}}}))
+        with patch.object(s, "invoke", return_value=(1, d/"failed.md", "", None)) as invoke:
             self.assertFalse(s.deliver(d, {}, []))
+            self.assertEqual(invoke.call_args.args[1]["model"], "test-replacement")
+            self.assertEqual(invoke.call_args.args[2], "")
+        self.assertTrue(list((d/"attn").glob("*-error")))
 
     def test_backend_config_is_reread_every_turn(self):
         d = self.d
         out = json.loads(self.cli("backend", "a"))
         self.assertEqual(out["current"], "neon")
-        self.assertEqual([(e["name"], e["reserve"]) for e in out["chain"]], [("neon", 20), ("opus", 10), ("astra", 5)])
+        self.assertEqual([(e["name"], e["reserve"]) for e in out["chain"]], [("neon", 20), ("astra", 5)])
         self.assertTrue(s.deliver(d, {}, []))
         # Raising neon's reserve above its quota moves to the next entry on the next turn, no restart.
         self.cli("backend", "a", "--reserve", "neon=40")
         self.assertTrue(s.deliver(d, {}, []))
-        handoff, opus = self.calls()[-2:]
+        handoff, astra = self.calls()[-2:]
         self.assertIn("No dispatch", handoff[1])
-        self.assertIn("claude-opus-5-5", opus)
+        self.assertIn("gpt-6.3-astra", astra)
         # Reordering: Astra first.
-        self.cli("backend", "a", "--order", "astra,opus,neon")
+        self.cli("backend", "a", "--order", "astra,neon")
         self.assertTrue(s.deliver(d, {}, []))
         self.assertEqual(self.calls()[-1][0], "exec")
         self.assertEqual(s.read(d / "astra.thread"), "thread")
-        self.assertEqual([e["name"] for e in json.loads(self.cli("backend", "b"))["chain"]], ["neon", "opus", "astra"])
+        self.assertEqual([e["name"] for e in json.loads(self.cli("backend", "b"))["chain"]], ["neon", "astra"])
         with self.assertRaises(subprocess.CalledProcessError):
             self.cli("backend", "a", "--order", "nope")
         self.assertEqual(json.loads(self.cli("backend", "a"))["chain"][0]["name"], "astra")
@@ -210,15 +212,15 @@ class Scheduler(unittest.TestCase):
         self.assertIn("gone -> neon (handoff failed, use ledger) backend 'gone' is not configured", seen)
 
     def test_quota_without_instance(self):
-        args = s.argparse.Namespace(current="opus", json=True)
+        args = s.argparse.Namespace(current="astra", json=True)
         providers = dict(antigravity=dict(remainingPercent=24), claude=dict(remainingPercent=50))
         with patch.object(s, "provider_quotas", return_value=(providers, None)), \
                 patch("builtins.print") as out:
             s.quota_command(None, args)
         result = json.loads(out.call_args[0][0])
-        self.assertEqual([r["name"] for r in result["chain"]], ["neon", "opus", "astra"])
-        self.assertEqual((result["current"], result["choice"]), ("opus", "opus"))
-        self.assertIsNone(result["chain"][2]["remainingPercent"])
+        self.assertEqual([r["name"] for r in result["chain"]], ["neon", "astra"])
+        self.assertEqual((result["current"], result["choice"]), ("astra", "astra"))
+        self.assertIsNone(result["chain"][1]["remainingPercent"])
 
     def test_parked_and_circuit_breaker(self):
         d = self.d
@@ -262,6 +264,7 @@ class Scheduler(unittest.TestCase):
         self.assertIn("stopped", self.cli("status", "a"))
 
     def test_failed_handoff_preserves_batch_for_incoming_provider(self):
+        self.assertTrue(s.deliver(self.d, {}, []))
         self.quota(4)
         self.cli("send", "a", "important")
         messages = list((self.d / "inbox").glob("*.msg"))
@@ -276,5 +279,5 @@ class Scheduler(unittest.TestCase):
 
         with patch.object(s, "invoke", side_effect=fail_outgoing):
             self.assertTrue(s.deliver(self.d, {}, messages))
-        self.assertIn("important", self.calls()[0][1])
+        self.assertIn("important", self.calls()[-1][-1])
         self.assertIn("handoff failed", self.cli("watch", "a"))

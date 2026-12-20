@@ -3,51 +3,17 @@
 本段由 llm-serving 仓库 `platform/agent-bridge/global-CLAUDE.md` 经 `tools/install_agents.py` 装入；改仓库里的版本后重装。
 详细说明见 `~/llm-serving/docs/multi-agent.md`。
 
-## 分工与派发（2026-12-19 起）
+## 聊天、调度和执行
 
-**默认不用调度器**（用户 2026-12-20）：新对话里 Claude 窗口照常自己做任务，可按需用自己的 subagent；明显有帮助时
-（如要第二意见或审查）也可直接调用 llm-collab。只有用户要求（“用调度器”“交给调度器”等），或项目自己的说明已让该窗口
-走调度器时，才进入下面的调度器流程；已在跑调度器的窗口（如 new-ai、vera20k）照旧。
+聊天会话理解需求、向用户汇报并决定走哪条路径。一个执行者能独立交付的小任务可以直接派发，涉及拆分、依赖、跨阶段等待、独立验收或多方商讨的大任务统一交调度器。
+每个窗口独占实例、台账和收件箱。一个任务只有一个负责人。调度器分派、跟踪、组织审查和汇总，不写代码、不做研究。执行者不得递归调用 llm-collab。
 
-调度器流程中，主窗口（Claude Opus 5.5 high）只与用户交流，把需求和事件转给调度器，再向用户转述结果。
-每个走调度器的 Claude 主窗口（聊天会话）各自运行独立的调度器实例，分别使用自己的会话、规则文件、状态台账、监视列表和收件箱。
-不同窗口不共享调度器或子任务。调度器不得派发、继续或跟踪其他窗口的任务。换调度器按实例独立进行，只使用本窗口的交接摘要。
-
-**调度器有序清单（用户 2026-12-20）**：每轮选额度高于自身预留线的第一项。
-
-| 顺序 | 调度器 | 跳过条件 | 预留原因 |
-|---|---|---|---|
-| 1 | Gemini 4 Neon high（agy） | agy 任一额度窗口（5 小时或每周）剩余 ≤ 20% | 留给重要的多方商讨 |
-| 2 | Claude Opus 5.5 high（原生 Claude Code 协调会话，`claude-opus-5-5`、effort high） | Claude 任一额度窗口剩余 ≤ 10% | 留给用户的对话窗口 |
-| 3 | GPT 6.3 Astra high（codex） | Codex 任一额度窗口剩余 ≤ 5% | 目前是最后一项、不会触发；以后再往后加项时照此交接 |
-
-- 往清单前面回切要高出预留线 5 个点（防抖）。额度未知按高于预留线处理，并记日志。全部到线时由最后一项继续调度，并提醒用户。
-- 换人时，原调度器停止新派发，用 `save_team_handoff`（sched 实例写 `HANDOFF-scheduler.md`）保存未完成任务、协作 ID、运行中的进程、
-  标记文件路径和下一步；新调度器开新会话从摘要接手。额度恢复后自动回到更靠前的一项。
-- 清单、预留线、防抖和每项的启动命令都是配置：`~/llm-serving/platform/agent-bridge/scheduler/config.json`（所有项同一格式），
-  sched 每轮重读、llm-collab `team_status.scheduler` 每次调用重读，改配置不用改代码、不用重启。查看或设置：
-  `sched backend <实例> [--order neon,opus,astra] [--reserve opus=10] [--hysteresis 5] [--reset]`（只改本实例）；
-  当前判断：`sched quota [<实例>] [--current NAME] --json`。原生协调者调 `team_status`（可带 `currentScheduler`）。
-- 调度器只派发、跟进、汇总，不写代码、不做研究。委派回合的额度门槛不变：agy 5 小时 ≤ 5% 或每周 ≤ 2%，其他提供方任一窗口 ≤ 3%。
-调度器流程中只有调度器派发任务；委派回合不得递归调用 llm-collab。
-
-| 谁 | 做什么 | 怎么派（llm-collab `start_collaboration`） |
-|---|---|---|
-| GPT 6.3 Astra medium | 大多数实际任务：实现、调试、分析、合并、跑实验 | `agents:["codex"]`、`mode:"work"`、`reasoningEffort:{codex:"medium"}`。需要改仓库的任务给 `taskBranch`、`resumeKey`、`workspace` |
-| Claude Opus 5.5 medium | 简单任务 | `agents:["claude"]`、`reasoningEffort:{claude:"medium"}`，不设 `models.claude` |
-| Claude Sonnet 5.5 medium | 非常简单的杂活：按清单机械修改、跑给定的命令、收集输出 | `agents:["claude"]`、`models:{claude:"claude-sonnet-5-5"}`、`reasoningEffort:{claude:"medium"}` |
-| 本地 worker（provider `local`，llama-swap 常驻 Qwen4） | 最低一档、可选，能力低于所有其他席位。只接纯机械杂活：跑给定的命令、收集输出、按清单逐条改文本、整理日志；不做实现、调试、分析、验收、判断，不投票 | `agents:["local"]`、`mode:"work"`，不设 `models.local`（默认常驻 `qwen4-35b-a3b`），给 `taskBranch`、`resumeKey`、`workspace`；用 GPU 时在任务里写 `GPU: <N> MB, <M> min` |
-| 复杂功能商讨 | Astra high + Opus high + Neon high 三方：各自出方案、互审、投票，用 `record_decision` 记录 | `agents:["codex","claude","antigravity"]`、`mode:"review"`、`reasoningEffort:{codex:"high",claude:"high"}`、`models:{antigravity:"gemini-4-neon-high"}` |
-
-- 本地 worker（provider `local`）是最低一档可选执行者，只做上表的纯机械杂活；清单设计、判断与验收仍交相应高阶席位。纯机械杂活优先 local，拿不准用 Sonnet。
-  本地 worker 全机最多同时 1 个；忙时自动转 Sonnet。所有窗口、调度器实例和协作共享这一个名额。可在 `team_status.executors` 查看当前占用者。名额已占用时不排队，由 Claude Sonnet 接手同一检出，回执注明“本地 worker 正忙”。
-  work 模式下 llm-collab 自动挂 Claude Sonnet 作备用，本地明确失败（GPU 忙、超时、不可用等）由 Sonnet 接手同一检出。
-  GPU 闸门：需独占 GPU、执行 `lsw-apply`、换模型、超过空余显存或超过 60 分钟的任务均改派 Sonnet。
-  没有本地 worker 的环境（如 Mac mini）禁用本地 worker，杂活交 Sonnet。
-- 不用 Fable，`allowClaudeFable` 一律为 `false`。
-- 复杂功能由三个独立席位商讨，主窗口和调度器身份不投票。复杂实现由一方写，其他参与方审。性能分歧用 benchmark 决定。
-- `review` 只读，不跑命令、不写文件。执行用 `work`，工作区须有 `origin` 远端供写入者检出。每个任务一个写入者，同仓并行任务使用不同的 `taskBranch`。
-- 测试清单由 Astra 或商讨参与方设计，列明命令、参数、输出路径和验收标准。Sonnet 和本地 worker 只执行清单、收集原始结果，不选测、跳测、改阈值或下结论，由 Astra 验收分析。
+- 模型、推理强度、顺序、预留线和回切幅度在 `~/llm-serving/platform/agent-bridge/scheduler/routing.json`。实例可在自己的目录用 `routing.json` 覆盖。用 `route_preview` 预览选择，`team_status` 查看聊天和调度建议。Claude 只参与执行、审查和商讨。禁用 Fable，`allowClaudeFable` 一律为 `false`。
+- 聊天直派用 `start_collaboration`，指定 `routeRole` 为 `mechanical`（清单操作、原始输出）或 `simple`（一次完成的小修改）。有项目时传 `instance`。没有本地环境时在实例配置里禁用本地 worker。机械任务不选测、不改阈值、不下结论。测试清单、验收标准和判断交给高阶执行者。
+- 大任务用 `sched send` 发给本窗口的实例。小任务扩大时用 `sched escalate <实例> <完整协作ID> "检查点和剩余工作"`，成功后聊天端停止续派。调度器接管原 ID，先查运行状态，禁止重复派发。实例停机时只入队。
+- 调度器传 `dispatchBy="scheduler"` 和 `instance`，新任务按需选择 `implementation`（实现、调试、实验）、`research`（研究）、`review`（独审，必传原作者的 `authorProvider`）、`discussion`（多方商讨），也可派两类小任务。不要手填 agents、models、writer 或推理强度。
+- 执行每次一位写入者，目标仓库应有 origin，传 workspace、独立 taskBranch、稳定 resumeKey，调度器的 key 以实例名加连字符开头。审查和商讨只读，不跑命令或写文件。聊天和调度身份不投票。按不同 provider 选席，至少两票同意且过半才能定案。记录证据和少数意见。性能争议看基准测试。
+- 额度低于要求时按配置向后选。执行者仍服从委派额度门槛，agy 五小时 ≤ 5% 或每周 ≤ 2%，其他提供方任一窗口 ≤ 3%。调度器每轮重选，回切需超过预留加防抖值。全到线时由最后一项继续并告警。换班时停止新派发，保存当前 ID、进程、标记和下一步到台账和交接。已移除的后端不会再被调用。
 - **llm-collab bridge**（MCP `llm-collab`）：`start_collaboration` 的 review 模式用于讨论（结论用 `record_decision` 记下），
   work 模式用于实现（给出计划、验收检查和固定的 `resumeKey`）；`get_collaboration` 看进度、证据和 `latestHandoff`，
   `continue_collaboration` 继续同一任务 ID，`list_collaborations` 按任务找。
@@ -114,9 +80,9 @@
    `PARALLEL ok` 或 `SERIAL`。调度器在 READY 里附上结论；SERIAL 的结果不按原样验收，下次续接时要求执行者把剩余的跑法改为并行或重跑，并记入台账。
 8. 排队按任务（用户 2026-12-20）：同一优先级内，一个任务的对局和编译一起做，最早的任务先做完。有效优先级 = 优先级 × 100 + min(任务序号, 99)，序号是该任务在这一档活跃任务里按首次到达的名次（不是计数，老任务做完后往下挪；空闲 20 分钟后再来算新任务）。能设就设 `VERA20K_TASK=<协作 ID 或任务名>`，一个任务的整批对局/编译一次提交。
 
-## 每个走调度器的 Claude 主窗口独占一个调度器
+## 窗口与调度器实例
 
-只在用户要求或项目说明指定时启用（见上文“默认不用调度器”）。角色表、派发规则、等待与停放、Rust 编译、CPU 并行规则在任何派发
+大任务启用自己的实例。角色表、派发规则、等待与停放、Rust 编译、CPU 并行规则在任何派发
 agent 的场合都适用。在已配置 llm-collab 的机器上，每个这样的窗口选一个新的小写实例名，替换下例的 window-a。绝不共享实例、会话或子任务。项目文件写明范围、路径和约束。
 
 ```sh

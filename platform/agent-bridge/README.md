@@ -1,6 +1,6 @@
 # llm-collab：bridge 启动器与配置
 
-Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部分组成：
+Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由路由入口和两个固定版本的组件组成：
 
 - [ain-soph/llm-collab](https://github.com/ain-soph/llm-collab)：MCP 协调服务（投票、交接、配额、完全控制等策略）；
 - [ain-soph/local-agent-bridge](https://github.com/ain-soph/local-agent-bridge) 分支 `serving`：Bridge 运行时
@@ -23,64 +23,53 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 不进仓库、安装器从不改动的：`state/`（任务账本、交接、`state/codex/` 委派 Codex 的 home）、`workspace/`（已存在时）、
 `llm-collab.local.env`（本机覆盖，启动器在 `llm-collab.env` 之后读取）。
 
-## 模型与开关
+## 角色路由
 
-| 设置 | 值 | 位置 |
-| --- | --- | --- |
-| `AGY_MODEL` | `gemini-4-neon-high` | `llm-collab.env` |
-| `ANTHROPIC_MODEL` / `CLAUDE_CODE_EFFORT_LEVEL` | `claude-opus-5-5` / `medium`（仅委派回合） | `llm-collab.env` |
-| `BRIDGE_CODEX_MODEL` / `BRIDGE_CODEX_REASONING_EFFORT` | `gpt-6.3-astra` / `medium` | `llm-collab.env`（启动时写入 `state/codex/config.toml`） |
-| `LLM_COLLAB_L1_FALLBACK_MODEL` / `_EFFORT` | `claude-sonnet-5-5` / `medium`（`local` 当写入者时备用 Claude 的模型和等级） | `llm-collab.env` |
-| Fable 长期授权 | 不设（2026-12-19 起不用 Fable，Bridge 逐次 `allowClaudeFable`，不传即 false；加回 `claudeFable: "standing"` 可恢复） | `llm-collab.json` |
-| 完全控制、Codex 无沙箱 | `fullControl: true`、`codexYolo: true` | `llm-collab.json` |
-| 任意目录可作工作区 | `workspaceRoot: "/"` | `llm-collab.json` |
-| 轮换警告门槛 | `rotationTokens: 3000000`、`rotationContinues: 3`（0 关闭该项；见下“省额度规则”） | `llm-collab.json` |
-| 单个任务的推理等级（可选） | `start_collaboration` 的 `reasoningEffort`：`codex` ∈ low/medium/high/xhigh，`claude` ∈ low/medium/high/xhigh/max | 存在任务状态里（见下） |
+客户端仍连接 `mcp`。启动器的 `scheduler/gateway.mjs` 通过已安装的 MCP SDK 连接原有 llm-collab，和 `sched` 共用 `scheduler/routing.py`。启动器需要 Python 3.9+。首次升级后重连 MCP。此后每次派发或调度前重读配置。已启动的原生聊天窗口由客户端控制，`sched chat` 可以按当前配置启动新窗口。直接启动 release 下的原始入口会绕过角色选择，请使用注册的入口。
 
-### 单个任务的推理等级 `reasoningEffort`（2026-12-04 起）
+| 文件 | 内容 |
+|---|---|
+| [scheduler/routing.json](scheduler/routing.json) | 日常调整用的全局配置。`models` 定义模型 ID、provider、effort 及可选的角色限制。`chat.priority` 决定新聊天。`schedulers` 数组决定调度顺序。各类执行者用 `executors.<角色>.priority`。商讨用 `discussion.participants` 和 `minimumParticipants`。 |
+| `~/.local/state/llm-scheduler/<实例>/routing.json` | 只覆盖这个实例。对象按键合并，列表整体替换。实例旧版 `config.json` 的顺序、预留和防抖覆盖最后应用，`sched backend <实例> --reset` 可清除旧覆盖。 |
+| [scheduler/config.json](scheduler/config.json) | 调度和聊天启动命令模板、回执解析、会话轮换。改优先级不用改这里。 |
+| `llm-collab.env` | 底层工具兼容默认值。新任务由路由器显式传入模型与推理强度。 |
 
-新对话默认由窗口自己做任务，用户要求或项目指定时才走调度器（2026-12-20）；走调度器时主窗口 Opus high 只与用户交流。Astra medium 执行大多数任务，Opus medium 做简单任务，Sonnet medium 按清单打杂。委派回合不得再调用 llm-collab。完整参数见[分工表](../../docs/multi-agent.md)。
-每个走调度器的 Claude 主窗口（聊天会话）各自运行独立的调度器实例，分别使用自己的会话、规则文件、状态台账、监视列表和收件箱。
-不同窗口不共享调度器或子任务。调度器不得派发、继续或跟踪其他窗口的任务。换调度器按实例独立进行，只使用本窗口的交接摘要。
-
-**调度器有序清单（用户 2026-12-20）**：每轮选额度高于自身预留线的第一项。
-
-| 顺序 | 调度器 | 跳过条件 | 预留原因 |
-|---|---|---|---|
-| 1 | Gemini 4 Neon high（agy） | agy 任一额度窗口（5 小时或每周）剩余 ≤ 20% | 留给重要的多方商讨 |
-| 2 | Claude Opus 5.5 high（原生 Claude Code 协调会话，`claude-opus-5-5`、effort high） | Claude 任一额度窗口剩余 ≤ 10% | 留给用户的对话窗口 |
-| 3 | GPT 6.3 Astra high（codex） | Codex 任一额度窗口剩余 ≤ 5% | 目前是最后一项、不会触发；以后再往后加项时照此交接 |
-
-- 往清单前面回切要高出预留线 5 个点（防抖）。额度未知按高于预留线处理，并记日志。全部到线时由最后一项继续调度，并提醒用户。
-- 换人时，原调度器停止新派发，用 `save_team_handoff`（sched 实例写 `HANDOFF-scheduler.md`）保存未完成任务、协作 ID、运行中的进程、
-  标记文件路径和下一步；新调度器开新会话从摘要接手。额度恢复后自动回到更靠前的一项。
-- 清单、预留线、防抖和每项的启动命令都是配置：`~/llm-serving/platform/agent-bridge/scheduler/config.json`（所有项同一格式），
-  sched 每轮重读、llm-collab `team_status.scheduler` 每次调用重读，改配置不用改代码、不用重启。查看或设置：
-  `sched backend <实例> [--order neon,opus,astra] [--reserve opus=10] [--hysteresis 5] [--reset]`（只改本实例）；
-  当前判断：`sched quota [<实例>] [--current NAME] --json`。原生协调者调 `team_status`（可带 `currentScheduler`）。
-- 调度器只派发、跟进、汇总，不写代码、不做研究。委派回合的额度门槛不变：agy 5 小时 ≤ 5% 或每周 ≤ 2%，其他提供方任一窗口 ≤ 3%。
-复杂功能用以下只读圆桌参数，三方独立提案、互审、投票，由调度器用 `record_decision` 记录。
+例如，只在一个实例里把简单修改改成 Astra 优先，并为它留出 10% 额度，在实例的 `routing.json` 写入
 
 ```json
-{ "agents": ["codex", "claude", "antigravity"], "mode": "review",
-  "models": { "antigravity": "gemini-4-neon-high" }, "allowClaudeFable": false,
-  "reasoningEffort": { "claude": "high", "codex": "high" } }
+{"executors":{"simple":{"priority":["astra-medium","opus-medium"],"reserve":{"astra-medium":10}}}}
 ```
 
-- Codex：在 app-server 的 `thread/start` / `thread/resume` 上带 config 覆盖 `model_reasoning_effort`，覆盖
-  `state/codex/config.toml` 里的默认值；`modelFallbacks` 的每次尝试都带上。Claude：`--effort`（并把该次调用的
-  `CLAUDE_CODE_EFFORT_LEVEL` 设成同一值）。agy 的等级在模型路由里（`models.antigravity`，如 `-high` 后缀），不走这个字段。
-- 存在任务里：`continue_collaboration` 不传就沿用；传了按 provider 合并（只改传的那个）。不传这个字段 = 行为与以前完全一样。
-  非法值（如 Codex `max`）在 schema 校验时直接报错。
-- 核对：`get_collaboration`（`detail: "full"`）的 `turns[].metadata.modelRouting.reasoningEffort` = `{ requested, effective }`；
-  `effective` 是 Codex 为该 thread 报告的等级（Claude 为传入的 `--effort`）。codex-bridge 的 stderr 也打一行
-  `Codex thread … started: model …, reasoning effort …`，进度里有 `Codex session started (model …, reasoning effort …)`。
-- 复杂实现由一方写，其他方审。性能分歧看 benchmark。
-  一个协作只有一个 Claude 席位；`tally_team_vote` 每席一票，原生 chair 回执里的 `VOTE:` 不算票。
-  核对模型可用：`~/.codex/models_cache.json` 和 `state/codex/models_cache.json` 里都有 `gpt-6.3-astra`（支持 xhigh）。
-- 代码在 fork local-agent-bridge `serving`（见 fork README 差异表）；llm-collab 原样转发，无改动。schema 由客户端的
-  llm-collab MCP 进程启动时加载，部署后要在客户端重连 llm-collab（Claude Code：`/mcp` → llm-collab → Reconnect）才能看到并传这个字段；
-  重连前传的值会被旧 schema 丢弃（按默认等级执行）。worker、codex-bridge、claude-bridge 每回合从磁盘加载，立即生效。
+普通执行选择第一个符合角色限制、没有禁用且额度高于本角色预留的模型。额度未知会标明，沿用允许尝试的规则。遇到明确的额度交接信号会跳过，全部不合格时报告阻塞。独立审查排除作者的 provider。商讨按不同 provider 去重，人数不足就停止派发。投票时还须核对实际参与人数。Claude 仅用于执行、审查和商讨。Fable 禁用。`disabled` 支持 profile 名、provider 和准确的模型 ID。
+
+调度每轮按预留线选人，往前回切需超过预留线加 `hysteresis`。全部到线时用最后一项并告警。完整探测失败时优先保持仍在清单内的当前调度器。调度模型或强度变更会开新会话。换班只让仍在清单且有可用会话的旧调度器交接。执行中的协作保留已选模型，`continue_collaboration` 不接受改派参数。
+
+```sh
+sched=~/llm-serving/platform/agent-bridge/scheduler/sched
+"$sched" route simple --offline
+"$sched" route review window-a --author codex
+"$sched" route discussion window-a
+"$sched" quota window-a --json
+"$sched" chat window-a --dry-run
+"$sched" backend window-a
+```
+
+`--offline` 使用模拟充足额度。省略时读取真实快照。MCP 的 `route_preview` 接受相同的 `routeRole`、`instance`、`authorProvider`，不派任务。用 `team_status` 查聊天候选、调度链、各席额度和本地占用。启动器重算这些选择，隔离原有固定的协调者顺序。适配入口 `scheduler/src/collaboration-bridge.mjs` 只过滤 broker 追加的旧协调者和角色两行，保留其余策略及任务正文。执行者禁止递归委派。
+
+### 派发和升级
+
+聊天直接调用 `start_collaboration` 处理独立的小任务。指定 `routeRole` 为 `mechanical`（纯机械清单）或 `simple`（简单修改）。复杂任务用 `sched send <实例> --file <任务文件>`。小任务变大时用 `sched escalate <实例> <完整协作ID> "已有结果、检查点、下一步和验收"`。移交只入队一次，不会唤醒停机实例。聊天端停止直接续派。调度器继续原协作，切勿另开第二个写入者。
+
+调度器传 `dispatchBy` 为 `scheduler` 和自己的 `instance`。新建协作还须指定 `routeRole`。示例
+
+```json
+{"instance":"window-a","dispatchBy":"scheduler","routeRole":"review","authorProvider":"codex","task":"独立审查随附的变更和证据，只返回阻塞项与建议。"}
+```
+
+- `implementation`、`research` 和两类小任务使用 work，一个写入者。指定 workspace、独立 taskBranch 和稳定 resumeKey。调度器的 resumeKey 以实例名加连字符开头。
+- `review` 和 `discussion` 使用只读 review。前者要传 `authorProvider`，后者分别提案、互审、投票。调度器与聊天身份均不投票。
+- 派发回执含选择结果、候选链和跳过原因，私有记录在 `~/.local/state/llm-scheduler/.owners/<协作ID>.json`。状态与证据仍通过 `get_collaboration` 查看。续接使用同一 ID、`message` 和原来的负责人。切换到新协议时连同工具列表一起刷新。
+- 选择适用于已接入的 provider。新增 CLI 协议需单独接入。执行期如果原执行者失败，先核对写入者和检查点再换人。
 
 ### 省额度规则（2026-12-20 起，llm-collab `162ab30`）
 
@@ -99,6 +88,17 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
   或开新会话才会用上。运行中的协作和 worker 不受影响。
 - 回滚：`pins.json`、`llm-collab.json` 用备份 `.backup/platform/agent-bridge/{pins.json,llm-collab.json}.20261220-rotation-park` 恢复（llm-collab 回到
   `161f27c72bd73089580e6a85b089514be21f5b9e`；旧版忽略两个 rotation 键），再跑安装器并重连 llm-collab。
+
+### 升级检查
+
+`llm-collab.json` 的 bridgeRoot 指向本地适配入口，其下的配额和并发模块转发到固定版本的 Bridge。适配入口把真实运行时路径交回 Bridge。工作进程保留原来的本地槽位检查，`standby.mjs` 让工作进程使用 Bridge 原生候补名单。更新任一 pin 时运行下列离线测试，核对附加文字格式、候补协议和单槽保护。测试使用模拟回执，不会调用模型。
+
+```sh
+.venv/bin/python -m unittest discover -s tests -p 'test_role_routing.py'
+.venv/bin/python -m unittest discover -s tests -p 'test_scheduler.py'
+.venv/bin/python -m unittest discover -s tests -p 'test_llm_collab_bridge.py'
+platform/agent-bridge/runtime/node/bin/node --test tests/test_role_gateway.mjs
+```
 
 ## Codex 可执行文件
 
@@ -146,12 +146,9 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
   以 provider CLI（`codex`/`claude`/`antigravity`）或 bridge 入口开头的命令也在 llm-collab 直接拒绝（broker 会把该回合判为
   capacity self-deadlock）。`verificationRole` 的命令来自仓库 `.agent-bridge/delivery-policy.json`，本机目前没有，等于空。
   不传这两个字段时行为与以前完全一样。
-## 本地 worker（仅保留兼容机制，2026-12-19 起不派发）
+## 本地 worker
 
-- 用法：`start_collaboration` 传 `"agents": ["local"]`、`"mode": "work"`（可选 `models.local`，默认常驻 `qwen4-35b-a3b`）。llm-collab
-  把它设为写入者，并自动加上 `claude`（`models.claude` `claude-sonnet-5-5`、`reasoningEffort.claude` `medium`，可用
-  `LLM_COLLAB_L1_FALLBACK_MODEL`/`_EFFORT` 改；传 `l1Fallback: false` 不加）。Bridge 先让本地 worker 单独做；它明确失败
-  （GPU 忙/让出、`gpu-share` 放不下或被拒、超时、不可用）时 Claude Sonnet 在同一个检出上接手。review 模式 `local` 只参与、不投票。
+- 只接 `mechanical` 任务。派发前检查槽位、常驻模型和 GPU。忙碌或不符合条件时按顺序选下一位。已选本地执行时，路由器把下一位合格云端执行者设为备用，底层仅在确认故障后向其交接。本地在派发后抢槽失败时也使用实际候补。没有候补就报告失败，不会额外引入未选中的模型。
 - 一回合 = 一次 `local-worker/run --task-file --resident-only --exit-with-parent`（work 在写入者检出里，review 加 `--read-only`：
   只读、没有 gpu-share）；harness 时限 = 回合时限 − 60 s，
   夹在 30 s..60 min；回合有富余时才加 `--wait-max`。退出码：0 完成、75 可重试（GPU 忙）、124 超时、2/3 明确错误。
@@ -173,35 +170,9 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - `team_status` 的 `executors` 里有 `local`：没有外部额度；gpu-lock 有独占份额持有或排队、或 llama-swap 暂停时为 `unavailable`
   （只读 `gpu-lock status`）。
 
-## Fable（2026-12-13 至 12-19 为 L3 席位；2026-12-19 起不用）
+## Fable
 
-- 用户 2026-12-19：所有任务都不用 Fable，圆桌的 Claude 席位使用 Opus。`llm-collab.json` 已去掉 `"claudeFable": "standing"`，下面的
-  长期授权功能保留但不启用。
-- Bridge 的 Fable 闸门（上游 #54：Fable 默认要逐次 `allowClaudeFable` 才放行，防止无意中花 Fable 额度）保留不改。长期授权（启用时）记在
-  `llm-collab.json` 的 `"claudeFable": "standing"`：llm-collab 对 `models.claude` 或 `modelFallbacks.claude` 是 Fable 的协作，在开始和
-  每次续接时带上 `allowClaudeFable: true`（显式传 `false` 时不改）；机器级禁用 `bridge models disable claude fable` 仍然优先。
-  关掉：删掉这一项，重跑安装器并重连 llm-collab。
-- 额度：Fable 回合（`claude … --model *fable*`）除了 Claude 的通用窗口，还受 `/usage` 的 “Current week (Fable)” 窗口约束（3% 闸门；
-  fork `provider-quota.mjs` 的 `modelWindows.fable`）；Fable 周窗口耗尽只挡 Fable 回合，不挡 Opus/Sonnet。`team_status` 的 claude 条目
-  有 `models.fable`。
-
-- 额度（llm-collab `team.mjs`）：读数失败时沿用上次成功读数（带各窗口重置时间，存于 `state/quota-<provider>.json`），窗口未重置前照旧参与
-  相应的交接门槛；全部窗口已过重置时间或从未读成功才算未知，未知时照旧放行但 `team_status` 给 `unknownReason`、wrapper 日志打 `Quota unknown`。
-- Claude 额度：采集器在 local-agent-bridge `src/provider-quota.mjs`（llm-collab 经 `BRIDGE_RUNTIME_ROOT` 载入），跑
-  `claude --safe-mode --no-session-persistence -p --output-format json /usage`（内置命令，`num_turns` 0，不开模型回合；
-  不是 0 就永久停用探测）。Claude Code 2.1.346 起行内多了字段（`11% used · day 1 of 7 · resets Dec 19 at 2pm (…)`），
-  没有 5 小时窗口时不打印 `Current session` 行；旧解析要求 `used · resets` 相邻，约 2026-12-05 起一直读不到窗口。
-  2026-12-13 起（local-agent-bridge `f961b99`）按 `·` 分字段解析，只认 `Current session` 和 `Current week (all models)`；
-  `Current week (Fable)` 等按模型的周窗口另存为 `modelWindows`，只对该模型的回合参与门槛（local-agent-bridge `8a80ef5` 起，见上节）。手动查看：同一条命令，看 JSON 的 `result`。
-- agy 额度（2026-12-13 起，llm-collab `499269a`）：llm-collab 自己跑 `agy usage --json`（agy 1.5.30 已有，不开模型回合，约 1–2 s；
-  结果里有回合数或 conversation ID 就永久停用探测，同 Claude `/usage` 的保护）。输出按模型组给每周和 5 小时两个窗口
-  （`remaining_fraction`、ISO `reset_time`，未用过的窗口没有 reset_time，按窗口长度兜底）；委派的 agy 回合跑 Gemini
-  （`AGY_MODEL` 是 `gemini-4-neon-high`），所以只算名字含 Gemini 的组，“Claude and GPT models” 组不参与。
-  读数存 `state/quota-antigravity.json`，与 Claude/Codex 同样沿用上次读数，`team_status` 不再是 `no quota collector`，
-  5 小时剩余 ≤ 5% 或周剩余 ≤ 2% 时挡住 agy 回合（wrapper 打 `Quota handoff: antigravity …` 并以 1 退出，
-  不开回合；与 Claude/Codex 到 3% 时的处理相同），不再像 2026-12-07 那样开回合后才收到 429 `Individual quota reached … Resets in 2h6m18s`。
-  手动查看：`agy usage`（表格）或 `agy usage --json`。旧的 `state/agy-recent-success.json` 仍会写，但有采集器后不再使用。
-- `bridge watchdog`（`codex-turn-watchdog`）只观察 rollout、发通知，不停任何回合；看委派回合时把 `CODEX_HOME` 指向 `state/codex`。
+路由器不派发 Fable，继续协作也不授予 Fable 权限。原有的长期授权保持关闭。
 
 ## 安装、检查、回滚
 

@@ -31,6 +31,11 @@ SERVER = "llm-collab"
 # registrations that point at <bridge>/mcp stay valid.
 MANAGED = (("mcp", "mcp", 0o700), ("codex-select", "codex-select", 0o700),
            ("llm-collab.json", "llm-collab.json", 0o600), ("llm-collab.env", "llm-collab.env", 0o600))
+MANAGED += tuple(("scheduler/" + name, "scheduler/" + name, 0o700 if name == "sched" else 0o600)
+                 for name in ("config.json", "routing.json", "routing.py", "gateway.mjs", "scheduler.py",
+                              "src/provider-concurrency.mjs", "src/provider-quota.mjs",
+                              "src/collaboration-bridge.mjs", "src/standby.mjs",
+                              "sched", "BRIEF.md", "MIGRATING.md"))
 EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin")
 
 
@@ -205,8 +210,8 @@ def render(bridge, backup_dir, home, apply):
         if apply:
             if current is not None:
                 saved = backup(target, backup_dir, home)
-            bridge.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f".{name}.install-agents.tmp")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f".{target.name}.install-agents.tmp")
             tmp.write_bytes(data)
             tmp.chmod(mode)
             os.replace(tmp, target)

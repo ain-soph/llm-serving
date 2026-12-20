@@ -35,5 +35,11 @@ set +a
 
 # Keep the broker independent of the MCP client's working directory.
 cd "$bridge_dir"
-# Extra arguments pass through (e.g. --quota, used by scheduler/sched quota).
+# The MCP client and sched quota use the same live routing policy.
+case "${1:-}" in
+  ""|--quota) exec "$node" "$bridge_dir/scheduler/gateway.mjs" "$@" ;;
+  --check)
+    test -f "$bridge_dir/runtime/upstream/src/collaboration-bridge.mjs" || { echo "Missing Bridge runtime" >&2; exit 1; }
+    python3 -I -B "$bridge_dir/scheduler/scheduler.py" route scheduler --offline >/dev/null ;;
+esac
 exec "$node" "$bridge_dir/release/bin/llm-collab.mjs" --config "$bridge_dir/llm-collab.json" "$@"

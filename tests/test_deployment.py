@@ -191,6 +191,14 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("unexpected file type", privacy_check.inspect_file(Path("platform/agent-bridge/local-worker/blob"), b"data"))
         self.assertIn("private/runtime file", privacy_check.inspect_file(Path("platform/agent-bridge/local-worker/logs/x.json"), b"{}"))
 
+    def test_router_source_allowlist_keeps_content_checks(self):
+        name = Path("platform/agent-bridge/scheduler/gateway.mjs")
+        inspect = privacy_check.inspect_file
+        self.assertEqual(inspect(name, b"export {}"), [])
+        self.assertIn("unexpected file type", inspect(name.with_name("local.mjs"), b"export {}"))
+        self.assertIn("credential token", inspect(name, b"ghp_" + b"a" * 36))
+        self.assertIn("private literal", inspect(name, b"private-value", [b"private-value"]))
+
     def test_claude_md_block_merges_without_overwriting(self):
         new = install_agents.block("rules v2")
         self.assertEqual(install_agents.merge(None, new), (new, "created"))

@@ -254,36 +254,22 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("ANTHROPIC_MODEL='claude-opus-5-5'", env)
         rules = (bridge_mod.TEMPLATES / "global-CLAUDE.md").read_text()
         for policy in (rules, (ROOT / "docs/multi-agent.md").read_text(), (bridge_mod.TEMPLATES / "README.md").read_text()):
-            self.assertNotIn("所有项目的默认调度器", policy)
-            for phrase in ("每个走调度器的 Claude 主窗口（聊天会话）各自运行独立的调度器实例",
-                           "自己的会话、规则文件、状态台账、监视列表和收件箱", "不同窗口不共享调度器或子任务",
-                           "不得派发、继续或跟踪其他窗口的任务", "换调度器按实例独立进行，只使用本窗口的交接摘要",
-                           # User 2026-12-20: ordered scheduler chain with per-entry reserves.
-                           "调度器有序清单", "每轮选额度高于自身预留线的第一项",
-                           "| 1 | Gemini 4 Neon high（agy） | agy 任一额度窗口（5 小时或每周）剩余 ≤ 20% | 留给重要的多方商讨 |",
-                           "| 2 | Claude Opus 5.5 high（原生 Claude Code 协调会话，`claude-opus-5-5`、effort high） | Claude 任一额度窗口剩余 ≤ 10% | 留给用户的对话窗口 |",
-                           "| 3 | GPT 6.3 Astra high（codex） | Codex 任一额度窗口剩余 ≤ 5% |",
-                           "高出预留线 5 个点", "全部到线时由最后一项继续调度", "team_status.scheduler", "停止新派发",
-                           "save_team_handoff", "scheduler/config.json", "sched backend", "sched quota",
-                           "不写代码、不做研究", "其他提供方任一窗口 ≤ 3%"):
+            for phrase in ("routeRole", "routing.json", "route_preview", "authorProvider", "sched escalate"):
                 self.assertIn(phrase, policy)
-            self.assertNotIn("Astra high 按实例独立接手", policy)
-        # User 2026-12-20: new conversations do not use the scheduler unless asked.
-        for policy in (rules, (ROOT / "docs/multi-agent.md").read_text()):
-            for phrase in ("**默认不用调度器**（用户 2026-12-20）", "调度器流程中只有调度器派发任务"):
-                self.assertIn(phrase, policy)
-        self.assertEqual(config.get("scheduler"), "./scheduler/config.json")
-        chain = json.loads((bridge_mod.TEMPLATES / "scheduler/config.json").read_text())
-        self.assertEqual([(e["name"], e["reserve"], e["quota"]["provider"]) for e in chain["schedulers"]],
-                         [("neon", 20, "antigravity"), ("opus", 10, "claude"), ("astra", 5, "codex")])
+            for retired in ("默认不用调度器", "主窗口仍为 Opus", "主窗口 Opus high"):
+                self.assertNotIn(retired, policy)
+        self.assertNotIn("scheduler", config)  # routing is owned by the launcher
+        chain = json.loads((bridge_mod.TEMPLATES / "scheduler/routing.json").read_text())
+        self.assertEqual([(e["name"], e["reserve"]) for e in chain["schedulers"]], [("neon", 20), ("astra", 5)])
         self.assertEqual(chain["hysteresis"], 5)
-        self.assertEqual(chain["schedulers"][1]["route"],
-                         {"agents": ["claude"], "models": {"claude": "claude-opus-5-5"}, "reasoningEffort": {"claude": "high"}})
-        # One shape for every entry: the same keys, nothing special-cased by name.
-        shape = {"name", "label", "reserve", "reserve_reason", "quota", "route", "command", "resume", "output",
-                 "fields", "cached", "rotate", "session_file"}
-        for entry in chain["schedulers"]:
-            self.assertLessEqual(shape, set(entry), entry["name"])
+        self.assertEqual(chain["chat"]["priority"], ["astra-high"])
+        self.assertIn("fable", chain["disabled"])
+        self.assertEqual(chain["discussion"]["minimumParticipants"], 2)
+        launchers = json.loads((bridge_mod.TEMPLATES / "scheduler/config.json").read_text())["launchers"]
+        self.assertEqual(set(launchers), {"codex", "antigravity"})
+        for entry in launchers.values():
+            self.assertLessEqual({"command", "resume", "output", "fields", "cached", "rotate"}, set(entry))
+            self.assertIn("{model}", entry["command"])
         rust = ("所有 Rust 编译（build/test/check/clippy，任何仓库、任何 target 包括 wasm32）一律经 `~/workspace/vera-tools/cargo_run`（vera20k）"
                 "或 `cargo_run --slot-only --`（其他仓库）；不得直接调用 cargo/rustc 编译，不得设 VERA20K_BUILD_SLOTS=1 或很短的 --wait-seconds；"
                 "优先级按 README 分级（1 上游 PR 验证、2 用户在等/关键路径、3 常规、4 测量批次、5 诊断）。")
@@ -310,10 +296,8 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("`allowClaudeFable` 一律为 `false`", rules)
         self.assertIn("禁用本地 worker", rules)
         self.assertIn("不得递归调用 llm-collab", rules)
-        self.assertIn('reasoningEffort:{codex:"medium"}', rules)
-        self.assertIn('models:{claude:"claude-sonnet-5-5"}', rules)
-        self.assertIn('reasoningEffort:{codex:"high",claude:"high"}', rules)
-        self.assertIn('models:{antigravity:"gemini-4-neon-high"}', rules)
+        for role in ("mechanical", "simple", "implementation", "research", "review", "discussion"):
+            self.assertIn(role, rules)
 
     def test_shell_syntax(self):
         for name in ("mcp", "codex-select"):

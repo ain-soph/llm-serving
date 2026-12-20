@@ -1,12 +1,4 @@
-"""One window's scheduler. All mutable paths are relative to its private directory.
-
-Which model schedules is data, not code (user 2026-12-20). config.json next to this file holds the
-shared default: an ordered list of scheduler entries, all of one shape (name, command templates, output
-fields, rotation, quota source, reserve). <instance>/config.json may override it (`sched backend`).
-Both are re-read at the start of every turn, so a change applies to the next turn without a restart.
-Each turn the scheduler is the first entry whose quota is above its reserve; an entry above the current
-one must clear reserve + hysteresis. If no entry qualifies, the last one runs and an alert is raised.
-Nothing here refers to a backend by name."""
+"""One window's scheduler. Shared launcher templates and role routing, private instance state."""
 import argparse
 import fcntl
 import importlib.machinery
@@ -23,6 +15,10 @@ import time
 import uuid
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))  # isolated Python (-I) excludes the script directory
+import routing
+from routing import ConfigError
+
 BRIDGE = HERE.parent
 ROOT = Path.home() / ".local/state/llm-scheduler"
 DEFAULTS = HERE / "config.json"
@@ -41,43 +37,40 @@ def read(path):
     return path.read_text().strip() if path.exists() else ""
 
 
-class ConfigError(ValueError):
-    pass
-
-
-def merge(base, override):
-    out = dict(base)
-    for key, value in override.items():
-        out[key] = merge(out[key], value) if isinstance(value, dict) and isinstance(out.get(key), dict) else value
-    return out
-
-
-def config(d=None):
-    """Shared default, then the instance override. An override's `schedulers` list sets the order; each
-    of its entries is merged onto the default entry of the same name (or must be complete)."""
+def config(d=None, policy=None):
+    """Only order, reserves and hysteresis are accepted from legacy sched backend overrides."""
+    policy = policy or routing.routes(d)
+    cfg = routing.load(DEFAULTS)
+    if not isinstance(cfg.get("launchers"), dict):
+        raise ConfigError("missing scheduler launchers")
+    cfg["schedulers"] = routing.compile_chain(policy, cfg["launchers"])
+    cfg["hysteresis"] = policy["hysteresis"]
     local = d / "config.json" if d else None
-    try:
-        cfg = json.loads(DEFAULTS.read_text())
-        override = json.loads(local.read_text() or "{}") if local and local.exists() else {}
-    except (OSError, ValueError) as exc:
-        raise ConfigError(f"scheduler config: {exc}") from exc
-    if not isinstance(cfg.get("schedulers"), list) or not isinstance(override, dict):
-        raise ConfigError(f"scheduler config: {DEFAULTS} needs a schedulers list")
-    defaults = {e.get("name"): e for e in cfg["schedulers"] if isinstance(e, dict)}
-    entries = override.pop("schedulers", None)
-    cfg = merge(cfg, override)
-    if entries is not None:
-        if not isinstance(entries, list):
-            raise ConfigError(f"scheduler config: schedulers in {local} must be a list")
-        cfg["schedulers"] = [merge(defaults.get(e.get("name"), {}), e) if isinstance(e, dict) else e
-                             for e in entries]
-    names = [e.get("name") if isinstance(e, dict) else None for e in cfg["schedulers"]]
-    if not names or len(set(names)) != len(names):
-        raise ConfigError("scheduler config: the schedulers list must be non-empty with unique names")
-    for entry in cfg["schedulers"]:
-        if not (isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry.get("command")
-                and entry.get("output") in ("json", "jsonl") and isinstance(entry.get("reserve", 0), (int, float))):
-            raise ConfigError(f"scheduler entry {entry!r:.80}: needs name, command, output json|jsonl, numeric reserve")
+    if local and local.exists():
+        override = routing.load(local)
+        if set(override) - {"schedulers", "hysteresis"}:
+            raise ConfigError("use routing.json for model overrides")
+        if "hysteresis" in override:
+            cfg["hysteresis"] = override["hysteresis"]
+        if "schedulers" in override:
+            defaults = entries(cfg)
+            order = override["schedulers"]
+            if not isinstance(order, list) or not order:
+                raise ConfigError("empty scheduler override")
+            chain = []
+            for e in order:
+                if (not isinstance(e, dict) or set(e) - {"name", "reserve"} or not isinstance(e.get("name"), str)
+                        or e["name"] not in defaults):
+                    raise ConfigError(f"unknown or disabled scheduler: {e}")
+                chain.append(dict(defaults.pop(e["name"]), **e))
+            cfg["schedulers"] = chain
+    if not routing.percent(cfg["hysteresis"]):
+        raise ConfigError("invalid hysteresis")
+    for e in cfg["schedulers"]:
+        if not (routing.percent(e.get("reserve")) and isinstance(e.get("command"), list)
+                and "{model}" in e["command"] and "{prompt}" in e["command"]
+                and e.get("output") in ("json", "jsonl")):
+            raise ConfigError(f"invalid scheduler template or reserve: {e['name']}")
     return cfg
 
 
@@ -241,7 +234,8 @@ def invoke(d, entry, session, prompt):
     base.with_suffix(".in.md").write_text(prompt)
     reply = base.with_suffix(".md")
     output = base.with_suffix("." + entry["output"])
-    values = {"bridge": str(BRIDGE), "instance": str(d), "reply_file": str(reply), "session": session}
+    values = {"bridge": str(BRIDGE), "instance": str(d), "reply_file": str(reply), "session": session,
+              "instance_name": d.name, "model": entry["model"], "effort": entry["effort"]}
     resume = [expand(x, values) for x in entry.get("resume", [])] if session else []
     cmd = []
     for item in entry["command"]:
@@ -253,7 +247,7 @@ def invoke(d, entry, session, prompt):
         else:
             cmd.append(expand(item, values))
     cmd.extend(resume)
-    env = os.environ.copy()
+    env = dict(os.environ, LLM_SCHEDULER_INSTANCE=d.name)
     for key, value in (entry.get("env") or {}).items():
         optional = value.endswith("?")
         value = expand(value.rstrip("?"), values)
@@ -309,7 +303,7 @@ def select(d, cfg, backend):
     providers, error = provider_quotas(cfg, d)
     target, rows, exhausted = choose(cfg, providers, backend, error)
     if error:
-        print("Quota unavailable, keeping the current scheduler:", error, flush=True)
+        print("Quota unavailable, selected", target, error, flush=True)
     for row in rows:
         if row["remainingPercent"] is None and row["reason"] != "no quota source":
             print("Quota unknown for", row["name"], "-", row["reason"], flush=True)
@@ -323,13 +317,25 @@ def select(d, cfg, backend):
     return target
 
 
+def signature_for(entry):
+    return [entry["quota"]["provider"], entry["model"], entry["effort"]]
+
+
 def deliver(d, ready, messages):
     cfg = config(d)
     known = entries(cfg)
     backend = read(d / "backend")
     target = select(d, cfg, backend)
-    intro = (f"Read {HERE / 'BRIEF.md'}, PROJECT.md, LEDGER.md and watch.tsv first. "
+    intro = (f'Scheduler for instance "{d.name}". Pass instance="{d.name}", dispatchBy="scheduler" and '
+             'routeRole on each start_collaboration. Pass instance and dispatchBy on continuation too. Never name a provider or pick models manually. '
+             'For independent review supply authorProvider. Only the daemon consumes inbox files. '
+             f"Read {HERE / 'BRIEF.md'}, PROJECT.md, LEDGER.md and watch.tsv first. "
              "Read HANDOFF-scheduler.md if present. Work only for this window.\n")
+    if not backend:
+        # Newly migrated instances start from the ledger without an outgoing session.
+        write(d / "backend", target)
+        (d / "ROTATE").touch()
+        backend = target
     if target != backend:
         handoff = d / "HANDOFF-scheduler.md"
         old = d / "turns" / f"handoff-{time.time_ns()}.md"
@@ -337,12 +343,15 @@ def deliver(d, ready, messages):
             handoff.replace(old)
             intro += f"Previous handoff: {old}.\n"
         label = known[target].get("label", target)
-        if backend in known:
+        saved = json.loads(read(d / "usage.json") or "{}").get("signature")
+        compatible = backend in known and (not saved or saved == signature_for(known[backend]))
+        if compatible and not (d / "ROTATE").exists() and read(session_file(d, known[backend])):
             rc, path, _, _ = invoke(d, known[backend], read(session_file(d, known[backend])), intro +
                 f"Hand off to {label} ({target}). No dispatch or event processing. Update LEDGER.md and watch.tsv. "
                 "Write HANDOFF-scheduler.md with active IDs, queue, decisions, blockers and next actions. End ATTN: none.")
         else:
-            rc, path = 1, f"backend {backend!r} is not configured"
+            rc = 1
+            path = f"backend {backend!r} is not configured" if backend not in known else "no live session to hand off"
         # An exhausted provider may be unable to respond. Continue from the ledger.
         warning = " (handoff failed, use ledger)" if rc or not read(handoff) else ""
         (d / "ROTATE").touch()
@@ -356,6 +365,9 @@ def deliver(d, ready, messages):
     session = "" if rotation.exists() else previous
     counts = d / "usage.json"
     usage = json.loads(read(counts) or "{}") if session else {}
+    signature = signature_for(entry)
+    if usage.get("signature", signature) != signature:
+        session, usage = "", {}
     if not session:
         intro += (f"Fresh session ({entry.get('label', backend)}). "
                   "Review recent replies in turns/ before continuing.\n")
@@ -375,7 +387,11 @@ def deliver(d, ready, messages):
         for key in ready:
             print(key, file=out)
     for m in messages:
-        m.replace(d / "inbox/done" / m.name)
+        try:
+            m.replace(d / "inbox/done" / m.name)
+        except FileNotFoundError:
+            if not (d / "inbox/done" / m.name).exists():
+                marker(d, "error", f"Consumed inbox file missing: {m.name}")
     reply = read(path)
     if rc or not reply or not new:
         marker(d, "error", f"rc={rc} inspect {path.stem} in {path.parent}")
@@ -390,7 +406,7 @@ def deliver(d, ready, messages):
         # The session reports cache reads summed over all its turns; a migrated one has no baseline.
         baseline = usage.get("cached") if session else 0
         step = step - baseline if baseline is not None else 0
-    write(counts, json.dumps(dict(turns=turns, cached=cached)))
+    write(counts, json.dumps(dict(turns=turns, cached=cached, signature=signature)))
     limits = entry.get("rotate") or {}
     if turns >= int(limits.get("turns", 25)) or ("cached" in limits and step >= int(limits["cached"])):
         rotation.touch()
@@ -456,7 +472,9 @@ def control(d, action):
         if action == "status":
             state = "stopped" if free else "stopping" if stop.exists() else "running"
             order = ",".join(e["name"] for e in config(d)["schedulers"])
-            print(d, state, read(d / "backend"), "" if free else read(pid), f"(chain {order})")
+            backend = read(d / "backend")
+            label = backend if backend in order.split(",") else "unassigned"
+            print(d, state, label, "" if free else read(pid), f"(chain {order})")
         elif action == "stop":
             if not free:
                 stop.touch()
@@ -517,15 +535,24 @@ def backend_command(d, args):
     changes = args.order or args.reserve or args.hysteresis is not None
     if changes:
         before = read(local)
-        override = json.loads(before or "{}")
+        override = routing.load(local) if local.exists() else {}
         current = config(d)
         order = args.order.split(",") if args.order else [e["name"] for e in current["schedulers"]]
         reserves = {e["name"]: e.get("reserve", 0) for e in current["schedulers"]}
         for item in args.reserve:
             name, _, value = item.partition("=")
-            reserves[name] = float(value)
-        previous = {e.get("name"): e for e in override.get("schedulers", []) if isinstance(e, dict)}
-        override["schedulers"] = [dict(previous.get(n, {}), name=n, reserve=reserves.get(n, 0)) for n in order]
+            if name not in order:
+                raise ConfigError(f"unknown scheduler in reserve: {name}")
+            try:
+                reserves[name] = float(value)
+            except ValueError as exc:
+                raise ConfigError("reserve must be a percentage") from exc
+        if args.order or args.reserve:
+            # Leave inherited reserves live on an order-only change.
+            previous = {e["name"]: e for e in override.get("schedulers", [])}
+            explicit = {item.partition("=")[0] for item in args.reserve}
+            override["schedulers"] = [dict(name=n, reserve=reserves[n]) if n in explicit
+                                      else previous.get(n, {"name": n}) for n in order]
         if args.hysteresis is not None:
             override["hysteresis"] = args.hysteresis
         write(local, json.dumps(override, indent=2, ensure_ascii=False) + "\n")
@@ -538,11 +565,127 @@ def backend_command(d, args):
                 local.unlink()
             raise SystemExit(str(exc))
     cfg = config(d)
-    print(json.dumps(dict(current=read(d / "backend"), hysteresis=cfg.get("hysteresis", 0),
+    current = read(d / "backend")
+    print(json.dumps(dict(current=current if current in entries(cfg) else None, hysteresis=cfg.get("hysteresis", 0),
                           chain=[dict(name=e["name"], reserve=e.get("reserve", 0),
                                       provider=(e.get("quota") or {}).get("provider")) for e in cfg["schedulers"]],
-                          default=str(DEFAULTS), override=str(local) if local.exists() else None),
+                          default=str(routing.ROUTES), override=str(local) if local.exists() else None),
                      indent=2, ensure_ascii=False))
+
+
+def instance(name):
+    if name is None:
+        return None
+    if not isinstance(name, str) or not re.fullmatch(routing.NAME, name):
+        raise ConfigError("invalid instance")
+    d = ROOT / name
+    if d.is_symlink() or not (d / "PROJECT.md").is_file():
+        raise ConfigError("unknown instance")
+    return d
+
+
+def resolve(request):
+    """One quota snapshot drives the route and both scheduler status interfaces."""
+    d = instance(request.get("instance"))
+    if request.get("dispatchBy") == "scheduler":
+        # A role label alone must never restart a stopped workflow.
+        if not d or (d / "STOP").exists() or not (d / "lock").exists():
+            raise ConfigError("scheduler is stopped")
+        with (d / "lock").open("r") as lock:
+            if acquire(lock):
+                raise ConfigError("scheduler is stopped")
+    if "checkOwner" in request or "recordStart" in request:
+        bid = request.get("checkOwner", request.get("recordStart"))
+        validate_id(bid)
+        if "recordStart" in request:
+            record_start(d, bid, request["receipt"])
+            return {}
+        owner = owner_of(bid)
+        if owner and (not d or d.name != owner or request.get("dispatchBy") != "scheduler"):
+            raise ConfigError("this collaboration belongs to its scheduler")
+        receipt = ROOT / ".owners" / (bid + ".json")
+        if not owner and receipt.exists():
+            window = routing.load(receipt).get("instance")
+            if window and (not d or d.name != window or request.get("dispatchBy") != "chat"):
+                raise ConfigError("different direct owner; transfer with sched escalate first")
+        return {"owner": owner}
+    policy = routing.routes(d)
+    cfg = config(d, policy)
+    providers = routing.providers_for(request.get("observations", {}))
+    role = request.get("role")
+    if role and role != "scheduler":
+        return routing.select_role(policy, role, providers, author=request.get("authorProvider"),
+                                   local_block=request.get("localBlock"))
+    current = request.get("currentScheduler") or (read(d / "backend") if d else None)
+    target, chain, exhausted = choose(cfg, providers, current)
+    chat = routing.select_role(policy, "chat", providers)
+    return dict(scheduler=entries(cfg)[target]["route"], schedulerName=target,
+                schedulerChain=chain, schedulerExhausted=exhausted, chat=chat,
+                coordinatorPriority=list(dict.fromkeys(r["provider"] for r in chat["chain"] if r["reason"] != "disabled")),
+                coordinatorCandidate=(chat.get("arguments") or {}).get("agents", [None])[0])
+
+
+def validate_id(bid):
+    if not isinstance(bid, str) or not re.fullmatch(r"bridge-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", bid):
+        raise ConfigError("invalid collaboration ID")
+
+
+def owner_of(bid):
+    owner = read(ROOT / ".owners" / bid)
+    if owner:
+        return owner
+    for watch in ROOT.glob("[a-z0-9]*/watch.tsv"):
+        if any(line.split("\t")[0] == bid for line in read(watch).splitlines()):
+            return watch.parent.name
+    return ""
+
+
+def record_start(d, bid, receipt):
+    owners = ROOT / ".owners"
+    owners.mkdir(exist_ok=True, parents=True, mode=0o700)
+    with (owners / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        owner = owner_of(bid)
+        if owner and (not d or owner != d.name or receipt["dispatchBy"] != "scheduler"):
+            raise ConfigError("existing collaboration belongs to a different owner")
+        if receipt["dispatchBy"] == "scheduler":
+            if d is None:
+                raise ConfigError("missing scheduler")
+            write(owners / bid, d.name)
+        path = owners / (bid + ".json")
+        if not path.exists():
+            write(path, json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+
+
+def escalate(d, bid, note):
+    """Queue an ownership transfer without launching another writer or consuming events."""
+    validate_id(bid)
+    if not note.strip():
+        raise ConfigError("supply a full collaboration ID and remaining work")
+    if not any((BRIDGE / folder / (bid + ".json")).is_file() for folder in ("state", "state/archive")):
+        raise ConfigError("unknown collaboration")
+    owners = ROOT / ".owners"
+    owners.mkdir(exist_ok=True, mode=0o700)
+    with (owners / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        claim = owners / bid
+        receipt = owners / (bid + ".json")
+        if receipt.exists():
+            original = routing.load(receipt)
+            if original.get("instance") not in (None, d.name) or original.get("dispatchBy") == "scheduler":
+                raise ConfigError("not a direct task for this window")
+        for watch in ROOT.glob("[a-z0-9]*/watch.tsv"):
+            if any(line.split("\t")[0] == bid for line in read(watch).splitlines()):
+                raise ConfigError(f"already tracked by {watch.parent.name}")
+        if claim.exists() and read(claim) != d.name:
+            raise ConfigError("another instance owns this collaboration")
+        dest = d / "inbox" / f"transfer-{bid}.msg"
+        if dest.exists() or (dest.parent / "done" / dest.name).exists():
+            raise ConfigError("transfer already queued or delivered")
+        write(claim, d.name)
+        write(dest, f"Take ownership of {bid}. Check get_collaboration, checkpoints and running processes. "
+              "Track the existing ID in watch.tsv. Do not start a second writer.\n" + note)
+    print(dest)
 
 
 def main():
@@ -568,7 +711,60 @@ def main():
             command.add_argument("--json", action="store_true")
         if name == "_run":
             command.add_argument("fd", type=int)
+    commands.add_parser("_resolve")
+    route = commands.add_parser("route")
+    route.add_argument("role", choices=routing.ROLES)
+    route.add_argument("instance", nargs="?")
+    route.add_argument("--author", choices=(*routing.CLOUD, "local"))
+    route.add_argument("--offline", action="store_true", help="simulate ready providers without launching clients")
+    chat = commands.add_parser("chat")
+    chat.add_argument("instance", nargs="?")
+    chat.add_argument("--dry-run", action="store_true")
+    transfer = commands.add_parser("escalate")
+    transfer.add_argument("instance")
+    transfer.add_argument("collaboration_id")
+    transfer.add_argument("note")
     args = parser.parse_args()
+    if args.action == "_resolve":
+        print(json.dumps(resolve(json.load(sys.stdin)), ensure_ascii=False))
+        return
+    if args.action == "chat":
+        d = instance(args.instance)
+        cfg = config(d)
+        providers, error = provider_quotas(cfg, d or HERE)
+        if error:
+            raise ConfigError(error)
+        result = routing.select_role(routing.routes(d), "chat", providers)
+        if "blocked" in result:
+            raise ConfigError(result["blocked"])
+        selection = result["arguments"]
+        provider = selection["agents"][0]
+        values = dict(bridge=str(BRIDGE), model=selection["models"][provider],
+                      effort=selection.get("reasoningEffort", {}).get(provider, ""))
+        command = [expand(arg, values) for arg in cfg["chat_launchers"][provider]]
+        if args.dry_run:
+            print(json.dumps(dict(route=result, command=command)))
+            return
+        if d:
+            os.environ["LLM_CHAT_INSTANCE"] = d.name
+            if provider == "codex":
+                command.extend(["-c", f'mcp_servers.llm-collab.env.LLM_CHAT_INSTANCE="{d.name}"'])
+        os.execvp(command[0], command)
+    if args.action == "route":
+        d = instance(args.instance)
+        if args.offline:
+            providers = {p: dict(status="ready", remainingPercent=100) for p in (*routing.CLOUD, "local")}
+        else:
+            providers, error = provider_quotas(config(d), d or HERE)
+            if error:
+                raise ConfigError(error)
+        result = resolve(dict(role=args.role, instance=args.instance, observations=dict(providers=providers),
+                              authorProvider=args.author))
+        print(json.dumps(dict(result, simulated=args.offline), ensure_ascii=False, indent=2))
+        return
+    if args.action == "escalate":
+        escalate(instance(args.instance), args.collaboration_id, args.note)
+        return
     if args.action == "quota" and not args.instance:
         quota_command(None, args)
         return
@@ -605,4 +801,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ConfigError as exc:
+        raise SystemExit(str(exc))

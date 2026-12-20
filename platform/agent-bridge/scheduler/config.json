@@ -1,61 +1,99 @@
 {
-  "comment": "Scheduler chain (user 2026-12-20). Each turn the scheduler is the first entry whose quota is above its reserve; an entry above the current one must clear reserve + hysteresis. If none is, the last entry runs and an alert is raised. Shared by every sched instance (an instance may override it in <instance>/config.json, see `sched backend`) and by llm-collab team_status.scheduler (llm-collab.json \"scheduler\"). Re-read every turn and every call.",
-  "hysteresis": 5,
-  "quota_command": ["{bridge}/mcp", "--quota"],
-  "schedulers": [
-    {
-      "name": "neon",
-      "label": "Gemini 4 Neon high",
-      "reserve": 20,
-      "reserve_reason": "the last 20% of agy quota is kept for important multi-party discussions",
-      "quota": { "source": "llm-collab", "provider": "antigravity" },
-      "route": { "agents": ["antigravity"], "models": { "antigravity": "gemini-4-neon-high" } },
-      "command": ["agy", "-p", "{prompt}", "--model", "gemini-4-neon-high",
-                  "--dangerously-skip-permissions", "--output-format", "json", "{resume}"],
-      "resume": ["--conversation", "{session}"],
+  "quota_command": [
+    "{bridge}/mcp",
+    "--quota"
+  ],
+  "launchers": {
+    "antigravity": {
+      "command": [
+        "agy",
+        "-p",
+        "{prompt}",
+        "--model",
+        "{model}",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "json",
+        "{resume}"
+      ],
+      "resume": [
+        "--conversation",
+        "{session}"
+      ],
       "output": "json",
-      "fields": { "reply": "response", "session": "conversation_id", "cached": "usage.cache_read_tokens" },
+      "fields": {
+        "reply": "response",
+        "session": "conversation_id",
+        "cached": "usage.cache_read_tokens"
+      },
       "cached": "cumulative",
-      "rotate": { "turns": 25, "cached": 3000000 },
-      "session_file": "neon.conv"
+      "rotate": {
+        "turns": 25,
+        "cached": 3000000
+      }
     },
-    {
-      "name": "opus",
-      "label": "Claude Opus 5.5 high",
-      "reserve": 10,
-      "reserve_reason": "the last 10% of Claude quota is kept for the user's chat windows",
-      "quota": { "source": "llm-collab", "provider": "claude" },
-      "route": { "agents": ["claude"], "models": { "claude": "claude-opus-5-5" }, "reasoningEffort": { "claude": "high" } },
-      "command": ["claude", "-p", "{prompt}", "--model", "claude-opus-5-5", "--effort", "high",
-                  "--output-format", "json", "--dangerously-skip-permissions", "{resume}"],
-      "resume": ["--resume", "{session}"],
-      "output": "json",
-      "fields": { "reply": "result", "session": "session_id", "cached": "usage.cache_read_input_tokens", "error": "is_error" },
-      "cached": "turn",
-      "rotate": { "turns": 25, "cached": 1000000 },
-      "session_file": "opus.session"
-    },
-    {
-      "name": "astra",
-      "label": "GPT 6.3 Astra high",
-      "reserve": 5,
-      "reserve_reason": "hand over below 5% (no effect while Astra is the last entry)",
-      "quota": { "source": "llm-collab", "provider": "codex" },
-      "route": { "agents": ["codex"], "reasoningEffort": { "codex": "high" } },
-      "command": ["{bridge}/release/bin/codex", "exec", "{resume}", "--dangerously-bypass-approvals-and-sandbox",
-                  "--skip-git-repo-check", "--json", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"high\"",
-                  "-c", "mcp_servers.llm-collab.command=\"{bridge}/mcp\"", "-c", "mcp_servers.llm-collab.enabled=true",
-                  "-c", "mcp_servers.llm-collab.required=true", "-o", "{reply_file}", "{prompt}"],
-      "resume": ["resume", "{session}"],
-      "env": { "BRIDGE_LLM_COLLAB_CODEX": "{bridge}/codex-select", "NODE_BIN": "{bridge}/runtime/node/bin/node?" },
+    "codex": {
+      "command": [
+        "{bridge}/release/bin/codex",
+        "exec",
+        "{resume}",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--skip-git-repo-check",
+        "--json",
+        "-m",
+        "{model}",
+        "-c",
+        "model_reasoning_effort=\"{effort}\"",
+        "-c",
+        "mcp_servers.llm-collab.command=\"{bridge}/mcp\"",
+        "-c",
+        "mcp_servers.llm-collab.enabled=true",
+        "-c",
+        "mcp_servers.llm-collab.required=true",
+        "-c",
+        "mcp_servers.llm-collab.env.LLM_SCHEDULER_INSTANCE=\"{instance_name}\"",
+        "-o",
+        "{reply_file}",
+        "{prompt}"
+      ],
+      "resume": [
+        "resume",
+        "{session}"
+      ],
+      "env": {
+        "BRIDGE_LLM_COLLAB_CODEX": "{bridge}/codex-select",
+        "NODE_BIN": "{bridge}/runtime/node/bin/node?"
+      },
       "output": "jsonl",
       "fields": {
-        "session": { "type": "thread.started", "path": "thread_id" },
-        "cached": { "type": "turn.completed", "path": "usage.cached_input_tokens" }
+        "session": {
+          "type": "thread.started",
+          "path": "thread_id"
+        },
+        "cached": {
+          "type": "turn.completed",
+          "path": "usage.cached_input_tokens"
+        }
       },
       "cached": "turn",
-      "rotate": { "turns": 25, "cached": 3000000 },
-      "session_file": "astra.thread"
+      "rotate": {
+        "turns": 25,
+        "cached": 3000000
+      }
     }
-  ]
+  },
+  "chat_launchers": {
+    "codex": [
+      "{bridge}/codex-select",
+      "-m",
+      "{model}",
+      "-c",
+      "model_reasoning_effort=\"{effort}\""
+    ],
+    "antigravity": [
+      "agy",
+      "--model",
+      "{model}"
+    ]
+  }
 }

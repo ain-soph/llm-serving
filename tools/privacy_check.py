@@ -26,6 +26,16 @@ PUBLIC_IN_PRIVATE_DIRS = {"clients/mcp/server.py", "clients/mcp/requirements.txt
 PRIVATE_DIRS = {".venv", ".local", "logs", "outputs", "media", "models", "reports", "clients", "mcp"}
 # Public files with fixed names outside the source and data extension list.
 PUBLIC_NAMES = {"platform/agent-bridge/llm-collab.env", "standby/tts/indextts/Package.resolved"}
+# Only these MCP adapter sources are part of the public checkout. Keep rejecting
+# arbitrary Node modules and scan the contents of each named source as usual.
+PUBLIC_NAMES.update({
+    "platform/agent-bridge/scheduler/gateway.mjs",
+    "platform/agent-bridge/scheduler/src/collaboration-bridge.mjs",
+    "platform/agent-bridge/scheduler/src/provider-concurrency.mjs",
+    "platform/agent-bridge/scheduler/src/provider-quota.mjs",
+    "platform/agent-bridge/scheduler/src/standby.mjs",
+    "tests/test_role_gateway.mjs",
+})
 # Directories whose executables (with a #! line) are published.
 SCRIPT_DIRS = {("tools",), ("bin",), ("platform", "agent-bridge")}
 
