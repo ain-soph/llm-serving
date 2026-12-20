@@ -39,6 +39,10 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 ### 单个任务的推理等级 `reasoningEffort`（2026-12-04 起）
 
 2026-12-19 起主窗口 Opus high 只与用户交流，Neon high 调度，不写代码、不研究。Astra medium 执行大多数任务，Opus medium 做简单任务，Sonnet medium 按清单打杂。委派回合不得再调用 llm-collab。完整参数见[分工表](../../docs/multi-agent.md)。
+派发前由原生协调者查看 `team_status.scheduler`。Antigravity（agy）5 小时额度剩余 ≤ 5% 或周额度剩余 ≤ 2% 时，Neon 停止新派发，
+用 `save_team_handoff` 保存未完成任务、协作 ID、运行中的进程、标记文件路径和下一步。GPT 6.3 Astra high 从摘要接手调度，
+使用 `agents:["codex"]`、`reasoningEffort:{codex:"high"}`。两位调度器都只派发、跟进、汇总，不写代码、不做研究。
+两个窗口都高于各自门槛后由 Neon 恢复调度。路由为 `null` 时先核实额度。其他提供方仍按任一窗口剩余 ≤ 3% 交接。
 复杂功能用以下只读圆桌参数，三方独立提案、互审、投票，由调度器用 `record_decision` 记录。
 
 ```json
@@ -148,7 +152,7 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
   有 `models.fable`。
 
 - 额度（llm-collab `team.mjs`）：读数失败时沿用上次成功读数（带各窗口重置时间，存于 `state/quota-<provider>.json`），窗口未重置前照旧参与
-  3% 门槛；全部窗口已过重置时间或从未读成功才算未知，未知时照旧放行但 `team_status` 给 `unknownReason`、wrapper 日志打 `Quota unknown`。
+  相应的交接门槛；全部窗口已过重置时间或从未读成功才算未知，未知时照旧放行但 `team_status` 给 `unknownReason`、wrapper 日志打 `Quota unknown`。
 - Claude 额度：采集器在 local-agent-bridge `src/provider-quota.mjs`（llm-collab 经 `BRIDGE_RUNTIME_ROOT` 载入），跑
   `claude --safe-mode --no-session-persistence -p --output-format json /usage`（内置命令，`num_turns` 0，不开模型回合；
   不是 0 就永久停用探测）。Claude Code 2.1.346 起行内多了字段（`11% used · day 1 of 7 · resets Dec 19 at 2pm (…)`），
@@ -160,7 +164,7 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
   （`remaining_fraction`、ISO `reset_time`，未用过的窗口没有 reset_time，按窗口长度兜底）；委派的 agy 回合跑 Gemini
   （`AGY_MODEL` 是 `gemini-4-neon-high`），所以只算名字含 Gemini 的组，“Claude and GPT models” 组不参与。
   读数存 `state/quota-antigravity.json`，与 Claude/Codex 同样沿用上次读数，`team_status` 不再是 `no quota collector`，
-  3% 门槛对 agy 生效：耗尽的窗口在重置前挡住 agy 回合（wrapper 打 `Quota handoff: antigravity …` 并以 1 退出，
+  5 小时剩余 ≤ 5% 或周剩余 ≤ 2% 时挡住 agy 回合（wrapper 打 `Quota handoff: antigravity …` 并以 1 退出，
   不开回合；与 Claude/Codex 到 3% 时的处理相同），不再像 2026-12-07 那样开回合后才收到 429 `Individual quota reached … Resets in 2h6m18s`。
   手动查看：`agy usage`（表格）或 `agy usage --json`。旧的 `state/agy-recent-success.json` 仍会写，但有采集器后不再使用。
 - `bridge watchdog`（`codex-turn-watchdog`）只观察 rollout、发通知，不停任何回合；看委派回合时把 `CODEX_HOME` 指向 `state/codex`。

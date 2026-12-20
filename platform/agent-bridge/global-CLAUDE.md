@@ -6,7 +6,11 @@
 ## 分工与派发（2026-12-19 起）
 
 主窗口（Claude Opus 5.5 high）只与用户交流，把需求和事件转给调度器，再向用户转述结果。
-Gemini 4 Neon high 是所有项目的调度器，只负责派发、跟进和汇总给主窗口。调度器不写代码、不做研究。
+Gemini 4 Neon high 是所有项目的默认调度器，只负责派发、跟进和汇总给主窗口。调度器不写代码、不做研究。
+派发前由原生协调者查看 `team_status.scheduler`。Antigravity（agy）5 小时额度剩余 ≤ 5% 或周额度剩余 ≤ 2% 时，Neon 停止新派发，
+用 `save_team_handoff` 保存未完成任务、协作 ID、运行中的进程、标记文件路径和下一步。GPT 6.3 Astra high 从摘要接手调度，
+使用 `agents:["codex"]`、`reasoningEffort:{codex:"high"}`。两位调度器都只派发、跟进、汇总，不写代码、不做研究。
+两个窗口都高于各自门槛后由 Neon 恢复调度。路由为 `null` 时先核实额度。其他提供方仍按任一窗口剩余 ≤ 3% 交接。
 只有调度器派发任务，委派回合不得递归调用 llm-collab。
 
 | 谁 | 做什么 | 怎么派（llm-collab `start_collaboration`） |
@@ -39,7 +43,7 @@ Gemini 4 Neon high 是所有项目的调度器，只负责派发、跟进和汇�
   （`git commit -o -- <paths>`，不用 `git add -A`／`-f`）；未上线的开发用 `git worktree add <临时目录> -b <topic>`；推送：`main` 快进推到用户自己的 fork ain-soph/llm-serving 是例行操作，不用问用户（用户 2026-11-23）；推前隐私检查 0 失败，不 force-push，不推其他 remote。
 - **上下文卫生**（不靠自动压缩）：长任务在每个阶段边界把进度写进运行目录下的 checkpoint 文件（状态、数字、commit、下一步）。
   subagent 上下文到约 200k token 以上、又要进入长等待或新阶段时，先写 checkpoint 再汇报；编排者另起新 agent 读 checkpoint
-  接着做，不让一个巨大的 agent 一直挂着。额度 3% 交接也从这些 checkpoint 出发。交接 checkpoint 必须列出所有还在运行的
+  接着做，不让一个巨大的 agent 一直挂着。额度交接也从这些 checkpoint 出发。交接 checkpoint 必须列出所有还在运行的
   进程/任务（pid、命令、标记文件路径、是否持有 gpu-lock 及其名字）；新 agent 接手这些等待（自己起 watcher），旧 agent
   不再拥有任何东西，编排者确认后停掉它。
 - **subagent 不空等**（用户 2026-12-06，所有项目通用）：空等的 agent 每次被唤醒（编译结束、心跳）都要重读整个上下文，

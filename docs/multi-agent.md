@@ -7,7 +7,11 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
 [全局规则](../platform/agent-bridge/global-CLAUDE.md) 安装到 `~/.claude/CLAUDE.md`，适用于所有 Claude Code 会话。
 
 主窗口（Claude Opus 5.5 high）只与用户交流，把需求和事件转给调度器，再向用户转述结果。
-Gemini 4 Neon high 是所有项目的调度器，只负责派发、跟进和汇总给主窗口。调度器不写代码、不做研究。
+Gemini 4 Neon high 是所有项目的默认调度器，只负责派发、跟进和汇总给主窗口。调度器不写代码、不做研究。
+派发前由原生协调者查看 `team_status.scheduler`。Antigravity（agy）5 小时额度剩余 ≤ 5% 或周额度剩余 ≤ 2% 时，Neon 停止新派发，
+用 `save_team_handoff` 保存未完成任务、协作 ID、运行中的进程、标记文件路径和下一步。GPT 6.3 Astra high 从摘要接手调度，
+使用 `agents:["codex"]`、`reasoningEffort:{codex:"high"}`。两位调度器都只派发、跟进、汇总，不写代码、不做研究。
+两个窗口都高于各自门槛后由 Neon 恢复调度。路由为 `null` 时先核实额度。其他提供方仍按任一窗口剩余 ≤ 3% 交接。
 只有调度器派发任务，委派回合不得递归调用 llm-collab。
 
 | 谁 | 做什么 | 怎么派（llm-collab `start_collaboration`） |
@@ -78,7 +82,7 @@ Gemini 4 Neon high 是所有项目的调度器，只负责派发、跟进和汇�
 
 | 旧 wrapper 的行为 | 现在由谁提供 |
 | --- | --- |
-| 策略文本：协调者顺序、3% 交接、VOTE、GPU 行、Permissions 行、Roles 行 | llm-collab `src/server.mjs`，文字相同（`fullControl` 开时带 Permissions 行）；2026-11-21 起另加等待行和上下文行 |
+| 策略文本：协调者顺序、分窗口额度交接、VOTE、GPU 行、Permissions 行、Roles 行 | llm-collab `src/server.mjs`，文字相同（`fullControl` 开时带 Permissions 行）；2026-11-21 起另加等待行和上下文行 |
 | （新增，2026-11-30）运行中 Codex 回合的纠正：`steer_collaboration`（`turn/steer`，不取消重来）；Codex token 计入 `usage`/`budget.maxTokens`；验证命令匹配先去掉 `/bin/zsh -lc '…'` 包装；llm-collab 在 work 模式转发 `verificationCommands`/`verificationRole`（只记录到 `turns[].metadata.verificationResults`，review 模式拒绝） | fork `src/collaboration-bridge.mjs`、`scripts/collaboration-worker.mjs`、`src/codex-bridge.mjs`；llm-collab `src/server.mjs`、`src/verification.mjs`（细节见 bridge README） |
 | 委派回合完全控制（Claude/agy/Codex 去沙箱、去审批；Codex 自 2026-11-30 走 `codex app-server --stdio`，在 JSON-RPC 上改写 sandbox/approval）；`continue_collaboration` 升级为 implement/yolo | llm-collab `src/provider.mjs`、`src/server.mjs`；`llm-collab.json` 的 `fullControl`、`codexYolo`；app-server 适配器在 fork `src/codex-bridge.mjs`（细节见 bridge README） |
 | `workspace` 可为任意目录（`BRIDGE_WORKSPACE_ROOT=/`）、`taskBranch` 私有 checkout | llm-collab；`llm-collab.json` 的 `workspaceRoot: "/"` |

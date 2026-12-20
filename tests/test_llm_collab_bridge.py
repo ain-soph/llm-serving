@@ -253,6 +253,11 @@ class TemplateTests(unittest.TestCase):
         self.assertNotIn("claudeFable", config)
         self.assertIn("ANTHROPIC_MODEL='claude-opus-5-5'", env)
         rules = (bridge_mod.TEMPLATES / "global-CLAUDE.md").read_text()
+        for policy in (rules, (ROOT / "docs/multi-agent.md").read_text(), (bridge_mod.TEMPLATES / "README.md").read_text()):
+            for phrase in ("team_status.scheduler", "5 小时额度剩余 ≤ 5% 或周额度剩余 ≤ 2%", "停止新派发",
+                           "save_team_handoff", "GPT 6.3 Astra high", 'agents:["codex"]', 'reasoningEffort:{codex:"high"}',
+                           "不写代码、不做研究", "两个窗口都高于各自门槛", "其他提供方仍按任一窗口剩余 ≤ 3%"):
+                self.assertIn(phrase, policy)
         self.assertNotIn("顾问和审阅", rules)
         self.assertNotIn("Codex Sol", rules)
         self.assertNotIn("claude-fable", rules)
