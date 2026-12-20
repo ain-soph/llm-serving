@@ -24,6 +24,7 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
 | 复杂功能商讨 | Astra high + Opus high + Neon high 三方：各自出方案、互审、投票，用 `record_decision` 记录 | `agents:["codex","claude","antigravity"]`、`mode:"review"`、`reasoningEffort:{codex:"high",claude:"high"}`、`models:{antigravity:"gemini-4-neon-high"}` |
 
 - 本地 worker（provider `local`）是最低一档可选执行者，只做上表的纯机械杂活；清单设计、判断与验收仍交相应高阶席位。纯机械杂活优先 local，拿不准用 Sonnet。
+  本地 worker 全机最多同时 1 个；忙时自动转 Sonnet。所有窗口、调度器实例和协作共享这一个名额。可在 `team_status.executors` 查看当前占用者。名额已占用时不排队，由 Claude Sonnet 接手同一检出，回执注明“本地 worker 正忙”。
   work 模式下 llm-collab 自动挂 Claude Sonnet 作备用，本地明确失败（GPU 忙、超时、不可用等）由 Sonnet 接手同一检出。
   GPU 闸门：需独占 GPU、执行 `lsw-apply`、换模型、超过空余显存或超过 60 分钟的任务均改派 Sonnet。
   没有本地 worker 的环境（如 Mac mini）禁用本地 worker，杂活交 Sonnet。

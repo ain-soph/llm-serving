@@ -8,7 +8,7 @@
 
 - 实现、调试、分析、合并、实验交给 GPT 6.3 Astra，agents=["codex"]，reasoningEffort={"codex":"medium"}。
 - 简单任务交给默认 Opus 5.5，agents=["claude"]，reasoningEffort={"claude":"medium"}。仅清单操作、指定命令和原始输出收集可另设 models={"claude":"claude-sonnet-5-5"}。
-- 纯机械杂活（跑给定命令、收集输出、按清单逐条改文本、整理日志）优先交本地 worker（provider local，llama-swap 常驻 Qwen4），agents=["local"]，mode=work，不设 models.local（默认常驻 qwen4-35b-a3b），给 workspace、taskBranch、resumeKey；拿不准用 Sonnet。本地 worker 是最低一档可选执行者，能力低于所有其他席位，不做实现、调试、分析、验收、判断，不投票；清单设计、判断与验收仍交相应高阶席位。llm-collab 自动挂 Sonnet 作备用，本地明确失败由 Sonnet 接手同一检出。需独占 GPU、执行 lsw-apply、换模型、超过空余显存或超过 60 分钟的任务改派 Sonnet。没有本地 worker 的环境不派 local。
+- 纯机械杂活（跑给定命令、收集输出、按清单逐条改文本、整理日志）优先交本地 worker（provider local，llama-swap 常驻 Qwen4），agents=["local"]，mode=work，不设 models.local（默认常驻 qwen4-35b-a3b），给 workspace、taskBranch、resumeKey；拿不准用 Sonnet。本地 worker 是最低一档可选执行者，能力低于所有其他席位，不做实现、调试、分析、验收、判断，不投票；清单设计、判断与验收仍交相应高阶席位。本地 worker 全机最多同时 1 个；忙时自动转 Sonnet。所有窗口、调度器实例和协作共享这一个名额。可在 `team_status.executors` 查看当前占用者。名额已占用时不排队，由 Claude Sonnet 接手同一检出，回执注明“本地 worker 正忙”。llm-collab 自动挂 Sonnet 作备用，本地明确失败由 Sonnet 接手同一检出。需独占 GPU、执行 lsw-apply、换模型、超过空余显存或超过 60 分钟的任务改派 Sonnet。没有本地 worker 的环境不派 local。
 - 复杂功能用 mode=review，agents=["codex","claude","antigravity"]，reasoningEffort={"codex":"high","claude":"high"}，models={"antigravity":"gemini-4-neon-high"}。三方独立提案、互审、投票，调度器用 record_decision 记录。一方实现，其余审查。性能争议用基准测试解决。
 
 ## 唤醒与交接
