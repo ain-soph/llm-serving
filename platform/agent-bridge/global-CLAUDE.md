@@ -114,3 +114,10 @@ sched=~/llm-serving/platform/agent-bridge/scheduler/sched
 ```
 
 将最后一条作为单独的后台命令运行，每次收到未读提醒后重新挂起。也可用 `send window-a --file request.md`。用 `status window-a` 查看状态，`stop window-a` 请求安全退出。台账、收件箱、回复和日志在 `~/.local/state/llm-scheduler/window-a/`。迁移见仓库的 `platform/agent-bridge/scheduler/MIGRATING.md`。
+
+## 时间戳用西雅图时间（用户 2026-12-20）
+
+所有项目、所有 agent：给用户看的时间一律用西雅图时间 `America/Los_Angeles`（PST/PDT，夏令时自动切换），不用 UTC。
+包括产物文件名和目录名里的时间戳（如试玩包 `<YYYYMMDD-HHMMSS>-vera20k-…zip`）、README/报告/汇报里的构建或完成时间、checkpoint 里写给人看的时间。
+脚本里用 `TZ=America/Los_Angeles date +%Y%m%d-%H%M%S`（Python 用 `zoneinfo.ZoneInfo("America/Los_Angeles")`），不要用 `date -u`。
+文字里写时间时注明 PST 或 PDT；要和 GitHub、CI、上游等外部记录对照时，可在后面另附 UTC。
