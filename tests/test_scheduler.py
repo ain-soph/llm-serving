@@ -16,7 +16,9 @@ FAKE = '''#!/usr/bin/env python3
 import sys, json, os
 from pathlib import Path
 a = sys.argv[1:]
-if a[0] == "usage":
+if a == ["--quota"]:
+    if Path("quota").read_text() == "broken":
+        sys.exit(3)
     print(Path("quota").read_text())
     sys.exit()
 with open("calls", "a") as f:
@@ -31,6 +33,10 @@ if a[0] == "exec":
     Path(a[a.index("-o")+1]).write_text("ok\\nATTN: main")
     print(json.dumps(dict(type="thread.started", thread_id="thread")))
     print(json.dumps(dict(type="turn.completed", usage=dict(cached_input_tokens=42))))
+elif "claude-opus-5-5" in a:
+    assert a[a.index("--effort")+1] == "high" and "--dangerously-skip-permissions" in a
+    print(json.dumps(dict(result="ok\\nATTN: main", session_id="opus-sid", is_error=bool(os.getenv("OPUS_ERROR")),
+                         usage=dict(cache_read_input_tokens=int(os.getenv("CACHE","10"))))))
 else:
     print(json.dumps(dict(response="ATTN: none", conversation_id=Path.cwd().name,
                          usage=dict(cache_read_tokens=int(os.getenv("CACHE","10"))))))
@@ -42,7 +48,7 @@ class Scheduler(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = root = Path(temp.name)
-        for path in (root / "agy", root / "release/bin/codex"):
+        for path in (root / "agy", root / "claude", root / "mcp", root / "release/bin/codex"):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(FAKE)
             path.chmod(0o700)
@@ -55,16 +61,16 @@ class Scheduler(unittest.TestCase):
         self.other = self.d.with_name("b")
         for d in (self.d, self.other):
             self.cli("init", d.name, "--project-brief", __file__)
-            self.quota(.18, .11, d)
+            self.quota(30, d=d)
 
     def cli(self, *args):
         return subprocess.check_output([str(HERE / "sched"), *args], text=True)
 
-    def quota(self, five, week, d=None):
-        buckets = [dict(window=w, remaining_fraction=v) for w, v in (("5h", five), ("weekly", week))]
-        groups = [dict(name="Claude", buckets=[dict(window="5h", remaining_fraction=0)]),
-                  dict(name="Gemini models", buckets=buckets)]
-        ((d or self.d) / "quota").write_text(json.dumps(dict(command=dict(data=dict(groups=groups)))))
+    def quota(self, agy, claude=50, codex=50, d=None):
+        """Remaining percent per provider as llm-collab --quota reports it; None = unknown."""
+        providers = {name: dict(remainingPercent=value, source="live" if value is not None else "none")
+                     for name, value in (("antigravity", agy), ("claude", claude), ("codex", codex))}
+        ((d or self.d) / "quota").write_text(json.dumps(dict(providers=providers)))
 
     def calls(self):
         return [json.loads(line) for line in (self.d / "calls").read_text().splitlines()]
@@ -86,7 +92,7 @@ class Scheduler(unittest.TestCase):
         prompt = call[1]
         for word in ("BRIEF.md", "PROJECT.md", "LEDGER.md", "READY x", "READY y", "hello", "neon"):
             self.assertIn(word, prompt)
-        self.assertNotRegex(prompt, "private|secret|READY z")
+        self.assertNotRegex(prompt, "READY private|secret|READY z")
         self.assertFalse(s.events(d))
         self.assertEqual(len(list((d / "inbox/done").iterdir())), 2)
         self.assertEqual(len(list((self.other / "inbox").glob("*.msg"))), 1)
@@ -96,20 +102,27 @@ class Scheduler(unittest.TestCase):
 
     def test_switch(self):
         d = self.d
-        for five, week in ((.18,.11), (.05,.11), (.18,.02), (.18,None), (.051,.021)):
-            self.quota(five, week)
+        # neon ok; neon at its 20% reserve; still low; unknown source keeps opus; recovered but within
+        # hysteresis (24 <= 25) keeps opus; recovered past it (26) returns to neon.
+        for agy in (30, 20, 1.8, "broken", 24, 26):
+            if agy == "broken":
+                (d / "quota").write_text("broken")
+            else:
+                self.quota(agy)
             self.assertTrue(s.deliver(d, {"key":"event payload"}, []))
-        first, out, new, resume, partial, back, fresh = self.calls()
+        first, out, new, resume, partial, held, back, fresh = self.calls()
         self.assertIn("--conversation", out)
         self.assertNotIn("event payload", out[1])
-        self.assertIn("No dispatch", back[-1])
-        self.assertEqual(new[0], "exec")
-        self.assertNotIn("resume", new)
-        self.assertEqual(resume[:3], ["exec", "resume", "thread"])
-        self.assertEqual(partial[:3], resume[:3])
+        self.assertIn("Claude Opus 5.5 high (opus)", out[1])
+        self.assertIn("No dispatch", back[1])
+        self.assertIn("claude-opus-5-5", new)
+        self.assertNotIn("--resume", new)
+        self.assertEqual(resume[-2:], ["--resume", "opus-sid"])
+        self.assertEqual(partial[-2:], resume[-2:])
+        self.assertEqual(held[-2:], resume[-2:])
         self.assertNotIn("--conversation", fresh)
         self.assertEqual(s.read(d / "backend"), "neon")
-        self.assertEqual(s.read(d / "astra.thread"), "thread")
+        self.assertEqual(s.read(d / "opus.session"), "opus-sid")
         self.assertEqual(len(list((d / "attn").glob("*-switch"))), 2)
         self.assertIn("-switch", self.cli("watch", "a"))
         self.assertIn("-main", self.cli("watch", "a"))
@@ -126,11 +139,112 @@ class Scheduler(unittest.TestCase):
         self.assertTrue(s.deliver(d, {}, []))
         self.assertTrue((d / "ROTATE").exists())
 
-    def test_weekly(self):
-        self.quota(.18, .02)
-        self.assertTrue(s.deliver(self.d, {}, []))
-        self.assertEqual(s.read(self.d / "backend"), "astra")
-        self.assertEqual(json.loads(s.read(self.d / "usage.json"))["cached"], 42)
+    def test_chain_reserves_and_exhaustion(self):
+        d = self.d
+        self.quota(15, claude=10, codex=40)
+        self.assertTrue(s.deliver(d, {}, []))
+        self.assertEqual(s.read(d / "backend"), "astra")
+        self.assertEqual(json.loads(s.read(d / "usage.json"))["cached"], 42)
+        # Every entry at or below its reserve: the last one keeps running and one alert is raised.
+        self.quota(15, claude=10, codex=5)
+        self.assertTrue(s.deliver(d, {}, []))
+        self.assertTrue(s.deliver(d, {}, []))
+        self.assertEqual(s.read(d / "backend"), "astra")
+        self.assertEqual(len(list((d / "attn").glob("*-exhausted"))), 1)
+        # Unknown quota counts as above the reserve; opus needs 10 + 5 to move back up.
+        self.quota(15, claude=None, codex=5)
+        with patch("builtins.print") as printed:
+            s.quota_command(d, s.argparse.Namespace(current=None, json=True))
+        out = json.loads(printed.call_args[0][0])
+        self.assertEqual(out["current"], "astra")
+        self.assertEqual(out["choice"], "opus")
+        self.assertEqual([r["name"] for r in out["chain"]], ["neon", "opus", "astra"])
+        self.assertEqual(out["chain"][0]["bar"], 25)
+        self.assertIn("unknown quota", out["chain"][1]["reason"])
+        self.assertFalse(out["exhausted"])
+
+    def test_opus_rotates_at_one_million_and_reports_errors(self):
+        d = self.d
+        self.cli("backend", "a", "--order", "opus,neon")
+        self.assertTrue(s.deliver(d, {}, []))   # neon hands off to opus
+        with patch.dict(os.environ, CACHE="999999"):
+            self.assertTrue(s.deliver(d, {}, []))
+        self.assertFalse((d / "ROTATE").exists())
+        with patch.dict(os.environ, CACHE="1000000"):
+            self.assertTrue(s.deliver(d, {}, []))
+        self.assertTrue((d / "ROTATE").exists())
+        self.assertTrue(s.deliver(d, {}, []))
+        self.assertNotIn("--resume", self.calls()[-1])
+        with patch.dict(os.environ, OPUS_ERROR="1"):
+            self.assertFalse(s.deliver(d, {}, []))
+
+    def test_backend_config_is_reread_every_turn(self):
+        d = self.d
+        out = json.loads(self.cli("backend", "a"))
+        self.assertEqual(out["current"], "neon")
+        self.assertEqual([(e["name"], e["reserve"]) for e in out["chain"]], [("neon", 20), ("opus", 10), ("astra", 5)])
+        self.assertTrue(s.deliver(d, {}, []))
+        # Raising neon's reserve above its quota moves to the next entry on the next turn, no restart.
+        self.cli("backend", "a", "--reserve", "neon=40")
+        self.assertTrue(s.deliver(d, {}, []))
+        handoff, opus = self.calls()[-2:]
+        self.assertIn("No dispatch", handoff[1])
+        self.assertIn("claude-opus-5-5", opus)
+        # Reordering: Astra first.
+        self.cli("backend", "a", "--order", "astra,opus,neon")
+        self.assertTrue(s.deliver(d, {}, []))
+        self.assertEqual(self.calls()[-1][0], "exec")
+        self.assertEqual(s.read(d / "astra.thread"), "thread")
+        self.assertEqual([e["name"] for e in json.loads(self.cli("backend", "b"))["chain"]], ["neon", "opus", "astra"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cli("backend", "a", "--order", "nope")
+        self.assertEqual(json.loads(self.cli("backend", "a"))["chain"][0]["name"], "astra")
+        self.cli("backend", "a", "--reset")
+        self.assertFalse((d / "config.json").exists())
+        # A backend the config does not define at all hands over without being invoked.
+        s.write(d / "backend", "gone")
+        self.assertTrue(s.deliver(d, {}, []))
+        self.assertEqual(s.read(d / "backend"), "neon")
+        seen = "".join(p.read_text() for p in (d / "attn").glob("*-switch"))
+        self.assertIn("gone -> neon (handoff failed, use ledger) backend 'gone' is not configured", seen)
+
+    def test_quota_without_instance(self):
+        args = s.argparse.Namespace(current="opus", json=True)
+        providers = dict(antigravity=dict(remainingPercent=24), claude=dict(remainingPercent=50))
+        with patch.object(s, "provider_quotas", return_value=(providers, None)), \
+                patch("builtins.print") as out:
+            s.quota_command(None, args)
+        result = json.loads(out.call_args[0][0])
+        self.assertEqual([r["name"] for r in result["chain"]], ["neon", "opus", "astra"])
+        self.assertEqual((result["current"], result["choice"]), ("opus", "opus"))
+        self.assertIsNone(result["chain"][2]["remainingPercent"])
+
+    def test_parked_and_circuit_breaker(self):
+        d = self.d
+        blocked = lambda t: dict(outcome="blocked", summary="build slot busy", commit=None, recordedAt=t)
+        (d / "watch.tsv").write_text("p\tparked\nq\tloop\nr\tdone\n")
+        for name, handoffs in (("p", [dict(outcome="completed", commit="abc1234"), blocked("1")]),
+                               ("q", [blocked("1"), blocked("2")]),
+                               ("r", [blocked("1"), dict(outcome="completed", commit="abc1234")])):
+            (self.root / f"state/{name}.json").write_text(json.dumps(dict(status="turn_limit", updatedAt=1, handoffs=handoffs)))
+        ready = s.events(d)
+        text = {k.split()[0]: v for k, v in ready.items()}
+        self.assertIn("PARKED (blocked)", text["p"])
+        self.assertNotIn("CIRCUIT BREAKER", text["p"])
+        self.assertIn("CIRCUIT BREAKER: 2 blocked handoffs", text["q"])
+        self.assertNotRegex(text["r"], "PARKED|CIRCUIT")
+        self.assertTrue(s.deliver(d, ready, []))
+        self.assertIn("CIRCUIT BREAKER", self.calls()[-1][1])
+        (self.root / "state/q.json").write_text(json.dumps(dict(status="turn_limit", updatedAt=2, handoffs=[blocked("1"), blocked("2")])))
+        self.assertTrue(s.deliver(d, s.events(d), []))
+        self.assertEqual(len(list((d / "attn").glob("*-breaker"))), 1)
+
+    def test_broken_config_keeps_the_batch(self):
+        (self.d / "config.json").write_text("{")
+        self.cli("send", "a", "keep")
+        with self.assertRaises(s.ConfigError):
+            s.deliver(self.d, {}, list((self.d / "inbox").glob("*.msg")))
+        self.assertEqual(len(list((self.d / "inbox").glob("*.msg"))), 1)
 
     def test_attention(self):
         self.assertEqual(s.attention("ATTN: user\nATTN: none\n"), "none")
@@ -147,19 +261,19 @@ class Scheduler(unittest.TestCase):
         self.assertIn("stopped", self.cli("status", "a"))
 
     def test_failed_handoff_preserves_batch_for_incoming_provider(self):
-        self.quota(.04, .11)
+        self.quota(4)
         self.cli("send", "a", "important")
         messages = list((self.d / "inbox").glob("*.msg"))
         invoke = s.invoke
 
-        def fail_outgoing(d, backend, session, prompt):
-            if backend == "neon":
+        def fail_outgoing(d, entry, session, prompt):
+            if entry["name"] == "neon":
                 self.assertNotIn("important", prompt)
                 self.assertTrue(messages[0].exists())
                 return 1, d / "failed.md", "", None
-            return invoke(d, backend, session, prompt)
+            return invoke(d, entry, session, prompt)
 
         with patch.object(s, "invoke", side_effect=fail_outgoing):
             self.assertTrue(s.deliver(self.d, {}, messages))
-        self.assertIn("important", self.calls()[0][-1])
+        self.assertIn("important", self.calls()[0][1])
         self.assertIn("handoff failed", self.cli("watch", "a"))

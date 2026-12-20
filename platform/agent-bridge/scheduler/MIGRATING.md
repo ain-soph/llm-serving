@@ -9,7 +9,7 @@ Only the owning Claude window performs this cutover. Keep the original directory
 | Old path | Destination and purpose |
 | --- | --- |
 | neon.conv, neon.conv.history | Same names for Neon resume and history |
-| backend, astra.thread, HANDOFF-scheduler.md | Same names if present, preserving the active provider |
+| backend, every session file named in the chain (neon.conv, opus.session, astra.thread), config.json, HANDOFF-scheduler.md | Same names if present, preserving the active scheduler and any instance override of the chain |
 | LEDGER.md, watch.tsv, handled.txt | Same names, copied together from the stopped snapshot, including exact timestamps |
 | inbox/*.msg, inbox/done/, turns/ | Preserve pending names, completed messages and turn evidence |
 | attn/, attn-seen.txt | Preserve unread markers and acknowledgements. Old absolute links still point to the backup |

@@ -7,12 +7,25 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
 [全局规则](../platform/agent-bridge/global-CLAUDE.md) 安装到 `~/.claude/CLAUDE.md`，适用于所有 Claude Code 会话。
 
 主窗口（Claude Opus 5.5 high）只与用户交流，把需求和事件转给调度器，再向用户转述结果。
-每个 Claude 主窗口（聊天会话）各自运行独立的 Gemini 4 Neon high 调度器实例，分别使用自己的 agy 对话、规则文件、状态台账、监视列表和收件箱。
-不同窗口不共享调度器或子任务。调度器不得派发、继续或跟踪其他窗口的任务。Astra high 按实例独立接手，只使用本窗口的交接摘要。
-派发前由原生协调者查看 `team_status.scheduler`。Antigravity（agy）5 小时额度剩余 ≤ 5% 或周额度剩余 ≤ 2% 时，Neon 停止新派发，
-用 `save_team_handoff` 保存未完成任务、协作 ID、运行中的进程、标记文件路径和下一步。GPT 6.3 Astra high 从摘要接手调度，
-使用 `agents:["codex"]`、`reasoningEffort:{codex:"high"}`。两位调度器都只派发、跟进、汇总，不写代码、不做研究。
-两个窗口都高于各自门槛后由 Neon 恢复调度。路由为 `null` 时先核实额度。其他提供方仍按任一窗口剩余 ≤ 3% 交接。
+每个 Claude 主窗口（聊天会话）各自运行独立的调度器实例，分别使用自己的会话、规则文件、状态台账、监视列表和收件箱。
+不同窗口不共享调度器或子任务。调度器不得派发、继续或跟踪其他窗口的任务。换调度器按实例独立进行，只使用本窗口的交接摘要。
+
+**调度器有序清单（用户 2026-12-20）**：每轮选额度高于自身预留线的第一项。
+
+| 顺序 | 调度器 | 跳过条件 | 预留原因 |
+|---|---|---|---|
+| 1 | Gemini 4 Neon high（agy） | agy 任一额度窗口（5 小时或每周）剩余 ≤ 20% | 留给重要的多方商讨 |
+| 2 | Claude Opus 5.5 high（原生 Claude Code 协调会话，`claude-opus-5-5`、effort high） | Claude 任一额度窗口剩余 ≤ 10% | 留给用户的对话窗口 |
+| 3 | GPT 6.3 Astra high（codex） | Codex 任一额度窗口剩余 ≤ 5% | 目前是最后一项、不会触发；以后再往后加项时照此交接 |
+
+- 往清单前面回切要高出预留线 5 个点（防抖）。额度未知按高于预留线处理，并记日志。全部到线时由最后一项继续调度，并提醒用户。
+- 换人时，原调度器停止新派发，用 `save_team_handoff`（sched 实例写 `HANDOFF-scheduler.md`）保存未完成任务、协作 ID、运行中的进程、
+  标记文件路径和下一步；新调度器开新会话从摘要接手。额度恢复后自动回到更靠前的一项。
+- 清单、预留线、防抖和每项的启动命令都是配置：`~/llm-serving/platform/agent-bridge/scheduler/config.json`（所有项同一格式），
+  sched 每轮重读、llm-collab `team_status.scheduler` 每次调用重读，改配置不用改代码、不用重启。查看或设置：
+  `sched backend <实例> [--order neon,opus,astra] [--reserve opus=10] [--hysteresis 5] [--reset]`（只改本实例）；
+  当前判断：`sched quota [<实例>] [--current NAME] --json`。原生协调者调 `team_status`（可带 `currentScheduler`）。
+- 调度器只派发、跟进、汇总，不写代码、不做研究。委派回合的额度门槛不变：agy 5 小时 ≤ 5% 或每周 ≤ 2%，其他提供方任一窗口 ≤ 3%。
 只有调度器派发任务，委派回合不得递归调用 llm-collab。
 
 | 谁 | 做什么 | 怎么派（llm-collab `start_collaboration`） |
@@ -38,6 +51,17 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
   阶段边界写 checkpoint，上下文约 200k token 时换新 agent 读 checkpoint 接着做（委派回合到约 200k 自己写 checkpoint、以 HANDOFF 结束，不靠自动压缩；见 [bridge README](../platform/agent-bridge/README.md)“省额度规则”）；交接 checkpoint 列出所有还在运行的进程/任务
   （pid、命令、标记文件、gpu-lock 名字），新 agent 接手这些等待，旧 agent 不再拥有任何东西，编排者确认后停掉它。
   同一条等待规则也在生产 `AGENTS.md` 规则 1 和 [gpu-lock.md](gpu-lock.md)（含脱离启动模板）。
+- **等待分级与停放**（用户 2026-12-20，起因：bridge-c0f66ec4 用约 10 秒等编译槽、超时即以 blocked 交接，被立即续接 4 次，
+  耗约 2.09M token、零测试）：
+  - 编译槽、编译锁、磁盘等待队列以及预计 15–30 分钟以内的等待：在同一回合里、在工具自己的队列里等完（cargo_run 用默认
+    `--wait-seconds` 或更长，绝不用很短的超时）。这类等待不算 blocked，不交接。
+  - 只有长等待或无上限的等待才停放（HANDOFF `outcome: "blocked"`，写明阻塞项和唤醒信号）：超过 30 分钟的对局批次或训练、
+    等外部的人或 PR、等用户决定、缺资源且无预计时间。
+  - 停放的任务只在真实唤醒信号（标记文件、进程退出、事件）出现后继续：调度器和 sched 都不得无信号地 `continue_collaboration`，
+    更不得在资源类 blocked 交接后立即续接。llm-collab 强制：续接须带 `wakeReason`，交接后 10 分钟内拒绝；Bridge 一出现
+    blocked 交接就结束本次运行，不再自动接下一回合。
+  - 熔断：连续两次 blocked 交接且无提交（无进展）即停止自动续接，只向用户或主窗口升级一次（sched 发一次 `breaker` 提醒）；
+    阻塞解除后续接须同时带 `wakeReason` 和 `resetBreaker: true`。
 - [llm-collab.env](../platform/agent-bridge/llm-collab.env) 仅控制委派回合，默认 Astra medium、Opus medium、Neon high。主窗口仍为 Opus high。
   单次任务通过 `models` 和 `reasoningEffort` 覆盖，续接时沿用。详见 [bridge README](../platform/agent-bridge/README.md)。
 - 不用 Fable（用户 2026-12-19）：`platform/agent-bridge/llm-collab.json` 不再有 `"claudeFable": "standing"`（2026-12-13 至 12-19
@@ -100,6 +124,7 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
 | （新增，2026-12-13）Fable 与 agy/Astra 平等（L3 三方，Opus 不投票）：长期授权（`llm-collab.json` 的 `claudeFable`）自动带 `allowClaudeFable`；Fable 回合按 Fable 周窗口过 3% 闸门；投票时 Claude 席位（Fable，或额度用完时临时顶上的 Opus）只算一票，原生 chair 回执不算票；本地 worker 不受 Permissions/GPU/等待行约束（策略里单列一行），经 llm-collab 只用常驻模型 | llm-collab `src/server.mjs`、`src/team.mjs`、`src/provider.mjs`、`bin/llm-collab.mjs`；fork `src/provider-quota.mjs`（`modelWindows.fable`） |
 | （2026-12-19）L3 的 Claude 席位改为 Opus、不再用 Fable：Roles 策略文字和 L3 圆桌指引改写（Opus 席位出方案、互审、投票；主窗口只编排不投票）；`llm-collab.json` 去掉 `claudeFable`（`allowClaudeFable` 功能保留） | llm-collab `src/server.mjs`、`src/team.mjs`（`95b59d3`）；`llm-collab.json` |
 | （2026-12-19）Neon 调度、Astra 主力、Opus 简单任务、Sonnet 杂活，停用 local | llm-collab `16d66de`。回滚时在独立工作树恢复 llm-serving `83fa3a5` 的规则、env 和 pins（llm-collab `95b59d3`），重新安装、检查并重连 |
+| （2026-12-20）调度器改为有序清单 Neon 20% → Opus 10% → Astra 5%（起因：Astra 调度器单轮重读约 5.9M token，耗 OpenAI 额度）；清单、预留线和每项启动命令是数据（`scheduler/config.json`），sched 每轮、`team_status` 每次调用重读；`llm-collab --quota` / `sched quota --json` 输出同一判断；停放规则：续接须 `wakeReason`、10 分钟内拒绝、连续两次 blocked 无提交熔断（llm-collab `768f251` `src/park.mjs`），Bridge 遇 blocked 交接即结束运行（local-agent-bridge `255ab0d`），sched 标注 PARKED / CIRCUIT BREAKER 并发一次 `breaker` 提醒 | llm-collab `5a689e6`（`src/team.mjs` `schedulerChoice`、`src/quota-cli.mjs`、`bin/llm-collab.mjs` 的 `scheduler` 键和 `--quota`）；llm-serving `platform/agent-bridge/scheduler/`、`llm-collab.json`、`mcp`（转发参数）。回滚：在独立工作树恢复 llm-serving `a542cfc` 的这些文件和 pins（llm-collab `162ab30`），重新安装、检查、重连，并 `sched stop/start` 各实例 |
 | `BRIDGE_LLM_COLLAB_CODEX`：Gatekeeper 卡住时改用 daemon 的 Codex 副本 | `codex-select`（`llm-collab.json` 的 `providers.codex`），每次启动时自动检测 |
 | provider 写死 `/opt/homebrew/bin/{claude,agy,codex}`；`PATH` 写死 | 启动器设固定 `PATH`（Homebrew、`~/.local/bin`、系统目录），provider 按名字查找 |
 | 私有 Node（`runtime/node`） | 启动器优先用它，否则用安装时的 node 或 Homebrew `node`（`Brewfile`） |
@@ -138,6 +163,10 @@ Mac mini（arm64，16 GB）上有一套独立的 llm-collab，三个 CLI 都在 
 - 首次安装前，客户端配置备份在 Mac mini 的 `~/.backup-llm-collab-20261130/`（`.claude.json`、`.claude/settings.json`、
   `.codex/config.toml`、`.gemini/config/`），安装器的备份也放在那里（`--backup-dir`）。回滚：`claude mcp remove llm-collab -s user`、
   `codex mcp remove llm-collab`、`agy mcp remove llm-collab`，再删掉 CLAUDE.md 里的受管块和本机说明。
+
+## Rust 编译（用户 2026-12-20）
+
+所有 Rust 编译（build/test/check/clippy，任何仓库、任何 target 包括 wasm32）一律经 `~/workspace/vera-tools/cargo_run`（vera20k）或 `cargo_run --slot-only --`（其他仓库）；不得直接调用 cargo/rustc 编译，不得设 VERA20K_BUILD_SLOTS=1 或很短的 --wait-seconds；优先级按 README 分级（1 上游 PR 验证、2 用户在等/关键路径、3 常规、4 测量批次、5 诊断）。
 
 ## 每个 Claude 主窗口独占一个调度器
 

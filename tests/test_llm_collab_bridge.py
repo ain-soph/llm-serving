@@ -255,12 +255,38 @@ class TemplateTests(unittest.TestCase):
         rules = (bridge_mod.TEMPLATES / "global-CLAUDE.md").read_text()
         for policy in (rules, (ROOT / "docs/multi-agent.md").read_text(), (bridge_mod.TEMPLATES / "README.md").read_text()):
             self.assertNotIn("所有项目的默认调度器", policy)
-            for phrase in ("每个 Claude 主窗口（聊天会话）各自运行独立的 Gemini 4 Neon high 调度器实例",
-                           "自己的 agy 对话、规则文件、状态台账、监视列表和收件箱", "不同窗口不共享调度器或子任务",
-                           "不得派发、继续或跟踪其他窗口的任务", "Astra high 按实例独立接手，只使用本窗口的交接摘要",
-                           "team_status.scheduler", "5 小时额度剩余 ≤ 5% 或周额度剩余 ≤ 2%", "停止新派发",
-                           "save_team_handoff", "GPT 6.3 Astra high", 'agents:["codex"]', 'reasoningEffort:{codex:"high"}',
-                           "不写代码、不做研究", "两个窗口都高于各自门槛", "其他提供方仍按任一窗口剩余 ≤ 3%"):
+            for phrase in ("每个 Claude 主窗口（聊天会话）各自运行独立的调度器实例",
+                           "自己的会话、规则文件、状态台账、监视列表和收件箱", "不同窗口不共享调度器或子任务",
+                           "不得派发、继续或跟踪其他窗口的任务", "换调度器按实例独立进行，只使用本窗口的交接摘要",
+                           # User 2026-12-20: ordered scheduler chain with per-entry reserves.
+                           "调度器有序清单", "每轮选额度高于自身预留线的第一项",
+                           "| 1 | Gemini 4 Neon high（agy） | agy 任一额度窗口（5 小时或每周）剩余 ≤ 20% | 留给重要的多方商讨 |",
+                           "| 2 | Claude Opus 5.5 high（原生 Claude Code 协调会话，`claude-opus-5-5`、effort high） | Claude 任一额度窗口剩余 ≤ 10% | 留给用户的对话窗口 |",
+                           "| 3 | GPT 6.3 Astra high（codex） | Codex 任一额度窗口剩余 ≤ 5% |",
+                           "高出预留线 5 个点", "全部到线时由最后一项继续调度", "team_status.scheduler", "停止新派发",
+                           "save_team_handoff", "scheduler/config.json", "sched backend", "sched quota",
+                           "不写代码、不做研究", "其他提供方任一窗口 ≤ 3%"):
+                self.assertIn(phrase, policy)
+            self.assertNotIn("Astra high 按实例独立接手", policy)
+        self.assertEqual(config.get("scheduler"), "./scheduler/config.json")
+        chain = json.loads((bridge_mod.TEMPLATES / "scheduler/config.json").read_text())
+        self.assertEqual([(e["name"], e["reserve"], e["quota"]["provider"]) for e in chain["schedulers"]],
+                         [("neon", 20, "antigravity"), ("opus", 10, "claude"), ("astra", 5, "codex")])
+        self.assertEqual(chain["hysteresis"], 5)
+        self.assertEqual(chain["schedulers"][1]["route"],
+                         {"agents": ["claude"], "models": {"claude": "claude-opus-5-5"}, "reasoningEffort": {"claude": "high"}})
+        # One shape for every entry: the same keys, nothing special-cased by name.
+        shape = {"name", "label", "reserve", "reserve_reason", "quota", "route", "command", "resume", "output",
+                 "fields", "cached", "rotate", "session_file"}
+        for entry in chain["schedulers"]:
+            self.assertLessEqual(shape, set(entry), entry["name"])
+        rust = ("所有 Rust 编译（build/test/check/clippy，任何仓库、任何 target 包括 wasm32）一律经 `~/workspace/vera-tools/cargo_run`（vera20k）"
+                "或 `cargo_run --slot-only --`（其他仓库）；不得直接调用 cargo/rustc 编译，不得设 VERA20K_BUILD_SLOTS=1 或很短的 --wait-seconds；"
+                "优先级按 README 分级（1 上游 PR 验证、2 用户在等/关键路径、3 常规、4 测量批次、5 诊断）。")
+        for policy in (rules, (ROOT / "docs/multi-agent.md").read_text()):
+            self.assertIn("## Rust 编译（用户 2026-12-20）\n\n" + rust, policy)
+            for phrase in ("等待分级与停放", "这类等待不算 blocked，不交接", "只有长等待或无上限的等待才停放",
+                           "`wakeReason`", "熔断：连续两次 blocked 交接且无提交", "`resetBreaker: true`"):
                 self.assertIn(phrase, policy)
         self.assertNotIn("顾问和审阅", rules)
         self.assertNotIn("Codex Sol", rules)

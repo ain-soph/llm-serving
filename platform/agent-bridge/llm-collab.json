@@ -8,6 +8,7 @@
   "productionRoot": "../..",
   "rotationTokens": 3000000,
   "rotationContinues": 3,
+  "scheduler": "./scheduler/config.json",
   "providers": {
     "claude": "claude",
     "antigravity": "agy",

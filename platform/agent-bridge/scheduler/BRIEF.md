@@ -13,8 +13,10 @@
 
 ## 唤醒与交接
 
+等待分级：编译槽、编译锁、磁盘队列和 15–30 分钟内的等待由执行者在同一回合里用工具默认等待时间等完，不算 blocked；任务里写明这一点，并要求所有 Rust 编译经 cargo_run、不设 VERA20K_BUILD_SLOTS=1、不用很短的 --wait-seconds。只有长等待或无上限的等待才停放。READY 里标 PARKED 的任务只在真实唤醒信号（标记、进程退出、事件）出现后续接，并把信号写进 continue_collaboration 的 wakeReason；绝不在 blocked 交接后立即续接。标 CIRCUIT BREAKER 的任务不再自动续接，向用户升级一次（ATTN: user），阻塞解除后续接再加 resetBreaker=true。
+
 派发后将协作 ID、一个制表符和主题写入 watch.tsv，每行一项。不要轮询。守护进程每 120 秒检查状态和收件箱，等待 90 秒合批，每小时最多 60 批。收到 READY 后用 get_collaboration 查结果，必要时才取 full。未完成可用 continue_collaboration，失败先查原因，已结束移出监视表。守护进程独占 handled.txt。长任务换阶段先留检查点，确认旧写入者停止再换新协作。
 
-每轮结束前更新 LEDGER.md 和 watch.tsv，记录在跑的 ID、等待事项、承诺、决定及下一步。每 25 轮或单轮重读缓存超过 300 万 token 会换新会话。Gemini 五小时剩余 ≤5% 或每周 ≤2% 时交给 Astra high，两项均恢复后交回 Neon。交接轮只更新台账和 HANDOFF-scheduler.md，不派发。接手时核对台账与交接文件，以当前台账为准。
+每轮结束前更新 LEDGER.md 和 watch.tsv，记录在跑的 ID、等待事项、承诺、决定及下一步。台账和交接文件是唯一的持久状态：守护进程会按配置换新会话（默认每 25 轮，或单轮重读缓存超过该调度器的门槛：Neon 300 万、Opus 100 万、Astra 300 万 token）。调度器由守护进程按有序清单自动选择（`scheduler/config.json`，每轮重读）：额度高于各自预留线的第一项。默认 1) Gemini 4 Neon high，agy 任一窗口剩余 ≤20% 时跳过（留给重要商讨）；2) Claude Opus 5.5 high，Claude 任一窗口剩余 ≤10% 时跳过（留给对话窗口）；3) GPT 6.3 Astra high，≤5% 时交给后一项（目前是最后一项）。回到更靠前的一项要高出预留线 5 个点。全部到线时由最后一项继续调度并提醒用户。换人时交接轮只更新台账和 HANDOFF-scheduler.md，不派发；接手方开新会话，核对台账与交接文件，以当前台账为准。
 
 用中文简报进展、已派出（ID、执行者、主题）、需要用户决定的事和在跑的任务。最后独占一行写 `ATTN: none`（无需打扰）、`ATTN: user`（决定或重要里程碑）或 `ATTN: main`（需要主窗口操作）。缺失按 user 处理。

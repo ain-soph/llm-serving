@@ -35,4 +35,5 @@ set +a
 
 # Keep the broker independent of the MCP client's working directory.
 cd "$bridge_dir"
-exec "$node" "$bridge_dir/release/bin/llm-collab.mjs" --config "$bridge_dir/llm-collab.json"
+# Extra arguments pass through (e.g. --quota, used by scheduler/sched quota).
+exec "$node" "$bridge_dir/release/bin/llm-collab.mjs" --config "$bridge_dir/llm-collab.json" "$@"

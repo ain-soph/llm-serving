@@ -40,12 +40,25 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 ### 单个任务的推理等级 `reasoningEffort`（2026-12-04 起）
 
 2026-12-19 起主窗口 Opus high 只与用户交流。Astra medium 执行大多数任务，Opus medium 做简单任务，Sonnet medium 按清单打杂。委派回合不得再调用 llm-collab。完整参数见[分工表](../../docs/multi-agent.md)。
-每个 Claude 主窗口（聊天会话）各自运行独立的 Gemini 4 Neon high 调度器实例，分别使用自己的 agy 对话、规则文件、状态台账、监视列表和收件箱。
-不同窗口不共享调度器或子任务。调度器不得派发、继续或跟踪其他窗口的任务。Astra high 按实例独立接手，只使用本窗口的交接摘要。
-派发前由原生协调者查看 `team_status.scheduler`。Antigravity（agy）5 小时额度剩余 ≤ 5% 或周额度剩余 ≤ 2% 时，Neon 停止新派发，
-用 `save_team_handoff` 保存未完成任务、协作 ID、运行中的进程、标记文件路径和下一步。GPT 6.3 Astra high 从摘要接手调度，
-使用 `agents:["codex"]`、`reasoningEffort:{codex:"high"}`。两位调度器都只派发、跟进、汇总，不写代码、不做研究。
-两个窗口都高于各自门槛后由 Neon 恢复调度。路由为 `null` 时先核实额度。其他提供方仍按任一窗口剩余 ≤ 3% 交接。
+每个 Claude 主窗口（聊天会话）各自运行独立的调度器实例，分别使用自己的会话、规则文件、状态台账、监视列表和收件箱。
+不同窗口不共享调度器或子任务。调度器不得派发、继续或跟踪其他窗口的任务。换调度器按实例独立进行，只使用本窗口的交接摘要。
+
+**调度器有序清单（用户 2026-12-20）**：每轮选额度高于自身预留线的第一项。
+
+| 顺序 | 调度器 | 跳过条件 | 预留原因 |
+|---|---|---|---|
+| 1 | Gemini 4 Neon high（agy） | agy 任一额度窗口（5 小时或每周）剩余 ≤ 20% | 留给重要的多方商讨 |
+| 2 | Claude Opus 5.5 high（原生 Claude Code 协调会话，`claude-opus-5-5`、effort high） | Claude 任一额度窗口剩余 ≤ 10% | 留给用户的对话窗口 |
+| 3 | GPT 6.3 Astra high（codex） | Codex 任一额度窗口剩余 ≤ 5% | 目前是最后一项、不会触发；以后再往后加项时照此交接 |
+
+- 往清单前面回切要高出预留线 5 个点（防抖）。额度未知按高于预留线处理，并记日志。全部到线时由最后一项继续调度，并提醒用户。
+- 换人时，原调度器停止新派发，用 `save_team_handoff`（sched 实例写 `HANDOFF-scheduler.md`）保存未完成任务、协作 ID、运行中的进程、
+  标记文件路径和下一步；新调度器开新会话从摘要接手。额度恢复后自动回到更靠前的一项。
+- 清单、预留线、防抖和每项的启动命令都是配置：`~/llm-serving/platform/agent-bridge/scheduler/config.json`（所有项同一格式），
+  sched 每轮重读、llm-collab `team_status.scheduler` 每次调用重读，改配置不用改代码、不用重启。查看或设置：
+  `sched backend <实例> [--order neon,opus,astra] [--reserve opus=10] [--hysteresis 5] [--reset]`（只改本实例）；
+  当前判断：`sched quota [<实例>] [--current NAME] --json`。原生协调者调 `team_status`（可带 `currentScheduler`）。
+- 调度器只派发、跟进、汇总，不写代码、不做研究。委派回合的额度门槛不变：agy 5 小时 ≤ 5% 或每周 ≤ 2%，其他提供方任一窗口 ≤ 3%。
 复杂功能用以下只读圆桌参数，三方独立提案、互审、投票，由调度器用 `record_decision` 记录。
 
 ```json
@@ -76,8 +89,7 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 
 - 上下文：交接线 300k → 200k。委派回合自己的上下文到约 200k token 时写 checkpoint（状态、数字、commit、运行中的进程/标记、下一步），
   以 HANDOFF 结束本回合，不靠自动压缩；调度器从 checkpoint 开**新协作**接着做。
-- 资源受阻即停放：卡在资源上（磁盘门槛、编译名额、远端机器、额度、等他方回复）时写 checkpoint，以 HANDOFF `outcome: "blocked"` 结束并写明阻塞项；
-  调度器记为 parked，阻塞解除前不派替代杂活（离线复审、重审、改文档）；同一请求只向用户/主窗口提一次，状态变了才再提。
+- 资源受阻即停放（2026-12-20 改写，llm-collab `768f251`、local-agent-bridge `255ab0d`）：编译槽、编译锁、磁盘队列和 15–30 分钟内的等待在同一回合里用工具默认等待时间等完（绝不用很短的 `--wait-seconds`、不设 `VERA20K_BUILD_SLOTS=1`），不算 blocked；只有长等待或无上限的等待才以 HANDOFF `outcome: "blocked"` 结束，写明阻塞项和唤醒信号。Bridge 遇 blocked 交接即结束本次运行（`turn_limit`），不再自动接下一回合。对最新交接为 blocked 的协作，`continue_collaboration` 须带 `wakeReason`（标记、进程退出、事件），交接后 `BRIDGE_PARK_MIN_MINUTES`（默认 10）分钟内拒绝；连续两次 blocked 且无提交即熔断，须先升级一次，续接再加 `resetBreaker: true`。`get_collaboration` 对停放的协作给 `parkAdvice` 和 WARNING 行。调度器记为 parked，阻塞解除前不派替代杂活（离线复审、重审、改文档）；同一请求只向用户/主窗口提一次，状态变了才再提。sched 在 READY 里标 PARKED / CIRCUIT BREAKER，熔断时发一次 `breaker` 提醒。
 - 审查预算：默认每个改动一轮审查；不阻塞的意见进 nits 清单，改动照常推进；不因不改变产品行为的边界情况撤回再批准。用户或项目规则可覆盖。
 - 轮换警告：`get_collaboration`、`continue_collaboration` 在协作累计 token（Bridge `usage.<provider>.tokens` 之和，agy 记 0）≥ `rotationTokens`
   或续接次数（`runSequence − 1`，续接结果里含刚开始的这次）≥ `rotationContinues` 时，结果里多一个 `rotationAdvice`，文本第一行是
