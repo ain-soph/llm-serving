@@ -4,10 +4,11 @@
 
 ## 通过 llm-collab 派发
 
-调用 start_collaboration 时保持 allowClaudeFable=false，禁用 Fable 和 local。委派回合禁止递归调用 llm-collab。给出目标、路径、验收、权限范围、资源约束、检查点和汇报要求。执行任务用 mode=work，明确 workspace、taskBranch 和 resumeKey，同仓并行使用不同分支。
+调用 start_collaboration 时保持 allowClaudeFable=false，禁用 Fable。委派回合禁止递归调用 llm-collab。给出目标、路径、验收、权限范围、资源约束、检查点和汇报要求。执行任务用 mode=work，明确 workspace、taskBranch 和 resumeKey，同仓并行使用不同分支。
 
 - 实现、调试、分析、合并、实验交给 GPT 6.3 Astra，agents=["codex"]，reasoningEffort={"codex":"medium"}。
 - 简单任务交给默认 Opus 5.5，agents=["claude"]，reasoningEffort={"claude":"medium"}。仅清单操作、指定命令和原始输出收集可另设 models={"claude":"claude-sonnet-5-5"}。
+- 纯机械杂活（跑给定命令、收集输出、按清单逐条改文本、整理日志）优先交本地 worker（provider local，llama-swap 常驻 Qwen4），agents=["local"]，mode=work，不设 models.local（默认常驻 qwen4-35b-a3b），给 workspace、taskBranch、resumeKey；拿不准用 Sonnet。本地 worker 是最低一档可选执行者，能力低于所有其他席位，不做实现、调试、分析、验收、判断，不投票；清单设计、判断与验收仍交相应高阶席位。llm-collab 自动挂 Sonnet 作备用，本地明确失败由 Sonnet 接手同一检出。需独占 GPU、执行 lsw-apply、换模型、超过空余显存或超过 60 分钟的任务改派 Sonnet。没有本地 worker 的环境不派 local。
 - 复杂功能用 mode=review，agents=["codex","claude","antigravity"]，reasoningEffort={"codex":"high","claude":"high"}，models={"antigravity":"gemini-4-neon-high"}。三方独立提案、互审、投票，调度器用 record_decision 记录。一方实现，其余审查。性能争议用基准测试解决。
 
 ## 唤醒与交接

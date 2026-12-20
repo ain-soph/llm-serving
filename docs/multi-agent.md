@@ -20,12 +20,17 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
 | GPT 6.3 Astra medium | 大多数实际任务：实现、调试、分析、合并、跑实验 | `agents:["codex"]`、`mode:"work"`、`reasoningEffort:{codex:"medium"}`。需要改仓库的任务给 `taskBranch`、`resumeKey`、`workspace` |
 | Claude Opus 5.5 medium | 简单任务 | `agents:["claude"]`、`reasoningEffort:{claude:"medium"}`，不设 `models.claude` |
 | Claude Sonnet 5.5 medium | 非常简单的杂活：按清单机械修改、跑给定的命令、收集输出 | `agents:["claude"]`、`models:{claude:"claude-sonnet-5-5"}`、`reasoningEffort:{claude:"medium"}` |
+| 本地 worker（provider `local`，llama-swap 常驻 Qwen4） | 最低一档、可选，能力低于所有其他席位。只接纯机械杂活：跑给定的命令、收集输出、按清单逐条改文本、整理日志；不做实现、调试、分析、验收、判断，不投票 | `agents:["local"]`、`mode:"work"`，不设 `models.local`（默认常驻 `qwen4-35b-a3b`），给 `taskBranch`、`resumeKey`、`workspace`；用 GPU 时在任务里写 `GPU: <N> MB, <M> min` |
 | 复杂功能商讨 | Astra high + Opus high + Neon high 三方：各自出方案、互审、投票，用 `record_decision` 记录 | `agents:["codex","claude","antigravity"]`、`mode:"review"`、`reasoningEffort:{codex:"high",claude:"high"}`、`models:{antigravity:"gemini-4-neon-high"}` |
 
-- 禁用本地 worker（provider `local`，也不直接调用）。不用 Fable，`allowClaudeFable` 一律为 `false`。
+- 本地 worker（provider `local`）是最低一档可选执行者，只做上表的纯机械杂活；清单设计、判断与验收仍交相应高阶席位。纯机械杂活优先 local，拿不准用 Sonnet。
+  work 模式下 llm-collab 自动挂 Claude Sonnet 作备用，本地明确失败（GPU 忙、超时、不可用等）由 Sonnet 接手同一检出。
+  GPU 闸门：需独占 GPU、执行 `lsw-apply`、换模型、超过空余显存或超过 60 分钟的任务均改派 Sonnet。
+  没有本地 worker 的环境（如 Mac mini）禁用本地 worker，杂活交 Sonnet。
+- 不用 Fable，`allowClaudeFable` 一律为 `false`。
 - 复杂功能由三个独立席位商讨，主窗口和调度器身份不投票。复杂实现由一方写，其他参与方审。性能分歧用 benchmark 决定。
 - `review` 只读，不跑命令、不写文件。执行用 `work`，工作区须有 `origin` 远端供写入者检出。每个任务一个写入者，同仓并行任务使用不同的 `taskBranch`。
-- 测试清单由 Astra 或商讨参与方设计，列明命令、参数、输出路径和验收标准。Sonnet 只执行清单、收集原始结果，不选测、跳测、改阈值或下结论，由 Astra 验收分析。
+- 测试清单由 Astra 或商讨参与方设计，列明命令、参数、输出路径和验收标准。Sonnet 和本地 worker 只执行清单、收集原始结果，不选测、跳测、改阈值或下结论，由 Astra 验收分析。
 - 长任务和 gpu-lock 排队用一条后台命令等退出通知，不短间隔轮询（兜底 ≥30 分钟）；
   可能跨交接的长任务（训练、长评测）脱离启动（`nohup` + setsid，顶层拿锁循环和 release trap，结束写标记文件），agent 只用
   一条小 watcher 等标记，`run_in_background` 直接跑任务只限同一 agent 一定等完的短任务（2026-12-01）；
