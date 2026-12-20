@@ -9,6 +9,8 @@ one must clear reserve + hysteresis. If no entry qualifies, the last one runs an
 Nothing here refers to a backend by name."""
 import argparse
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import math
 import os
@@ -121,6 +123,23 @@ def park_note(handoffs):
             "is real; then pass that signal as wakeReason. Never continue right after a blocked handoff.\n"), False
 
 
+_par_audit = []
+
+
+def par_audit(data):
+    """'PAR-AUDIT: <verdict>' for a READY collaboration (bin/par-audit, user 2026-12-20); never raises."""
+    try:
+        if not _par_audit:
+            path = str(HERE.parent / "bin/par-audit")
+            loader = importlib.machinery.SourceFileLoader("par_audit", path)
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader("par_audit", loader))
+            loader.exec_module(module)
+            _par_audit.append(module)
+        return _par_audit[0].ready_suffix(data)
+    except Exception as exc:
+        return f"PAR-AUDIT: unavailable ({type(exc).__name__}: {exc})"[:300]
+
+
 def events(d):
     seen = set(read(d / "handled.txt").splitlines())
     ready = {}
@@ -147,7 +166,8 @@ def events(d):
         last = handoffs[-1] or {}
         summary = {k: last.get(k) for k in ("outcome", "summary", "commit", "remaining", "nextAction")}
         note, _ = park_note(handoffs)
-        ready[key] = f"READY {bid} status={status} {topic}\n" + note + json.dumps(summary, ensure_ascii=False)[:1500]
+        ready[key] = (f"READY {bid} status={status} {topic}\n" + note + json.dumps(summary, ensure_ascii=False)[:1500]
+                      + "\n" + par_audit(data))
     return ready
 
 

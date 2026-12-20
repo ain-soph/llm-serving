@@ -4,7 +4,9 @@ CLAUDE.md: the rules live between BEGIN/END markers. A missing file is created; 
 outside the markers (the block is appended when absent, replaced when it differs). Any change to an existing file
 is backed up first; a block written by an older checkout (old BEGIN marker) is replaced, not duplicated. Local
 worker: it lives in this checkout (platform/agent-bridge/local-worker), so in the deployment it is "in place";
-another home gets a symlink to it, and an existing directory or foreign link there is left alone and reported. llm-collab bridge: see
+another home gets a symlink to it, and an existing directory or foreign link there is left alone and reported. Helper commands
+(platform/agent-bridge/bin: par-run, par-audit) are linked into <home>/.local/bin the same way (a foreign file there is
+kept and reported). llm-collab bridge: see
 tools/llm_collab_bridge.py (pinned checkouts, launcher, MCP registration; --no-bridge skips it).
 Never needs sudo; --check and --dry-run write nothing. --home installs into another home directory (tests).
 """
@@ -19,6 +21,8 @@ import llm_collab_bridge
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "platform/agent-bridge/global-CLAUDE.md"
 WORKER = ROOT / "platform/agent-bridge/local-worker"
+BIN = ROOT / "platform/agent-bridge/bin"
+BINS = ("par-run", "par-audit")  # user 2026-12-20: CPU parallel helper and its audit
 BEGIN = "<!-- BEGIN llm-serving agents: managed by tools/install_agents.py, edit platform/agent-bridge/global-CLAUDE.md -->"
 # Markers written by earlier layouts: recognised (and rewritten as BEGIN) so the block is replaced, not appended twice.
 OLD_BEGINS = ("<!-- BEGIN llm-serving agents: managed by tools/install_agents.py, edit agents/claude-code/global-CLAUDE.md -->",)
@@ -75,16 +79,24 @@ def install_claude_md(target, backup_dir, home, check=False):
     return action, saved
 
 
-def link_worker(target, check=False):
-    if not target.is_symlink() and target.exists() and target.resolve() == WORKER.resolve():
+def link_worker(target, check=False, source=WORKER):
+    if not target.is_symlink() and target.exists() and target.resolve() == source.resolve():
         return "in place"
     if target.is_symlink():
-        return "unchanged" if target.resolve() == WORKER.resolve() else "kept (links elsewhere)"
+        if target.resolve() == source.resolve():
+            return "unchanged"
+        # A link into an older checkout of this tool (e.g. a moved repository) is repointed; others are kept.
+        if source != WORKER and not target.exists():
+            if not check:
+                target.unlink()
+                target.symlink_to(source)
+            return "relinked"
+        return "kept (links elsewhere)"
     if target.exists():
-        return "kept (existing directory)"
+        return "kept (existing directory)" if target.is_dir() else "kept (existing file)"
     if not check:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.symlink_to(WORKER)
+        target.symlink_to(source)
     return "linked"
 
 
@@ -95,6 +107,8 @@ def main():
     p.add_argument("--worker-path", type=Path, help="Default: <home>/llm-serving/platform/agent-bridge/local-worker")
     p.add_argument("--backup-dir", type=Path, help="Default: <home>/llm-serving/.backup")
     p.add_argument("--no-worker", action="store_true", help="Skip the local worker link")
+    p.add_argument("--bin-dir", type=Path, help="Where par-run/par-audit are linked (default: <home>/.local/bin)")
+    p.add_argument("--no-bins", action="store_true", help="Skip linking par-run/par-audit")
     p.add_argument("--no-bridge", action="store_true", help="Skip the llm-collab bridge (checkouts, launcher, MCP)")
     p.add_argument("--no-register", action="store_true", help="Skip registering llm-collab in the MCP clients")
     p.add_argument("--source", action="append", default=[], metavar="NAME=URL",
@@ -106,6 +120,7 @@ def main():
     a.claude_md = a.claude_md or home / ".claude/CLAUDE.md"
     a.worker_path = a.worker_path or home / "llm-serving/platform/agent-bridge/local-worker"
     a.backup_dir = a.backup_dir or home / "llm-serving/.backup"
+    a.bin_dir = a.bin_dir or home / ".local/bin"
     report = a.check or a.dry_run
     try:
         action, saved = install_claude_md(a.claude_md, a.backup_dir, home, report)
@@ -122,6 +137,12 @@ def main():
         if state.startswith("kept"):
             print("  Move its runtime state (logs/, claude-config/, codex-home/) into the checkout, remove it, then rerun.")
         pending |= state not in ("unchanged", "in place")
+    if not a.no_bins:
+        for name in BINS:
+            state = link_worker(a.bin_dir / name, report, BIN / name)
+            print(f"{name}: {'would be ' + state if report and state in ('linked', 'relinked') else state} "
+                  f"({a.bin_dir / name} -> {BIN / name})")
+            pending |= state not in ("unchanged", "in place")
     if not a.no_bridge:
         try:
             sources = dict(item.split("=", 1) for item in a.source)

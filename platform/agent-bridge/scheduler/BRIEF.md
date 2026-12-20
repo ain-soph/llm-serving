@@ -21,6 +21,8 @@
 3. 对照用的基线产物（如 main 的 sim-bench、基线帧哈希）编一次后复用，按提交哈希缓存，不每轮重编。
 4. 汇报写明测试总用时、并行度和重跑原因。
 
+CPU 并行（用户多次强调）：派发 work 任务时写明：互不依赖的对局、批次、A/B 对照、双跑和多图验收一次全部提交给 sim_run，测试分组、探针和负载梯度同时跑，编译用满空闲的 cargo_run 名额，可用 `par-run`；只有真实数据依赖才串行并写明原因；汇报写明墙钟时间、任务数、峰值和平均并发度。READY 末行 `PAR-AUDIT:` 是守护进程用 `par-audit` 按 cargo_run/sim_run 日志算出的结论。`SERIAL` 时结果不按原样验收：下次 continue_collaboration（wakeReason 写 "par-audit SERIAL"）要求执行者把剩余的跑法改为并行或并行重跑，或说明数据依赖，并在 LEDGER.md 记下。`NO JOBS` 而汇报里却有对局或编译，说明没走 sim_run/cargo_run，同样要求改正。
+
 派发后将协作 ID、一个制表符和主题写入 watch.tsv，每行一项。不要轮询。守护进程每 120 秒检查状态和收件箱，等待 90 秒合批，每小时最多 60 批。收到 READY 后用 get_collaboration 查结果，必要时才取 full。未完成可用 continue_collaboration，失败先查原因，已结束移出监视表。守护进程独占 handled.txt。长任务换阶段先留检查点，确认旧写入者停止再换新协作。
 
 每轮结束前更新 LEDGER.md 和 watch.tsv，记录在跑的 ID、等待事项、承诺、决定及下一步。台账和交接文件是唯一的持久状态：守护进程会按配置换新会话（默认每 25 轮，或单轮重读缓存超过该调度器的门槛：Neon 300 万、Opus 100 万、Astra 300 万 token）。调度器由守护进程按有序清单自动选择（`scheduler/config.json`，每轮重读）：额度高于各自预留线的第一项。默认 1) Gemini 4 Neon high，agy 任一窗口剩余 ≤20% 时跳过（留给重要商讨）；2) Claude Opus 5.5 high，Claude 任一窗口剩余 ≤10% 时跳过（留给对话窗口）；3) GPT 6.3 Astra high，≤5% 时交给后一项（目前是最后一项）。回到更靠前的一项要高出预留线 5 个点。全部到线时由最后一项继续调度并提醒用户。换人时交接轮只更新台账和 HANDOFF-scheduler.md，不派发；接手方开新会话，核对台账与交接文件，以当前台账为准。

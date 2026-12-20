@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""par-run: run independent shell commands at once and summarise them (user 2026-12-20: 「尽量并行来利用CPU」).
+
+  par-run [options] -f jobs.txt          one shell command per line (blank lines and # comments skipped; - = stdin)
+  par-run [options] 'cmd 1' 'cmd 2' ...  each argument is one shell command
+
+All jobs start together by default (-j = number of jobs): sim_run and cargo_run queue for their own machine-wide
+slots, so submit every independent game, batch, A/B pair, double run, map and test group in ONE par-run call.
+Each job runs as `/bin/sh -c CMD` in its own process group, from the current directory.
+Output directory (-o, default ./par-run-<time>): NNN.cmd, NNN.log (stdout+stderr), NNN.exit, summary.tsv, summary.json.
+Prints one line per finished job and a summary (wall, jobs, sum of job time, peak and average concurrency, failures).
+Exit status 0 when every job exited 0, else 1 (130/143 when interrupted: every job group is stopped).
+--marker FILE writes the exit status to FILE at the end: for batches over ~30 min start par-run detached
+(nohup + setsid) and wait on the marker (park rule).
+"""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+
+def fmt(seconds):
+    seconds = int(round(seconds))
+    return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m{seconds % 60:02d}s" if seconds >= 3600 else \
+        f"{seconds // 60}m{seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+def read_jobs(path):
+    text = sys.stdin.read() if path == "-" else Path(path).read_text()
+    return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], epilog=__doc__.split("\n\n", 1)[1],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("commands", nargs="*", help="shell commands, one per argument")
+    p.add_argument("-f", "--file", help="jobs file, one shell command per line (- = stdin)")
+    p.add_argument("-j", "--jobs", type=int, default=0, help="at most this many at once (default: all)")
+    p.add_argument("-o", "--out", help="output directory (default ./par-run-<time>)")
+    p.add_argument("--shell", default="/bin/sh")
+    p.add_argument("--marker", help="write the exit status here when done")
+    p.add_argument("-q", "--quiet", action="store_true", help="only the summary")
+    a = p.parse_args(argv)
+    jobs = (read_jobs(a.file) if a.file else []) + a.commands
+    if not jobs:
+        p.error("no jobs: give commands or -f FILE")
+    limit = a.jobs if a.jobs > 0 else len(jobs)
+    out = Path(a.out or f"par-run-{datetime.datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}")
+    out.mkdir(parents=True, exist_ok=True)
+    width = max(3, len(str(len(jobs))))
+    names = [f"{i + 1:0{width}d}" for i in range(len(jobs))]
+    for name, cmd in zip(names, jobs):
+        (out / f"{name}.cmd").write_text(cmd + "\n")
+
+    running, results = {}, {}
+    pending = list(range(len(jobs)))
+    peak, t0 = 0, time.time()
+    stop = {"sig": None}
+
+    def on_signal(sig, _frame):
+        stop["sig"] = sig
+        for proc, _, _ in running.values():
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    while pending or running:
+        while pending and len(running) < limit and stop["sig"] is None:
+            i = pending.pop(0)
+            log = open(out / f"{names[i]}.log", "wb")
+            proc = subprocess.Popen([a.shell, "-c", jobs[i]], stdout=log, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            log.close()
+            running[proc.pid] = (proc, i, time.time())
+        peak = max(peak, len(running))
+        if not running:
+            break
+        try:
+            pid, status = os.wait()
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            break
+        if pid not in running:
+            continue
+        proc, i, started = running.pop(pid)
+        code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (
+            -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status))
+        proc.returncode = code
+        ended = time.time()
+        results[i] = (code, started, ended)
+        (out / f"{names[i]}.exit").write_text(f"{code}\n")
+        if not a.quiet:
+            print(f"par-run: [{names[i]}] exit {code} in {fmt(ended - started)}: {jobs[i][:120]}", flush=True)
+
+    wall = time.time() - t0
+    total = sum(e - s for _, s, e in results.values())
+    failed = sorted(i for i, (code, _, _) in results.items() if code != 0)
+    skipped = sorted(set(range(len(jobs))) - set(results))
+    rows = ["job\texit\tstart\tend\tseconds\tcommand"]
+    for i in sorted(results):
+        code, s, e = results[i]
+        rows.append(f"{names[i]}\t{code}\t{datetime.datetime.fromtimestamp(s).isoformat(timespec='seconds')}\t"
+                    f"{datetime.datetime.fromtimestamp(e).isoformat(timespec='seconds')}\t{e - s:.1f}\t{jobs[i]}")
+    (out / "summary.tsv").write_text("\n".join(rows) + "\n")
+    summary = dict(jobs=len(jobs), finished=len(results), failed=[names[i] for i in failed],
+                   not_run=[names[i] for i in skipped], wall_seconds=round(wall, 1), job_seconds=round(total, 1),
+                   peak=peak, avg=round(total / wall, 2) if wall > 0 else 0.0, out=str(out.resolve()))
+    (out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+    line = (f"par-run: {len(jobs)} jobs, wall {fmt(wall)}, job time {fmt(total)}, peak concurrency {peak}, "
+            f"avg {summary['avg']:g}, failures {len(failed)}")
+    if failed:
+        line += " (" + ", ".join(f"#{names[i]} exit {results[i][0]}" for i in failed[:10]) + ")"
+    if skipped:
+        line += f", not run {len(skipped)}"
+    print(line + f"; logs in {out}", flush=True)
+    code = (128 + stop["sig"]) if stop["sig"] else (1 if failed or skipped else 0)
+    if a.marker:
+        Path(a.marker).write_text(f"{code}\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

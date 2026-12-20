@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""par-audit: did a collaboration use the CPU in parallel? (user 2026-12-20: 「尽量并行来利用CPU」)
+
+Reads the machine-wide job logs and keeps the jobs whose cwd lies inside one collaboration's workspace
+(plus run directories named in its handoff artifacts, e.g. ~/workspace/new-ai/runs/ft/x/C/checkpoint.md -> that
+directory) during its lifetime:
+  ext.log       cargo_run, one line per run: "<end local time> pid=N cwd=PATH exit=N <dur>s [prio=P] [queued=Qs] args=..."
+                (only real cargo invocations, i.e. args with a bare "--", count; --trim-cache/--help/... are skipped)
+  sim-jobs.log  sim_run, TSV: start_iso end_iso pid ppid slot exit cwd binary args (may not exist yet)
+For the selected jobs it reports count, summed job time, wall span, busy (union) time, peak and time-weighted
+average concurrency (summed job time / busy time), per kind (sim, build) and overall.
+
+SERIAL: some kind has >= 3 jobs (each >= --min-seconds) that overlapped no other job of the same kind from this
+collaboration while the machine had a free slot for that kind (other logged jobs averaged < slots - 1 over the
+job; a build that waited in cargo_run's queue never counts). Otherwise "PARALLEL ok". No matching job: "NO JOBS".
+
+Usage:
+  par-audit bridge-0b3c5985[-...]          collaboration id or unique prefix (state in platform/agent-bridge/state)
+  par-audit --workspace DIR --since T [--until T]
+  options: --json, --jobs (list them), --ext-log, --sim-log, --state-dir, --sim-slots 28, --build-slots 5,
+           --min-seconds 10, --strict (exit 3 on SERIAL)
+The scheduler daemons import this file (audit_collaboration, verdict_line); keep it stdlib-only and Python 3.9.
+"""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+STATE = HERE.parent / "state"
+TOOLS = Path(os.environ.get("VERA_TOOLS", str(Path.home() / "workspace/vera-tools")))
+EXT_LOG = TOOLS / "ext.log"
+SIM_LOG = TOOLS / "sim-jobs.log"
+SLOTS = {"sim": 28, "build": 5}
+ACTIVE = {"queued", "running", "recovering", "cancelling"}
+EXT_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) pid=(\d+) cwd=(.*?) exit=(-?\d+) (\d+)s"
+                      r"(?: prio=(\S+))?(?: queued=(\d+)s)? args=(.*)$")
+CARGO = re.compile(r"(^|\s)--(\s|$)")
+TOL = 1.0  # ext.log has one-second resolution
+_cache = {}
+
+
+def parse_time(text):
+    """ISO 8601 (Z or offset = absolute, naive = local time) or epoch seconds -> epoch seconds, else None."""
+    if isinstance(text, (int, float)) and not isinstance(text, bool):
+        return float(text)
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00").replace(" ", "T", 1))
+    except ValueError:
+        return None
+    return when.timestamp()
+
+
+def read_ext(path):
+    jobs = []
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        return jobs
+    for line in lines:
+        m = EXT_LINE.match(line)
+        if not m or not CARGO.search(m[8]):
+            continue
+        end = datetime.datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S").timestamp()
+        dur, queued = int(m[5]), int(m[7] or 0)
+        jobs.append(dict(kind="build", start=end - dur, end=end, run_start=end - dur + min(queued, dur),
+                         queued=queued, pid=int(m[2]), cwd=m[3], exit=int(m[4]), what=m[8][:160]))
+    return jobs
+
+
+def read_sim(path):
+    jobs = []
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        return jobs
+    for line in lines:
+        f = line.split("\t")
+        if len(f) < 7:
+            continue
+        start, end = parse_time(f[0]), parse_time(f[1])
+        if start is None or end is None or end < start:
+            continue
+        try:
+            code = int(f[5])
+        except ValueError:
+            code = None
+        jobs.append(dict(kind="sim", start=start, end=end, run_start=start, queued=0, pid=f[2], cwd=f[6], exit=code,
+                         slot=f[4], what=" ".join(x for x in f[7:9] if x)[:160]))
+    return jobs
+
+
+def load_jobs(ext_log=None, sim_log=None):
+    """All logged jobs of both logs (cached per file by mtime and size)."""
+    ext_log, sim_log = ext_log or EXT_LOG, sim_log or SIM_LOG
+    out = []
+    for path, reader in ((Path(ext_log), read_ext), (Path(sim_log), read_sim)):
+        try:
+            st = path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+        hit = _cache.get(str(path))
+        if not hit or hit[0] != stamp:
+            hit = _cache[str(path)] = (stamp, reader(path))
+        out.extend(hit[1])
+    return out
+
+
+def _norm(path):
+    path = os.path.expanduser(str(path)).rstrip("/")
+    return path, os.path.realpath(path) if path else path
+
+
+def _inside(cwd, root):
+    return cwd == root or cwd.startswith(root + "/")
+
+
+def usable_dir(path):
+    """Too broad to attribute jobs to one collaboration: /, home, or anything shallower than a project."""
+    path = os.path.expanduser(str(path or "")).rstrip("/")
+    home = str(Path.home()).rstrip("/")
+    return bool(path) and os.path.isabs(path) and path != home and path.count("/") >= 3
+
+
+def run_dirs(data):
+    """Run directories named in handoff artifacts: absolute (or ~) paths with a "runs" component and two levels
+    below it; a file name maps to its directory."""
+    out = []
+    for handoff in data.get("handoffs") or []:
+        for item in (handoff or {}).get("artifacts") or []:
+            if not isinstance(item, str):
+                continue
+            path = os.path.expanduser(item.strip().split()[0] if item.strip() else "")
+            parts = path.split("/")
+            if not os.path.isabs(path) or "runs" not in parts or len(parts) - parts.index("runs") < 3:
+                continue
+            if "." in parts[-1]:
+                path = os.path.dirname(path)
+            if path not in out:
+                out.append(path)
+    return out
+
+
+def select(jobs, roots, since, until):
+    """Jobs started in [since - 60 s, until] whose cwd is inside a root, minus other writer checkouts below it."""
+    norm = [_norm(r) for r in roots if usable_dir(r)]
+    picked = []
+    for job in jobs:
+        if job["start"] < since - 60 or job["start"] > until:
+            continue
+        cwd = job["cwd"].rstrip("/")
+        for raw, real in norm:
+            root = raw if _inside(cwd, raw) else real if _inside(cwd, real) else None
+            if root is None:
+                continue
+            rest = cwd[len(root):]
+            if "/.bridge/writer-checkouts/" in rest + "/":
+                continue  # a writer checkout below a shared repository belongs to another collaboration
+            picked.append(job)
+            break
+    return sorted(picked, key=lambda j: (j["start"], j["end"]))
+
+
+def _union(intervals):
+    total, cur_s, cur_e = 0.0, None, None
+    for s, e in sorted(intervals):
+        if cur_e is None or s > cur_e:
+            if cur_e is not None:
+                total += cur_e - cur_s
+            cur_s, cur_e = s, e
+        else:
+            cur_e = max(cur_e, e)
+    if cur_e is not None:
+        total += cur_e - cur_s
+    return total
+
+
+def _peak(intervals):
+    events = sorted([(s, 1) for s, e in intervals] + [(e, -1) for s, e in intervals], key=lambda x: (x[0], x[1]))
+    cur = best = 0
+    for _, step in events:
+        cur += step
+        best = max(best, cur)
+    return best
+
+
+def stats(jobs):
+    spans = [(j["start"], j["end"]) for j in jobs]
+    total = sum(e - s for s, e in spans)
+    busy = _union(spans)
+    return dict(jobs=len(jobs), job_seconds=round(total, 1), busy_seconds=round(busy, 1),
+                wall_seconds=round(max(e for _, e in spans) - min(s for s, _ in spans), 1) if spans else 0.0,
+                peak=max(_peak(spans), 1 if spans else 0), avg=round(total / busy, 2) if busy > 0 else (1.0 if jobs else 0.0))
+
+
+def _overlap(a_s, a_e, b_s, b_e):
+    return max(0.0, min(a_e, b_e) - max(a_s, b_s))
+
+
+def serial_jobs(mine, machine, slots, min_seconds):
+    """Jobs of one kind that ran alone (no other own job overlapping by more than TOL) while a slot was free."""
+    out = []
+    for job in mine:
+        length = job["end"] - job["start"]
+        if length < min_seconds or job.get("queued"):
+            continue
+        if any(other is not job and _overlap(job["start"], job["end"], other["start"], other["end"]) > TOL
+               for other in mine):
+            continue
+        busy = sum(_overlap(job["start"], job["end"], o["run_start"], o["end"]) for o in machine if o is not job)
+        if busy / length < slots - 1:
+            out.append(job)
+    return out
+
+
+def audit(jobs_all, roots, since, until, slots=None, min_seconds=10.0, notes=()):
+    slots = dict(SLOTS, **(slots or {}))
+    mine = select(jobs_all, roots, since, until)
+    result = dict(roots=[r for r in roots if usable_dir(r)], since=since, until=until, overall=stats(mine), kinds={},
+                  notes=list(notes))
+    serial_total = []
+    for kind in ("sim", "build"):
+        own = [j for j in mine if j["kind"] == kind]
+        if not own:
+            continue
+        machine = [j for j in jobs_all if j["kind"] == kind and j["end"] > since - 3600 and j["start"] < until + 3600]
+        lone = serial_jobs(own, machine, slots[kind], min_seconds)
+        entry = stats(own)
+        entry.update(serial=len(lone), serial_minutes=round((max(j["end"] for j in lone) - min(j["start"] for j in lone)) / 60, 1)
+                     if lone else 0.0, slots=slots[kind])
+        result["kinds"][kind] = entry
+        if len(lone) >= 3:
+            serial_total.append((kind, lone, entry))
+    if not mine:
+        result["verdict"] = "NO JOBS"
+    elif serial_total:
+        result["verdict"] = "SERIAL"
+        kind, lone, entry = max(serial_total, key=lambda x: len(x[1]))
+        result["serial"] = dict(kind=kind, jobs=len(lone), minutes=entry["serial_minutes"], avg=entry["avg"])
+    else:
+        result["verdict"] = "PARALLEL"
+    result["jobs"] = [dict(j, start_iso=_iso(j["start"]), end_iso=_iso(j["end"])) for j in mine]
+    return result
+
+
+def _iso(t):
+    return datetime.datetime.fromtimestamp(t).strftime("%m-%d %H:%M:%S")
+
+
+def verdict_line(result):
+    o = result["overall"]
+    kinds = ", ".join(f"{k} {v['jobs']} peak {v['peak']} avg {v['avg']:g}" for k, v in result["kinds"].items())
+    tail = "".join(f"; {n}" for n in result.get("notes") or [])
+    if result["verdict"] == "NO JOBS":
+        return "NO JOBS (no cargo_run/sim_run job logged in this workspace during the run" + tail + ")"
+    if result["verdict"] == "SERIAL":
+        s = result["serial"]
+        return (f"SERIAL ({s['jobs']} jobs one at a time over {s['minutes']:g} min, avg concurrency {s['avg']:g}; "
+                f"slots idle) [{s['kind']}; all: {kinds}; busy {o['busy_seconds'] / 60:.1f} min{tail}]")
+    return f"PARALLEL ok ({o['jobs']} jobs, peak {o['peak']}, avg {o['avg']:g}) [{kinds}{tail}]"
+
+
+def find_state(collab, state_dir=STATE):
+    if collab.endswith(".json") and Path(collab).is_file():
+        return Path(collab)
+    collab = os.path.basename(collab)[:-5] if collab.endswith(".json") else collab
+    collab = collab if collab.startswith("bridge-") else "bridge-" + collab
+    for folder in (Path(state_dir), Path(state_dir) / "archive"):
+        exact = folder / (collab + ".json")
+        if exact.exists():
+            return exact
+    hits = sorted(p for folder in (Path(state_dir), Path(state_dir) / "archive") for p in folder.glob(collab + "*.json"))
+    if len(hits) == 1:
+        return hits[0]
+    raise SystemExit(f"par-audit: {collab}: {'no' if not hits else 'ambiguous'} state file in {state_dir}")
+
+
+def collaboration_window(data, now=None):
+    now = time.time() if now is None else now
+    since = parse_time(data.get("createdAt")) or parse_time(data.get("runStartedAt")) or now
+    until = now if data.get("status") in ACTIVE else (parse_time(data.get("updatedAt")) or now)
+    return since, until
+
+
+def collaboration_roots(data):
+    roots = []
+    for path in (data.get("workspace"), (data.get("worktree") or {}).get("path"), *run_dirs(data)):
+        if path and path not in roots:
+            roots.append(path)
+    return roots
+
+
+def audit_collaboration(data, now=None, ext_log=None, sim_log=None, **opts):
+    """The scheduler daemons' entry point: data is the bridge state JSON (dict)."""
+    ext_log, sim_log = ext_log or EXT_LOG, sim_log or SIM_LOG
+    since, until = collaboration_window(data, now)
+    notes = [] if Path(sim_log).exists() else ["sim-jobs.log missing, sims not audited"]
+    return audit(load_jobs(ext_log, sim_log), collaboration_roots(data), since, until, notes=notes, **opts)
+
+
+def ready_suffix(data, **opts):
+    """One line for a READY event, never raising: 'PAR-AUDIT: <verdict>' (+ what to do on SERIAL)."""
+    try:
+        result = audit_collaboration(data, **opts)
+    except Exception as exc:  # the audit must never break event delivery
+        return f"PAR-AUDIT: error ({type(exc).__name__}: {exc})"[:300]
+    line = "PAR-AUDIT: " + verdict_line(result)
+    if result["verdict"] == "SERIAL":
+        line += ("\n  -> not accepted as is: at the next continue_collaboration (wakeReason \"par-audit SERIAL\") tell the "
+                 "worker to rerun or finish the remaining runs in parallel (sim_run all at once / par-run) or state the data "
+                 "dependency; record it in the ledger.")
+    return line
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog=__doc__.split("\n\n", 1)[1])
+    p.add_argument("collaboration", nargs="?", help="bridge id or unique prefix")
+    p.add_argument("--workspace", action="append", default=[], help="directory to attribute jobs to (repeatable)")
+    p.add_argument("--since", help="window start (ISO; naive = local time)")
+    p.add_argument("--until", help="window end (default: now, or the collaboration's last update)")
+    p.add_argument("--state-dir", default=str(STATE))
+    p.add_argument("--ext-log", default=str(EXT_LOG))
+    p.add_argument("--sim-log", default=str(SIM_LOG))
+    p.add_argument("--sim-slots", type=int, default=SLOTS["sim"])
+    p.add_argument("--build-slots", type=int, default=SLOTS["build"])
+    p.add_argument("--min-seconds", type=float, default=10.0, help="shorter jobs never count as serial evidence")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--jobs", action="store_true", help="also list the matched jobs")
+    p.add_argument("--strict", action="store_true", help="exit 3 on SERIAL")
+    a = p.parse_args(argv)
+    opts = dict(slots=dict(sim=a.sim_slots, build=a.build_slots), min_seconds=a.min_seconds)
+    notes = [] if Path(a.sim_log).exists() else ["sim-jobs.log missing, sims not audited"]
+    if a.collaboration:
+        data = json.loads(find_state(a.collaboration, a.state_dir).read_text())
+        since, until = collaboration_window(data)
+        roots = collaboration_roots(data) + a.workspace
+        since = parse_time(a.since) if a.since else since
+        until = parse_time(a.until) if a.until else until
+    else:
+        if not a.workspace or not a.since:
+            p.error("give a collaboration id, or --workspace and --since")
+        roots, since = a.workspace, parse_time(a.since)
+        until = parse_time(a.until) if a.until else time.time()
+        if since is None or until is None:
+            p.error("--since/--until: not an ISO time")
+    result = audit(load_jobs(a.ext_log, a.sim_log), roots, since, until, notes=notes, **opts)
+    if a.json:
+        print(json.dumps(result if a.jobs else {k: v for k, v in result.items() if k != "jobs"}, ensure_ascii=False, indent=1))
+    else:
+        print(verdict_line(result))
+        if a.jobs:
+            for j in result["jobs"]:
+                print(f"  {j['kind']:5} {j['start_iso']} -> {j['end_iso']} {j['end'] - j['start']:6.0f}s "
+                      f"exit={j['exit']} {j['cwd']} :: {j['what']}")
+    return 3 if a.strict and result["verdict"] == "SERIAL" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

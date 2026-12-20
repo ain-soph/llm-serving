@@ -90,7 +90,8 @@ class Scheduler(unittest.TestCase):
             s.daemon(d)
         [call] = self.calls()
         prompt = call[1]
-        for word in ("BRIEF.md", "PROJECT.md", "LEDGER.md", "READY x", "READY y", "hello", "neon"):
+        # Every READY carries the CPU-parallel audit (user 2026-12-20); no workspace here, so no jobs.
+        for word in ("BRIEF.md", "PROJECT.md", "LEDGER.md", "READY x", "READY y", "hello", "neon", "PAR-AUDIT: NO JOBS"):
             self.assertIn(word, prompt)
         self.assertNotRegex(prompt, "READY private|secret|READY z")
         self.assertFalse(s.events(d))

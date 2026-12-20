@@ -292,6 +292,18 @@ class TemplateTests(unittest.TestCase):
             for phrase in ("等待分级与停放", "这类等待不算 blocked，不交接", "只有长等待或无上限的等待才停放",
                            "`wakeReason`", "熔断：连续两次 blocked 交接且无提交", "`resetBreaker: true`"):
                 self.assertIn(phrase, policy)
+        # User 2026-12-02 / 12-20 (repeatedly): CPU work in parallel, with par-run and the par-audit check.
+        brief = (bridge_mod.TEMPLATES / "scheduler/BRIEF.md").read_text()
+        for policy in (rules, (ROOT / "docs/multi-agent.md").read_text()):
+            self.assertIn("## CPU 并行（用户多次强调）", policy)
+            for phrase in ("一次全部提交给 `sim_run`", "测试分组、探针和负载梯度各档同时跑", "用满空闲的 cargo_run 名额",
+                           "只有真实的数据依赖才串行，并在汇报里写明原因", "总墙钟时间、任务数、峰值和平均并发度",
+                           "`par-run -f jobs.txt`", "`par-audit <协作 ID>`", "SERIAL 的结果不按原样验收",
+                           "Rust 编译、CPU 并行规则在任何派发"):
+                self.assertIn(phrase, policy)
+        for phrase in ("CPU 并行（用户多次强调）", "`PAR-AUDIT:`", "结果不按原样验收", 'wakeReason 写 "par-audit SERIAL"',
+                       "LEDGER.md 记下", "par-run"):
+            self.assertIn(phrase, brief)
         self.assertNotIn("顾问和审阅", rules)
         self.assertNotIn("Codex Sol", rules)
         self.assertNotIn("claude-fable", rules)
@@ -355,6 +367,8 @@ class InstallAgentsCliTests(unittest.TestCase):
             self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
             self.assertTrue((home / ".claude/CLAUDE.md").is_file())
             self.assertTrue((home / "llm-serving/platform/agent-bridge/local-worker").is_symlink())
+            for name in ("par-run", "par-audit"):
+                self.assertEqual((home / ".local/bin" / name).resolve(), ROOT / "platform/agent-bridge/bin" / name)
             self.assertEqual(subprocess.run(command + ["--check"], capture_output=True).returncode, 0)
 
 

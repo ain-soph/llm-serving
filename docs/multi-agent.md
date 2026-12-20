@@ -177,9 +177,22 @@ Mac mini（arm64，16 GB）上有一套独立的 llm-collab，三个 CLI 都在 
 
 所有 Rust 编译（build/test/check/clippy，任何仓库、任何 target 包括 wasm32）一律经 `~/workspace/vera-tools/cargo_run`（vera20k）或 `cargo_run --slot-only --`（其他仓库）；不得直接调用 cargo/rustc 编译，不得设 VERA20K_BUILD_SLOTS=1 或很短的 --wait-seconds；优先级按 README 分级（1 上游 PR 验证、2 用户在等/关键路径、3 常规、4 测量批次、5 诊断）。
 
+## CPU 并行（用户多次强调）
+
+用户 2026-12-02、2026-12-20 多次要求「能并行的尽量并行」「CPU 核可以全部用上」（Mac Studio 30 核：sim_run 28 个对局名额，cargo_run 5 个编译名额）。
+1. 互不依赖的对局、批次、A/B 对照、双跑和多图验收一次全部提交给 `sim_run`（它自己按名额排队），不逐个跑。
+2. 互不依赖的测试分组、探针和负载梯度各档同时跑。
+3. 编译用满空闲的 cargo_run 名额（如 Windows 与 macOS 两个 target、互不依赖的 crate 测试同时提交）。
+4. 只有真实的数据依赖才串行，并在汇报里写明原因。
+5. 跑过任务的汇报或 HANDOFF 写明总墙钟时间、任务数、峰值和平均并发度。
+6. 简便做法：`par-run -f jobs.txt`（每行一条 shell 命令）或 `par-run '命令1' '命令2' …`，默认全部同时启动，日志和退出码写进输出目录，
+   最后打印墙钟、任务数、峰值并发和失败数；任一失败则退出码非 0。超过 30 分钟的批次脱离启动并加 `--marker 文件`。
+7. 检查：`par-audit <协作 ID>` 按 ext.log（cargo_run）和 sim-jobs.log（sim_run）统计该协作工作区里的任务，给出
+   `PARALLEL ok` 或 `SERIAL`。调度器在 READY 里附上结论；SERIAL 的结果不按原样验收，下次续接时要求执行者把剩余的跑法改为并行或重跑，并记入台账。
+
 ## 每个走调度器的 Claude 主窗口独占一个调度器
 
-只在用户要求或项目说明指定时启用（见上文“默认不用调度器”）。角色表、派发规则、等待与停放、Rust 编译规则在任何派发
+只在用户要求或项目说明指定时启用（见上文“默认不用调度器”）。角色表、派发规则、等待与停放、Rust 编译、CPU 并行规则在任何派发
 agent 的场合都适用。在已配置 llm-collab 的机器上，每个这样的窗口选一个新的小写实例名，替换下例的 window-a。绝不共享实例、会话或子任务。项目文件写明范围、路径和约束。
 
 ```sh
