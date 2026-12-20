@@ -254,7 +254,11 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("ANTHROPIC_MODEL='claude-opus-5-5'", env)
         rules = (bridge_mod.TEMPLATES / "global-CLAUDE.md").read_text()
         for policy in (rules, (ROOT / "docs/multi-agent.md").read_text(), (bridge_mod.TEMPLATES / "README.md").read_text()):
-            for phrase in ("team_status.scheduler", "5 小时额度剩余 ≤ 5% 或周额度剩余 ≤ 2%", "停止新派发",
+            self.assertNotIn("所有项目的默认调度器", policy)
+            for phrase in ("每个 Claude 主窗口（聊天会话）各自运行独立的 Gemini 4 Neon high 调度器实例",
+                           "自己的 agy 对话、规则文件、状态台账、监视列表和收件箱", "不同窗口不共享调度器或子任务",
+                           "不得派发、继续或跟踪其他窗口的任务", "Astra high 按实例独立接手，只使用本窗口的交接摘要",
+                           "team_status.scheduler", "5 小时额度剩余 ≤ 5% 或周额度剩余 ≤ 2%", "停止新派发",
                            "save_team_handoff", "GPT 6.3 Astra high", 'agents:["codex"]', 'reasoningEffort:{codex:"high"}',
                            "不写代码、不做研究", "两个窗口都高于各自门槛", "其他提供方仍按任一窗口剩余 ≤ 3%"):
                 self.assertIn(phrase, policy)
