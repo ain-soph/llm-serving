@@ -55,6 +55,11 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
   阶段边界写 checkpoint，上下文约 200k token 时换新 agent 读 checkpoint 接着做（委派回合到约 200k 自己写 checkpoint、以 HANDOFF 结束，不靠自动压缩；见 [bridge README](../platform/agent-bridge/README.md)“省额度规则”）；交接 checkpoint 列出所有还在运行的进程/任务
   （pid、命令、标记文件、gpu-lock 名字），新 agent 接手这些等待，旧 agent 不再拥有任何东西，编排者确认后停掉它。
   同一条等待规则也在生产 `AGENTS.md` 规则 1 和 [gpu-lock.md](gpu-lock.md)（含脱离启动模板）。
+- **测试效率**（用户 2026-12-20）：
+  1. 互不依赖的测试分组并行跑，在资源门槛内同时使用 2–4 个编译名额（vera20k 用 cargo_run，其他 Rust 仓库用 `cargo_run --slot-only --`），不要逐个串行。
+  2. 修改代码后只重跑受影响的测试和对应变异；验收前统一完整跑一次。同一棵树、同一参数已通过的测试不重复跑。
+  3. 对照用的基线产物（如 main 的 sim-bench、基线帧哈希）编一次后复用，按提交哈希缓存，不每轮重编。
+  4. 汇报写明测试总用时、并行度和重跑原因。
 - **等待分级与停放**（用户 2026-12-20，起因：bridge-c0f66ec4 用约 10 秒等编译槽、超时即以 blocked 交接，被立即续接 4 次，
   耗约 2.09M token、零测试）：
   - 编译槽、编译锁、磁盘等待队列以及预计 15–30 分钟以内的等待：在同一回合里、在工具自己的队列里等完（cargo_run 用默认
