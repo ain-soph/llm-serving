@@ -4,9 +4,10 @@
 Reads the machine-wide job logs and keeps the jobs whose cwd lies inside one collaboration's workspace
 (plus run directories named in its handoff artifacts, e.g. ~/workspace/new-ai/runs/ft/x/C/checkpoint.md -> that
 directory) during its lifetime:
-  ext.log       cargo_run, one line per run: "<end local time> pid=N cwd=PATH exit=N <dur>s [prio=P] [queued=Qs] args=..."
+  ext.log       cargo_run, one line per run: "<end local time> pid=N cwd=PATH exit=N <dur>s [prio=P] [eff=E task=K]
+                [queued=Qs] [other key=value fields] args=..." (eff = effective priority, 2026-12-20)
                 (only real cargo invocations, i.e. args with a bare "--", count; --trim-cache/--help/... are skipped)
-  sim-jobs.log  sim_run, TSV: start_iso end_iso pid ppid slot exit cwd binary args (may not exist yet)
+  sim-jobs.log  sim_run, TSV: start_iso end_iso pid ppid slot exit cwd binary args [eff task] (may not exist yet)
 For the selected jobs it reports count, summed job time, wall span, busy (union) time, peak and time-weighted
 average concurrency (summed job time / busy time), per kind (sim, build) and overall.
 
@@ -38,7 +39,8 @@ SIM_LOG = TOOLS / "sim-jobs.log"
 SLOTS = {"sim": 28, "build": 5}
 ACTIVE = {"queued", "running", "recovering", "cancelling"}
 EXT_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) pid=(\d+) cwd=(.*?) exit=(-?\d+) (\d+)s"
-                      r"(?: prio=(\S+))?(?: queued=(\d+)s)? args=(.*)$")
+                      r"(?: prio=(\S+))?(?: (?!queued=|args=)[\w-]+(?:=\S+)?)*"
+                      r"(?: queued=(\d+)s)?(?: (?!args=)[\w-]+(?:=\S+)?)* args=(.*)$")
 CARGO = re.compile(r"(^|\s)--(\s|$)")
 TOL = 1.0  # ext.log has one-second resolution
 _cache = {}

@@ -53,6 +53,13 @@ class ParAudit(unittest.TestCase):
         line = pa.verdict_line(r)
         self.assertTrue(line.startswith("SERIAL (4 jobs one at a time over 39 min, avg concurrency 1; slots idle)"), line)
 
+    def test_task_order_fields(self):
+        # 2026-12-20: ext.log gains eff=/task= (and may carry bumped-to=, gpu-yield...); sim-jobs.log gains eff, task columns.
+        ext = [ext_line(i, 60, queued=5).replace(" queued=", " eff=302 task=collab:bridge-1 queued=")
+               .replace(" args=", " bumped-to=2 gpu-yield-waited args=") for i in (0, 0, 0)]
+        r = self.run_audit(ext=ext, sim=[sim_row(0, 600) + "\t901\tcollab:bridge-1" for _ in range(3)])
+        self.assertEqual((r["overall"]["jobs"], r["overall"]["peak"]), (6, 6))
+
     def test_parallel_batch(self):
         r = self.run_audit(sim=[sim_row(0, 600) for _ in range(6)] + [sim_row(11, 300) for _ in range(6)])
         self.assertEqual(r["verdict"], "PARALLEL")
