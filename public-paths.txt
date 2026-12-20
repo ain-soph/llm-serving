@@ -35,6 +35,7 @@ platform/agent-bridge/llm-collab.env
 platform/agent-bridge/llm-collab.json
 platform/agent-bridge/mcp
 platform/agent-bridge/pins.json
+platform/agent-bridge/scheduler/**
 platform/gateway/Caddyfile
 platform/llama-swap/config.yaml
 platform/llama-swap/env.sh

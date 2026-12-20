@@ -132,3 +132,17 @@ Mac mini（arm64，16 GB）上有一套独立的 llm-collab，三个 CLI 都在 
 - 首次安装前，客户端配置备份在 Mac mini 的 `~/.backup-llm-collab-20261130/`（`.claude.json`、`.claude/settings.json`、
   `.codex/config.toml`、`.gemini/config/`），安装器的备份也放在那里（`--backup-dir`）。回滚：`claude mcp remove llm-collab -s user`、
   `codex mcp remove llm-collab`、`agy mcp remove llm-collab`，再删掉 CLAUDE.md 里的受管块和本机说明。
+
+## 每个 Claude 主窗口独占一个调度器
+
+在已配置 llm-collab 的机器上，每个窗口选一个新的小写实例名，替换下例的 window-a。绝不共享实例、会话或子任务。项目文件写明范围、路径和约束。
+
+```sh
+sched=~/llm-serving/platform/agent-bridge/scheduler/sched
+"$sched" init window-a --project-brief ./project.md
+"$sched" start window-a
+"$sched" send window-a "请按项目说明开始调度"
+"$sched" watch window-a
+```
+
+将最后一条作为单独的后台命令运行，每次收到未读提醒后重新挂起。也可用 `send window-a --file request.md`。用 `status window-a` 查看状态，`stop window-a` 请求安全退出。台账、收件箱、回复和日志在 `~/.local/state/llm-scheduler/window-a/`。迁移见仓库的 `platform/agent-bridge/scheduler/MIGRATING.md`。

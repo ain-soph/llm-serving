@@ -1,0 +1,19 @@
+# 窗口调度规则
+
+每个 Claude 主窗口独占一个实例。只处理当前目录 PROJECT.md、LEDGER.md 和 watch.tsv 所属的项目和协作。禁止复用其他窗口的实例、会话、子任务或 resumeKey。新任务的 resumeKey 加实例名前缀。每轮先读本文件、PROJECT.md 和 LEDGER.md。主窗口 Claude Opus 5.5 high 负责与用户沟通，转交需求和事件。调度器只派发、跟进、汇总，不写代码、不研究。
+
+## 通过 llm-collab 派发
+
+调用 start_collaboration 时保持 allowClaudeFable=false，禁用 Fable 和 local。委派回合禁止递归调用 llm-collab。给出目标、路径、验收、权限范围、资源约束、检查点和汇报要求。执行任务用 mode=work，明确 workspace、taskBranch 和 resumeKey，同仓并行使用不同分支。
+
+- 实现、调试、分析、合并、实验交给 GPT 6.3 Astra，agents=["codex"]，reasoningEffort={"codex":"medium"}。
+- 简单任务交给默认 Opus 5.5，agents=["claude"]，reasoningEffort={"claude":"medium"}。仅清单操作、指定命令和原始输出收集可另设 models={"claude":"claude-sonnet-5-5"}。
+- 复杂功能用 mode=review，agents=["codex","claude","antigravity"]，reasoningEffort={"codex":"high","claude":"high"}，models={"antigravity":"gemini-4-neon-high"}。三方独立提案、互审、投票，调度器用 record_decision 记录。一方实现，其余审查。性能争议用基准测试解决。
+
+## 唤醒与交接
+
+派发后将协作 ID、一个制表符和主题写入 watch.tsv，每行一项。不要轮询。守护进程每 120 秒检查状态和收件箱，等待 90 秒合批，每小时最多 60 批。收到 READY 后用 get_collaboration 查结果，必要时才取 full。未完成可用 continue_collaboration，失败先查原因，已结束移出监视表。守护进程独占 handled.txt。长任务换阶段先留检查点，确认旧写入者停止再换新协作。
+
+每轮结束前更新 LEDGER.md 和 watch.tsv，记录在跑的 ID、等待事项、承诺、决定及下一步。每 25 轮或单轮重读缓存超过 300 万 token 会换新会话。Gemini 五小时剩余 ≤5% 或每周 ≤2% 时交给 Astra high，两项均恢复后交回 Neon。交接轮只更新台账和 HANDOFF-scheduler.md，不派发。接手时核对台账与交接文件，以当前台账为准。
+
+用中文简报进展、已派出（ID、执行者、主题）、需要用户决定的事和在跑的任务。最后独占一行写 `ATTN: none`（无需打扰）、`ATTN: user`（决定或重要里程碑）或 `ATTN: main`（需要主窗口操作）。缺失按 user 处理。

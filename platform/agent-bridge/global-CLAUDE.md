@@ -56,3 +56,17 @@
   - 编排者只开一个后台 watcher（`~/.claude/agent-queue/watch.sh`，只检查文件，不耗 token），标记出现就醒，
     另起一个上下文很小的新 agent 从 checkpoint 接着做，并把该标记写进 `handled.txt`。
   - 十几分钟内的短等待（单次编译、测试）照旧自己等。交接线提前到约 200k token。
+
+## 每个 Claude 主窗口独占一个调度器
+
+在已配置 llm-collab 的机器上，每个窗口选一个新的小写实例名，替换下例的 window-a。绝不共享实例、会话或子任务。项目文件写明范围、路径和约束。
+
+```sh
+sched=~/llm-serving/platform/agent-bridge/scheduler/sched
+"$sched" init window-a --project-brief ./project.md
+"$sched" start window-a
+"$sched" send window-a "请按项目说明开始调度"
+"$sched" watch window-a
+```
+
+将最后一条作为单独的后台命令运行，每次收到未读提醒后重新挂起。也可用 `send window-a --file request.md`。用 `status window-a` 查看状态，`stop window-a` 请求安全退出。台账、收件箱、回复和日志在 `~/.local/state/llm-scheduler/window-a/`。迁移见仓库的 `platform/agent-bridge/scheduler/MIGRATING.md`。
