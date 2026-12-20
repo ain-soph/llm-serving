@@ -81,6 +81,9 @@ test("MCP start, reload, quota changes and continuation", async t => {
   assert.deepEqual(latest().agents,["codex","claude","antigravity"]);
   assert.equal(latest().startAgent,"codex");
   assert.equal(latest().writer,undefined);
+  assert.deepEqual(latest().reasoningEffort,{codex:"high",claude:"high"});
+  await start("review",{...scheduler,authorProvider:"claude"});
+  assert.deepEqual(latest().reasoningEffort,{codex:"medium"});
   quotas[1].status = "handoff";
   await start("discussion",scheduler);
   assert.deepEqual(latest().agents,["codex","claude"]);

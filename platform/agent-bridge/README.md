@@ -34,6 +34,8 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由路由�
 | [scheduler/config.json](scheduler/config.json) | 调度和聊天启动命令模板、回执解析、会话轮换。改优先级不用改这里。 |
 | `llm-collab.env` | 底层工具兼容默认值。新任务由路由器显式传入模型与推理强度。 |
 
+Astra 6.3 默认用 `medium` 聊天、调度、执行和独审，仅在 `research` 与 `discussion` 使用 `high`。
+
 例如，只在一个实例里把简单修改改成 Astra 优先，并为它留出 10% 额度，在实例的 `routing.json` 写入
 
 ```json

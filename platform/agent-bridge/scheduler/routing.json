@@ -9,18 +9,18 @@
     "local":         {"provider": "local", "model": "qwen4-35b-a3b", "roles": ["mechanical"]}
   },
   "disabled": ["fable"],
-  "chat": {"priority": ["astra-high"]},
+  "chat": {"priority": ["astra-medium"]},
   "hysteresis": 5,
   "schedulers": [
     {"name": "neon", "profile": "neon-high", "reserve": 20},
-    {"name": "astra", "profile": "astra-high", "reserve": 5}
+    {"name": "astra", "profile": "astra-medium", "reserve": 5}
   ],
   "executors": {
     "mechanical":     {"priority": ["local", "sonnet-medium"]},
     "simple":         {"priority": ["opus-medium", "astra-medium"]},
     "implementation": {"priority": ["astra-medium", "opus-high"]},
     "research":       {"priority": ["astra-high", "neon-high", "opus-high"], "reserve": {"neon-high": 20}},
-    "review":         {"priority": ["astra-high", "opus-high", "neon-high"], "reserve": {"neon-high": 20}}
+    "review":         {"priority": ["astra-medium", "opus-high", "neon-high"], "reserve": {"neon-high": 20}}
   },
   "discussion": {
     "participants": ["astra-high", "opus-high", "neon-high"],

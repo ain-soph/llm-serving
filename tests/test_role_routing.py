@@ -32,7 +32,7 @@ class Routes(unittest.TestCase):
         return r.select_role(r.routes(self.d), role, self.live, **kwargs)
 
     def test_offline_roles(self):
-        expected = {"chat":"astra-high", "mechanical":"local", "simple":"opus-medium",
+        expected = {"chat":"astra-medium", "mechanical":"local", "simple":"opus-medium",
                     "implementation":"astra-medium", "research":"astra-high"}
         for role, key in expected.items():
             self.assertEqual(self.select(role)["selected"], [key])
@@ -45,6 +45,16 @@ class Routes(unittest.TestCase):
         self.assertEqual(self.select("discussion")["arguments"]["agents"], ["codex","claude","antigravity"])
         self.assertNotIn("writer", self.select("discussion")["arguments"])
         self.assertFalse(self.select("implementation")["arguments"]["allowClaudeFable"])
+
+    def test_astra_effort_by_role(self):
+        for role in ("chat", "implementation", "review", "research", "discussion", "simple"):
+            with self.subTest(role=role):
+                if role == "simple":
+                    self.live["claude"]["status"] = "handoff"
+                args = self.select(role, **({"author":"claude"} if role == "review" else {}))["arguments"]
+                self.assertEqual(args["models"]["codex"], "gpt-6.3-astra")
+                expected = "high" if role in ("research", "discussion") else "medium"
+                self.assertEqual(args["reasoningEffort"]["codex"], expected)
 
     def test_local_constraints(self):
         self.assertEqual(self.select("mechanical",local_block="exclusive")["selected"], ["sonnet-medium"])

@@ -27,7 +27,7 @@ if "No dispatch" in str(a):
     Path("HANDOFF-scheduler.md").write_text("queued")
 if a[0] == "exec":
     assert os.environ["BRIDGE_LLM_COLLAB_CODEX"].endswith("/codex-select")
-    assert 'model_reasoning_effort="high"' in a and "gpt-6.3-astra" in a
+    assert 'model_reasoning_effort="medium"' in a and "gpt-6.3-astra" in a
     assert "mcp_servers.llm-collab.required=true" in a
     assert any(x.startswith("mcp_servers.llm-collab.command=") for x in a)
     Path(a[a.index("-o")+1]).write_text("ok\\nATTN: main")
@@ -110,7 +110,7 @@ class Scheduler(unittest.TestCase):
         first, out, new, resume, partial, held, back, fresh = self.calls()
         self.assertIn("--conversation", out)
         self.assertNotIn("event payload", out[1])
-        self.assertIn("astra-high (astra)", out[1])
+        self.assertIn("astra-medium (astra)", out[1])
         self.assertIn("No dispatch", back[-1])
         self.assertIn("gpt-6.3-astra", new)
         self.assertNotIn("resume", new)
@@ -174,7 +174,7 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(s.read(d / "backend"), "astra")
         self.assertIn('mcp_servers.llm-collab.env.LLM_SCHEDULER_INSTANCE="a"', new)
         self.assertIn('dispatchBy="scheduler"', new[-1])
-        s.write(d / "routing.json", json.dumps({"models":{"astra-high":{"model":"test-replacement"}}}))
+        s.write(d / "routing.json", json.dumps({"models":{"astra-medium":{"model":"test-replacement"}}}))
         with patch.object(s, "invoke", return_value=(1, d/"failed.md", "", None)) as invoke:
             self.assertFalse(s.deliver(d, {}, []))
             self.assertEqual(invoke.call_args.args[1]["model"], "test-replacement")

@@ -200,7 +200,7 @@ fork 里能独立成立的改动已向上游提交。状态为 2026-11-23 查询
 | `platform/llama-swap/` | `config.yaml`、[`conf.d/*.yaml`](platform/llama-swap/conf.d/)（本机路径写成 `${env.LLM_SERVING}` 等）、`env.sh`、`serve.sh` |
 | `platform/gateway/` | Caddyfile（`{$LLM_SERVING}`、`{$LLM_TRUSTED_PROXY}`） |
 | `platform/launchd/` | 各 LaunchAgent 模板（`*.plist.in`，渲染到 `~/Library/LaunchAgents`） |
-| `platform/agent-bridge/` | llm-collab 配置与分工规则（每个 Claude 主窗口独享 Neon 调度器和子任务，5 小时剩余 ≤ 5% 或周剩余 ≤ 2% 时由 Astra high 按窗口接手，双窗口恢复后交回 Neon，Astra medium 主力，Opus medium 做简单任务，Sonnet medium 打杂，不用本地 worker 或 Fable） |
+| `platform/agent-bridge/` | [llm-collab 角色路由](platform/agent-bridge/README.md#角色路由)。Codex 聊天，各窗口独立调度，按额度在 Neon 与 Astra 之间切换。模型、推理强度和优先级由 `scheduler/routing.json` 控制。 |
 | `services/<类别>/` | 各模型的接口服务：text/strata（[引擎配置模板](services/text/strata/configs/)）、embedding、rerank、decisions、asr、tts、image、video |
 | `shared/common/` | MLX W8A8／8 位公共代码 |
 | `standby/` | 已下线但保留的代码（`standby/asr/sov/`） |

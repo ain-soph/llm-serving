@@ -262,7 +262,7 @@ class TemplateTests(unittest.TestCase):
         chain = json.loads((bridge_mod.TEMPLATES / "scheduler/routing.json").read_text())
         self.assertEqual([(e["name"], e["reserve"]) for e in chain["schedulers"]], [("neon", 20), ("astra", 5)])
         self.assertEqual(chain["hysteresis"], 5)
-        self.assertEqual(chain["chat"]["priority"], ["astra-high"])
+        self.assertEqual(chain["chat"]["priority"], ["astra-medium"])
         self.assertIn("fable", chain["disabled"])
         self.assertEqual(chain["discussion"]["minimumParticipants"], 2)
         launchers = json.loads((bridge_mod.TEMPLATES / "scheduler/config.json").read_text())["launchers"]
