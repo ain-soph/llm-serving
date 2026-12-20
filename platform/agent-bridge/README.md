@@ -34,6 +34,7 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 | Fable 长期授权 | 不设（2026-12-19 起不用 Fable，Bridge 逐次 `allowClaudeFable`，不传即 false；加回 `claudeFable: "standing"` 可恢复） | `llm-collab.json` |
 | 完全控制、Codex 无沙箱 | `fullControl: true`、`codexYolo: true` | `llm-collab.json` |
 | 任意目录可作工作区 | `workspaceRoot: "/"` | `llm-collab.json` |
+| 轮换警告门槛 | `rotationTokens: 3000000`、`rotationContinues: 3`（0 关闭该项；见下“省额度规则”） | `llm-collab.json` |
 | 单个任务的推理等级（可选） | `start_collaboration` 的 `reasoningEffort`：`codex` ∈ low/medium/high/xhigh，`claude` ∈ low/medium/high/xhigh/max | 存在任务状态里（见下） |
 
 ### 单个任务的推理等级 `reasoningEffort`（2026-12-04 起）
@@ -67,6 +68,24 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由两部�
 - 代码在 fork local-agent-bridge `serving`（见 fork README 差异表）；llm-collab 原样转发，无改动。schema 由客户端的
   llm-collab MCP 进程启动时加载，部署后要在客户端重连 llm-collab（Claude Code：`/mcp` → llm-collab → Reconnect）才能看到并传这个字段；
   重连前传的值会被旧 schema 丢弃（按默认等级执行）。worker、codex-bridge、claude-bridge 每回合从磁盘加载，立即生效。
+
+### 省额度规则（2026-12-20 起，llm-collab `162ab30`）
+
+起因：12-20 单个 Codex（Astra medium）协作累计 12–21M token：一直续同一个大上下文、靠自动压缩；资源受阻（磁盘低于编译门槛约 5 小时）期间
+反复做“离线”复审和重写；审查反复批准/撤回。llm-collab 策略（每个委派任务和续接消息都会带上）因此加了：
+
+- 上下文：交接线 300k → 200k。委派回合自己的上下文到约 200k token 时写 checkpoint（状态、数字、commit、运行中的进程/标记、下一步），
+  以 HANDOFF 结束本回合，不靠自动压缩；调度器从 checkpoint 开**新协作**接着做。
+- 资源受阻即停放：卡在资源上（磁盘门槛、编译名额、远端机器、额度、等他方回复）时写 checkpoint，以 HANDOFF `outcome: "blocked"` 结束并写明阻塞项；
+  调度器记为 parked，阻塞解除前不派替代杂活（离线复审、重审、改文档）；同一请求只向用户/主窗口提一次，状态变了才再提。
+- 审查预算：默认每个改动一轮审查；不阻塞的意见进 nits 清单，改动照常推进；不因不改变产品行为的边界情况撤回再批准。用户或项目规则可覆盖。
+- 轮换警告：`get_collaboration`、`continue_collaboration` 在协作累计 token（Bridge `usage.<provider>.tokens` 之和，agy 记 0）≥ `rotationTokens`
+  或续接次数（`runSequence − 1`，续接结果里含刚开始的这次）≥ `rotationContinues` 时，结果里多一个 `rotationAdvice`，文本第一行是
+  `WARNING rotate: start a new collaboration from the latest checkpoint instead of continuing (…)`。只警告，不拒绝。
+- 生效：策略和轮换警告由客户端的 llm-collab MCP 进程启动时加载；已在运行的会话要重连 llm-collab（Claude Code：`/mcp` → llm-collab → Reconnect）
+  或开新会话才会用上。运行中的协作和 worker 不受影响。
+- 回滚：`pins.json`、`llm-collab.json` 用备份 `.backup/platform/agent-bridge/{pins.json,llm-collab.json}.20261220-rotation-park` 恢复（llm-collab 回到
+  `161f27c72bd73089580e6a85b089514be21f5b9e`；旧版忽略两个 rotation 键），再跑安装器并重连 llm-collab。
 
 ## Codex 可执行文件
 

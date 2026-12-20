@@ -35,7 +35,7 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
 - 长任务和 gpu-lock 排队用一条后台命令等退出通知，不短间隔轮询（兜底 ≥30 分钟）；
   可能跨交接的长任务（训练、长评测）脱离启动（`nohup` + setsid，顶层拿锁循环和 release trap，结束写标记文件），agent 只用
   一条小 watcher 等标记，`run_in_background` 直接跑任务只限同一 agent 一定等完的短任务（2026-12-01）；
-  阶段边界写 checkpoint，上下文约 300k token 时换新 agent 读 checkpoint 接着做；交接 checkpoint 列出所有还在运行的进程/任务
+  阶段边界写 checkpoint，上下文约 200k token 时换新 agent 读 checkpoint 接着做（委派回合到约 200k 自己写 checkpoint、以 HANDOFF 结束，不靠自动压缩；见 [bridge README](../platform/agent-bridge/README.md)“省额度规则”）；交接 checkpoint 列出所有还在运行的进程/任务
   （pid、命令、标记文件、gpu-lock 名字），新 agent 接手这些等待，旧 agent 不再拥有任何东西，编排者确认后停掉它。
   同一条等待规则也在生产 `AGENTS.md` 规则 1 和 [gpu-lock.md](gpu-lock.md)（含脱离启动模板）。
 - [llm-collab.env](../platform/agent-bridge/llm-collab.env) 仅控制委派回合，默认 Astra medium、Opus medium、Neon high。主窗口仍为 Opus high。
