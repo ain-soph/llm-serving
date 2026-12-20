@@ -3,9 +3,10 @@
 用本机 llama-swap 上的一个对话模型驱动无头编码 agent，harness 可选 **Claude Code CLI** 或 **Codex CLI**（两者平等可选，
 共用同一套加锁、沙箱、超时、日志逻辑）。**默认模型是常驻的 `qwen4-35b-a3b`**（Qwen4-35B-A3B，Strata，见
 `platform/llama-swap/conf.d/qwen4.yaml`）；`--model` 可换成 llama-swap 能服务的任意模型（2026-12-13 起；之前绑死
-Qwen 3.8 Flash-Next，用户已不再用它）。定位（用户 2026-12-13）：**L1 打杂的首选**，只做**清单式机械活**，用不了时
-改用 Claude Sonnet（`claude-sonnet-5-5`）；结果必须由 Claude（Opus）/调度者自己核对。经 llm-collab 时是 provider `local`
-（见下文“经 llm-collab 使用”），也可由编排者用 Bash 直接调用。
+Qwen 3.8 Flash-Next，用户已不再用它）。
+
+**2026-12-19 起停用本地 worker**。不派发 provider `local`，也不直接调用。清单式杂活直接交给 Claude Sonnet 5.5 medium。
+以下仅记录保留的兼容机制，现行分工见[全局规则](../global-CLAUDE.md)。
 
 代码在公开仓库 [ain-soph/llm-serving](https://github.com/ain-soph/llm-serving) 的 `platform/agent-bridge/local-worker/`，
 部署时就在 `~/llm-serving/platform/agent-bridge/local-worker`（见 `docs/multi-agent.md`）。

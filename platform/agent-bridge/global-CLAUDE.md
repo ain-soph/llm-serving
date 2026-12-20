@@ -1,33 +1,25 @@
 # 多 agent 分工（全局规则）
 
 本段由 llm-serving 仓库 `platform/agent-bridge/global-CLAUDE.md` 经 `tools/install_agents.py` 装入；改仓库里的版本后重装。
-详细说明：`~/llm-serving/docs/multi-agent.md`；本地 worker：`~/llm-serving/platform/agent-bridge/local-worker/README.md`。
+详细说明见 `~/llm-serving/docs/multi-agent.md`。
 
-- **主窗口只编排**：与用户交流、拆分任务、派发、跟进、回答进度；实际工作交给 subagent（统一 Opus 5.5 high）。分工可按判断调整。
-- **按难度分级**（用户 2026-12-13；L3 席位 2026-12-19）
-  - L1 打杂（按清单改代码、样板代码、跑给定的测试清单、收集输出）→ 先交**本地 worker**（llm-collab provider `local`，
-    `agents: ["local"]`；或直接调 `run`）；本地 worker 用不了时改用 **Claude Sonnet**（`claude-sonnet-5-5`：Claude Code
-    原生 subagent 选 model sonnet，或 llm-collab `agents: ["claude"]` + `models.claude`）。`local` 当 work 写入者时
-    llm-collab 自动把 Sonnet 挂为备用，本地明确失败就接手同一个检出。
-  - 本地 worker 能做：不用 GPU 的活，以及放得进常驻模型旁空余额度的小 GPU 任务（沙箱里 `gpu-share MB -- 命令`，
-    不计时、不碰 llama-swap 模型和配置；只读 review 回合不跑 GPU 任务）。经 llm-collab 只用常驻模型（`models.local`
-    只能是常驻模型）。改交 Sonnet：要独占锁（benchmark、测速、`lsw-apply`、部署、重启）、
-    llama-swap 暂停/恢复/换模型、超过空余额度（`gpu-lock status` 的 `resident:` 行）、GPU 活超过 60 分钟、要联网或装依赖。
-    任务里可写 `GPU: <N> MB[, <M> min]`（或 `GPU: none`/`exclusive`），llm-collab 据此拦截并提示改用 Sonnet。
-  - L2 常规开发、调试、分析 → Claude subagent（Opus）。
-  - L3 高难（内核融合、算子编排、难优化）→ 三方平等，三个模型家族：Claude Opus（llm-collab `agents` 含 `claude`，不传
-    `models.claude`，即 env 默认 claude-opus-5-5 high，`allowClaudeFable` 为 false）、Antigravity（Orchestrator：Neon planner
-    xhigh + Hydrogen executor xhigh）、Codex Astra（gpt-6.3-astra xhigh，llm-collab 默认）。各自独立出方案、互审、共同设计
-    测试清单、投票。**所有讨论都不用 Fable**（用户 2026-12-19）。
-  - Opus 的 L3 席位是派进协作的参与者，和主窗口（编排者）不是同一个角色。编排者在 L3 不出方案、不投票：主持圆桌（当原生
-    chair）、把三方方案和互审意见整理成给用户的结论、实现定下来的方案、核对 L1 产出。一个协作只有一个 Claude 席位，算一票；
-    原生 chair 回执里的 `VOTE:` 不算票。
-  - Antigravity、Codex Astra 和 Opus L3 席位只做具体的高难技术设计/分析/实现（内核、算子编排、性能优化），不打杂；普通工程
-    （仓库整理、安装/恢复链、配置、发布）由 Claude 独自规划，不走 L3 审阅轮。
-- **性能分歧用 benchmark 决定，不靠投票**。
-- **测试清单**（命令、参数、输出路径、验收标准）由编排者（Claude Opus）或 L3 参与方（Opus 席位/agy/Codex Astra）设计。L1 执行者（本地 worker、
-  Claude Sonnet）只执行并收集原始结果，不得设计实验、挑选或跳过测试、改阈值、下结论；结果由 Claude（Opus）subagent 验收分析。
-- **写审分离**：L3 任务中谁写的由其他参与方审（Opus 席位、agy、Codex Astra 互审；编排者实现的由三方审）。work 模式下每个任务只有一个写入者，并行任务用不同的 `taskBranch`。
+## 分工与派发（2026-12-19 起）
+
+主窗口（Claude Opus 5.5 high）只与用户交流，把需求和事件转给调度器，再向用户转述结果。
+Gemini 4 Neon high 是所有项目的调度器，只负责派发、跟进和汇总给主窗口。调度器不写代码、不做研究。
+只有调度器派发任务，委派回合不得递归调用 llm-collab。
+
+| 谁 | 做什么 | 怎么派（llm-collab `start_collaboration`） |
+|---|---|---|
+| GPT 6.3 Astra medium | 大多数实际任务：实现、调试、分析、合并、跑实验 | `agents:["codex"]`、`mode:"work"`、`reasoningEffort:{codex:"medium"}`。需要改仓库的任务给 `taskBranch`、`resumeKey`、`workspace` |
+| Claude Opus 5.5 medium | 简单任务 | `agents:["claude"]`、`reasoningEffort:{claude:"medium"}`，不设 `models.claude` |
+| Claude Sonnet 5.5 medium | 非常简单的杂活：按清单机械修改、跑给定的命令、收集输出 | `agents:["claude"]`、`models:{claude:"claude-sonnet-5-5"}`、`reasoningEffort:{claude:"medium"}` |
+| 复杂功能商讨 | Astra high + Opus high + Neon high 三方：各自出方案、互审、投票，用 `record_decision` 记录 | `agents:["codex","claude","antigravity"]`、`mode:"review"`、`reasoningEffort:{codex:"high",claude:"high"}`、`models:{antigravity:"gemini-4-neon-high"}` |
+
+- 禁用本地 worker（provider `local`，也不直接调用）。不用 Fable，`allowClaudeFable` 一律为 `false`。
+- 复杂功能由三个独立席位商讨，主窗口和调度器身份不投票。复杂实现由一方写，其他参与方审。性能分歧用 benchmark 决定。
+- `review` 只读，不跑命令、不写文件。执行用 `work`，工作区须有 `origin` 远端供写入者检出。每个任务一个写入者，同仓并行任务使用不同的 `taskBranch`。
+- 测试清单由 Astra 或商讨参与方设计，列明命令、参数、输出路径和验收标准。Sonnet 只执行清单、收集原始结果，不选测、跳测、改阈值或下结论，由 Astra 验收分析。
 - **llm-collab bridge**（MCP `llm-collab`）：`start_collaboration` 的 review 模式用于讨论（结论用 `record_decision` 记下），
   work 模式用于实现（给出计划、验收检查和固定的 `resumeKey`）；`get_collaboration` 看进度、证据和 `latestHandoff`，
   `continue_collaboration` 继续同一任务 ID，`list_collaborations` 按任务找。
@@ -59,14 +51,3 @@
   - 编排者只开一个后台 watcher（`~/.claude/agent-queue/watch.sh`，只检查文件，不耗 token），标记出现就醒，
     另起一个上下文很小的新 agent 从 checkpoint 接着做，并把该标记写进 `handled.txt`。
   - 十几分钟内的短等待（单次编译、测试）照旧自己等。交接线提前到约 200k token。
-- **本地 worker**（本机 llama-swap 上的模型，默认常驻的 Qwen4-35B-A3B；L1 首选；经 llm-collab provider `local` 或编排者用 Bash 直接调用）：
-  `~/llm-serving/platform/agent-bridge/local-worker/run --cwd <目录> [--model <llama-swap ID>] [--harness claude|codex]`
-  `[--wait] [--timeout 60m] [--task-file F | -- "任务"]`（默认 `qwen4-35b-a3b`、claude harness）。stdout 是一个 JSON 摘要，日志在 `logs/<run>/`。
-  - 退出码：0 harness 结束（是否完成要自己验）、2 参数错（含未知模型）、3 模型/环境错、**75 GPU 忙**（没加 `--wait`）、gpu-lock 拒绝
-    或让给回来的用户、124 超时。
-  - 只做清单式机械活：无网络，只能写 `--cwd`，不装依赖、不测速、不碰生产配置。结果必须由 Claude 自己跑测试、看 diff 验收。
-  - 小 GPU 任务：任务里让它跑 `gpu-share <MB> -- <命令>`（上限 = `gpu-lock status` 的空余额度 − 自己的份额 − 1000 MB；
-    用户回来时让出）。exit 4（放不下）/2（拒绝：独占、gpu-lock、lsw-apply、换模型）/75（忙或让出）= 这个任务改交 Claude Sonnet。
-  - gpu-lock：默认（常驻 Qwen4）只占 1 MB `--uses-resident` 份额，期间独占 benchmark 排队、Qwen4 不会被闲置换出；换别的模型
-    按它的 `capacities.gpu` 占份额，结束时卸载。未经用户要求不要用 Flash-Next。用完即释放，不要长时间挂着。
-  - `run`（尤其带 `--wait`）放在后台命令里跑，等它的退出通知，不轮询。

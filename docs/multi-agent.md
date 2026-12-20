@@ -1,30 +1,34 @@
 # 多 agent 分工与恢复
 
-本机开发用多个编码 agent：Claude Code、Antigravity（agy）、Codex，加一个跑在本机 llama-swap 模型上的本地 worker
-（默认常驻的 Qwen4-35B-A3B，`--model` 可换任意 llama-swap 模型；2026-12-13 前绑定 Flash-Next）。
-它们经 MCP `llm-collab` 共享任务、交接和决议。本页说明分工规则放在哪、怎么装到新机器，以及恢复链条里各部分来自哪个仓库。
+Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接和决议。
 
-## 分工规则
+## 分工规则（2026-12-19 起）
 
-- 正文：[`platform/agent-bridge/global-CLAUDE.md`](../platform/agent-bridge/global-CLAUDE.md)，装进 `~/.claude/CLAUDE.md`，对所有
-  Claude Code 会话生效。要点（用户 2026-12-13；L3 席位 2026-12-19）：主窗口只编排；L1 打杂先交本地 worker（llm-collab provider `local`），
-  它用不了（独占锁、benchmark/测速、`lsw-apply`/部署、换 llama-swap 模型、超过常驻模型旁的空余额度、GPU 活超过 60 分钟、
-  联网/装依赖）时改用 Claude Sonnet（`claude-sonnet-5-5`）；L2 交给 Claude（Opus）subagent；L3 由 Claude Opus（`agents` 含 `claude`、
-  不传 `models.claude`，`allowClaudeFable` 为 false）、agy（Neon/Hydrogen）、Codex Astra（gpt-6.3-astra xhigh）三方平等（三个模型
-  家族）：各自出方案、互审、共同设计测试清单、投票；所有讨论都不用 Fable（用户 2026-12-19）。Opus 的 L3 席位是派进协作的参与者，
-  和主窗口不是同一个角色：主窗口（编排者）在 L3 不出方案、不投票，负责主持、整理三方结论、实现定下来的方案、验收 L1 产出；
-  agy/Astra/Opus L3 席位不打杂。Codex Sol（gpt-6.2-sol）不再使用。性能分歧看 benchmark；L1 执行者（本地 worker、
-  Sonnet）只收集原始结果，由 Opus 验收；
-  写审分离，work 模式每任务一个写入者；长任务和 gpu-lock 排队用一条后台命令等退出通知，不短间隔轮询（兜底 ≥30 分钟）；
+[全局规则](../platform/agent-bridge/global-CLAUDE.md) 安装到 `~/.claude/CLAUDE.md`，适用于所有 Claude Code 会话。
+
+主窗口（Claude Opus 5.5 high）只与用户交流，把需求和事件转给调度器，再向用户转述结果。
+Gemini 4 Neon high 是所有项目的调度器，只负责派发、跟进和汇总给主窗口。调度器不写代码、不做研究。
+只有调度器派发任务，委派回合不得递归调用 llm-collab。
+
+| 谁 | 做什么 | 怎么派（llm-collab `start_collaboration`） |
+|---|---|---|
+| GPT 6.3 Astra medium | 大多数实际任务：实现、调试、分析、合并、跑实验 | `agents:["codex"]`、`mode:"work"`、`reasoningEffort:{codex:"medium"}`。需要改仓库的任务给 `taskBranch`、`resumeKey`、`workspace` |
+| Claude Opus 5.5 medium | 简单任务 | `agents:["claude"]`、`reasoningEffort:{claude:"medium"}`，不设 `models.claude` |
+| Claude Sonnet 5.5 medium | 非常简单的杂活：按清单机械修改、跑给定的命令、收集输出 | `agents:["claude"]`、`models:{claude:"claude-sonnet-5-5"}`、`reasoningEffort:{claude:"medium"}` |
+| 复杂功能商讨 | Astra high + Opus high + Neon high 三方：各自出方案、互审、投票，用 `record_decision` 记录 | `agents:["codex","claude","antigravity"]`、`mode:"review"`、`reasoningEffort:{codex:"high",claude:"high"}`、`models:{antigravity:"gemini-4-neon-high"}` |
+
+- 禁用本地 worker（provider `local`，也不直接调用）。不用 Fable，`allowClaudeFable` 一律为 `false`。
+- 复杂功能由三个独立席位商讨，主窗口和调度器身份不投票。复杂实现由一方写，其他参与方审。性能分歧用 benchmark 决定。
+- `review` 只读，不跑命令、不写文件。执行用 `work`，工作区须有 `origin` 远端供写入者检出。每个任务一个写入者，同仓并行任务使用不同的 `taskBranch`。
+- 测试清单由 Astra 或商讨参与方设计，列明命令、参数、输出路径和验收标准。Sonnet 只执行清单、收集原始结果，不选测、跳测、改阈值或下结论，由 Astra 验收分析。
+- 长任务和 gpu-lock 排队用一条后台命令等退出通知，不短间隔轮询（兜底 ≥30 分钟）；
   可能跨交接的长任务（训练、长评测）脱离启动（`nohup` + setsid，顶层拿锁循环和 release trap，结束写标记文件），agent 只用
   一条小 watcher 等标记，`run_in_background` 直接跑任务只限同一 agent 一定等完的短任务（2026-12-01）；
   阶段边界写 checkpoint，上下文约 300k token 时换新 agent 读 checkpoint 接着做；交接 checkpoint 列出所有还在运行的进程/任务
   （pid、命令、标记文件、gpu-lock 名字），新 agent 接手这些等待，旧 agent 不再拥有任何东西，编排者确认后停掉它。
   同一条等待规则也在生产 `AGENTS.md` 规则 1 和 [gpu-lock.md](gpu-lock.md)（含脱离启动模板）。
-- 模型和推理等级的默认值在 `platform/agent-bridge/llm-collab.env`（Codex = Codex Astra gpt-6.3-astra xhigh；Claude = Opus
-  high；L1 备用 Sonnet 的模型/等级 `LLM_COLLAB_L1_FALLBACK_MODEL`/`_EFFORT`）。单个任务要别的模型时不改 env，在
-  `start_collaboration` 上传 `models` + `reasoningEffort`（如 L1 Sonnet：`models.claude: "claude-sonnet-5-5"`；L3 的 Opus 席位不传
-  `models.claude`），只作用于该任务及其续接；见 [bridge README](../platform/agent-bridge/README.md)。
+- [llm-collab.env](../platform/agent-bridge/llm-collab.env) 仅控制委派回合，默认 Astra medium、Opus medium、Neon high。主窗口仍为 Opus high。
+  单次任务通过 `models` 和 `reasoningEffort` 覆盖，续接时沿用。详见 [bridge README](../platform/agent-bridge/README.md)。
 - 不用 Fable（用户 2026-12-19）：`platform/agent-bridge/llm-collab.json` 不再有 `"claudeFable": "standing"`（2026-12-13 至 12-19
   的长期授权），Bridge 的 Fable 闸门回到逐次 `allowClaudeFable`，不传即为 false。功能保留：加回这一项、重装并重连 llm-collab
   即恢复。Fable 回合仍另受 Claude `/usage` 的 “Current week (Fable)” 窗口约束（3% 闸门）。
@@ -84,6 +88,7 @@
 | （新增，2026-12-13）本地 worker 作 provider `local`（L1 执行者；work 写入者时 Claude Sonnet 自动备用，本地明确失败就接手同一检出；review 只参与不投票）；`local` 的 GPU 闸门（独占/`lsw-apply`/换模型/超过空余额度/超过 60 分钟 → 报错“改用 Claude Sonnet”）；`team_status.executors` | fork `src/local-worker*.mjs`、`provider-failover.mjs`（`conversationRoster`）；llm-collab `src/local.mjs`、`src/server.mjs`、`src/team.mjs`；worker 侧 `gpu-share` 代理 `local-worker/lib/gpu_share_broker.py` |
 | （新增，2026-12-13）Fable 与 agy/Astra 平等（L3 三方，Opus 不投票）：长期授权（`llm-collab.json` 的 `claudeFable`）自动带 `allowClaudeFable`；Fable 回合按 Fable 周窗口过 3% 闸门；投票时 Claude 席位（Fable，或额度用完时临时顶上的 Opus）只算一票，原生 chair 回执不算票；本地 worker 不受 Permissions/GPU/等待行约束（策略里单列一行），经 llm-collab 只用常驻模型 | llm-collab `src/server.mjs`、`src/team.mjs`、`src/provider.mjs`、`bin/llm-collab.mjs`；fork `src/provider-quota.mjs`（`modelWindows.fable`） |
 | （2026-12-19）L3 的 Claude 席位改为 Opus、不再用 Fable：Roles 策略文字和 L3 圆桌指引改写（Opus 席位出方案、互审、投票；主窗口只编排不投票）；`llm-collab.json` 去掉 `claudeFable`（`allowClaudeFable` 功能保留） | llm-collab `src/server.mjs`、`src/team.mjs`（`95b59d3`）；`llm-collab.json` |
+| （2026-12-19）Neon 调度、Astra 主力、Opus 简单任务、Sonnet 杂活，停用 local | llm-collab `16d66de`。回滚时在独立工作树恢复 llm-serving `83fa3a5` 的规则、env 和 pins（llm-collab `95b59d3`），重新安装、检查并重连 |
 | `BRIDGE_LLM_COLLAB_CODEX`：Gatekeeper 卡住时改用 daemon 的 Codex 副本 | `codex-select`（`llm-collab.json` 的 `providers.codex`），每次启动时自动检测 |
 | provider 写死 `/opt/homebrew/bin/{claude,agy,codex}`；`PATH` 写死 | 启动器设固定 `PATH`（Homebrew、`~/.local/bin`、系统目录），provider 按名字查找 |
 | 私有 Node（`runtime/node`） | 启动器优先用它，否则用安装时的 node 或 Homebrew `node`（`Brewfile`） |
@@ -112,7 +117,7 @@ Mac mini（arm64，16 GB）上有一套独立的 llm-collab，三个 CLI 都在 
   - `~/llm-serving` 只是 clone，不是线上，`workspace_status` 的 `health` 为 `null`（没有 `logs/health/STATUS`）；
   - `team_status` 里 antigravity 的额度来自 `agy usage --json`（2026-12-13 起，llm-collab `499269a`；Mac mini 要 pull 并重装后才有）；
     读不到时是 `unknown`，不代表没登录。要确认 agy 登录，可以跑不花额度的 `agy models` 或 `agy usage`。
-- `~/.claude/CLAUDE.md`：受管块之后手工追加了一段“本机说明：Mac mini”，安装器不会改动它。内容是：上面规则里的
+- Mac mini 的 `~/.claude/CLAUDE.md` 受管块之后有手工说明，安装器不会改动。以下为历史记录，旧分工已由上表取代：
   gpu-lock、GPU 阶段等待、本地 worker 在这里不适用，L1 杂活直接交给 Claude Sonnet（不用 `agents: ["local"]`），Codex（Astra）只做 L3
   （2026-12-13 改写，旧版写的是“L1 杂活交给 Codex”；改前的文件备份在 Mac mini 的
   `~/.backup-llm-collab-20261130/CLAUDE.md.20261213-l1-sonnet`）；`~/llm-serving` 只是 clone；账本独立；
