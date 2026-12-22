@@ -34,6 +34,8 @@ Claude Code、Codex、Antigravity 共用的 MCP 服务 `llm-collab`，由路由�
 | [scheduler/config.json](scheduler/config.json) | 调度和聊天启动命令模板、回执解析、会话轮换。改优先级不用改这里。 |
 | `llm-collab.env` | 底层工具兼容默认值。新任务由路由器显式传入模型与推理强度。 |
 
+Opus 统一使用 5.6。新聊天按 Opus → Astra 选择，调度按 Neon（预留 20%）→ Opus（10%）→ Astra（5%）选择。独审排除原作者的 provider，按 Opus → Astra → Neon 选择。Opus 聊天和简单任务用 `medium`，其余角色用 `high`。
+
 Astra 6.3 默认用 `medium` 聊天、调度、执行和独审，仅在 `research` 与 `discussion` 使用 `high`。
 
 例如，只在一个实例里把简单修改改成 Astra 优先，并为它留出 10% 额度，在实例的 `routing.json` 写入
@@ -42,7 +44,7 @@ Astra 6.3 默认用 `medium` 聊天、调度、执行和独审，仅在 `researc
 {"executors":{"simple":{"priority":["astra-medium","opus-medium"],"reserve":{"astra-medium":10}}}}
 ```
 
-普通执行选择第一个符合角色限制、没有禁用且额度高于本角色预留的模型。额度未知会标明，沿用允许尝试的规则。遇到明确的额度交接信号会跳过，全部不合格时报告阻塞。独立审查排除作者的 provider。商讨按不同 provider 去重，人数不足就停止派发。投票时还须核对实际参与人数。Claude 仅用于执行、审查和商讨。Fable 禁用。`disabled` 支持 profile 名、provider 和准确的模型 ID。
+普通执行选择第一个符合角色限制、没有禁用且额度高于本角色预留的模型。额度未知会标明，沿用允许尝试的规则。遇到明确的额度交接信号会跳过，全部不合格时报告阻塞。独立审查排除作者的 provider。商讨按不同 provider 去重，人数不足就停止派发。投票时还须核对实际参与人数。Fable 禁用。`disabled` 支持 profile 名、provider 和准确的模型 ID。
 
 调度每轮按预留线选人，往前回切需超过预留线加 `hysteresis`。全部到线时用最后一项并告警。完整探测失败时优先保持仍在清单内的当前调度器。调度模型或强度变更会开新会话。换班只让仍在清单且有可用会话的旧调度器交接。执行中的协作保留已选模型，`continue_collaboration` 不接受改派参数。
 

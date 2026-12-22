@@ -32,7 +32,7 @@ class Routes(unittest.TestCase):
         return r.select_role(r.routes(self.d), role, self.live, **kwargs)
 
     def test_offline_roles(self):
-        expected = {"chat":"astra-medium", "mechanical":"local", "simple":"opus-medium",
+        expected = {"chat":"opus-medium", "mechanical":"local", "simple":"opus-medium",
                     "implementation":"astra-medium", "research":"astra-high"}
         for role, key in expected.items():
             self.assertEqual(self.select(role)["selected"], [key])
@@ -49,12 +49,29 @@ class Routes(unittest.TestCase):
     def test_astra_effort_by_role(self):
         for role in ("chat", "implementation", "review", "research", "discussion", "simple"):
             with self.subTest(role=role):
-                if role == "simple":
+                self.live["claude"]["status"] = "ready"
+                if role in ("chat", "simple"):
                     self.live["claude"]["status"] = "handoff"
                 args = self.select(role, **({"author":"claude"} if role == "review" else {}))["arguments"]
                 self.assertEqual(args["models"]["codex"], "gpt-6.3-astra")
                 expected = "high" if role in ("research", "discussion") else "medium"
                 self.assertEqual(args["reasoningEffort"]["codex"], expected)
+
+    def test_opus_version_and_effort_by_role(self):
+        for role in ("chat", "simple", "implementation", "research", "review", "discussion"):
+            with self.subTest(role=role):
+                if role in ("implementation", "research"):
+                    self.live["codex"]["status"] = self.live["antigravity"]["status"] = "handoff"
+                else:
+                    self.live["codex"]["status"] = self.live["antigravity"]["status"] = "ready"
+                args = self.select(role, author="antigravity" if role == "review" else None)["arguments"]
+                self.assertEqual(args["models"]["claude"], "claude-opus-5-6")
+                expected = "medium" if role in ("chat", "simple") else "high"
+                self.assertEqual(args["reasoningEffort"]["claude"], expected)
+        self.assertEqual(self.select("review", author="claude")["selected"], ["astra-medium"])
+        self.override.write_text(json.dumps({"disabled":["claude"]}))
+        self.assertEqual(self.select("chat")["selected"], ["astra-medium"])
+        self.assertEqual(list(sched.entries(sched.config(self.d))), ["neon", "astra"])
 
     def test_local_constraints(self):
         self.assertEqual(self.select("mechanical",local_block="exclusive")["selected"], ["sonnet-medium"])
@@ -79,11 +96,12 @@ class Routes(unittest.TestCase):
 
     def test_unavailable(self):
         self.live["codex"]["status"] = "handoff"
-        self.assertIn("blocked", self.select("chat"))
+        self.assertEqual(self.select("chat")["selected"], ["opus-medium"])
         self.assertEqual(self.select("implementation")["selected"], ["opus-high"])
         self.live["antigravity"]["status"] = "handoff"
         self.assertIn("blocked", self.select("discussion"))
         self.live["claude"]["status"] = "handoff"
+        self.assertIn("blocked", self.select("chat"))
         self.assertIn("blocked", self.select("implementation"))
         self.assertNotIn("standby", self.select("mechanical"))
 
@@ -103,8 +121,8 @@ class Routes(unittest.TestCase):
         self.assertNotIn("opus-high", self.select("discussion")["selected"])
 
     def test_invalid_never_reverts_to_broker_defaults(self):
-        for override in ({"chat":{"priority":["opus-high"]}},
-                         {"schedulers":[dict(name="oops", profile="opus-high", reserve=10)]},
+        for override in ({"chat":{"priority":["sonnet-medium"]}},
+                         {"schedulers":[dict(name="oops", profile="sonnet-medium", reserve=10)]},
                          {"executors":{"research":{"priority":["local"]}}},
                          {"executors":{"simple":{"priority":["nonexistent"]}}},
                          {"executors":{"review":{"reserve":{"neon-high":101}}}},
@@ -123,15 +141,22 @@ class Routes(unittest.TestCase):
 
     def test_status_and_daemon_agree(self):
         request = {"instance":"a","observations":{"quotas":[dict(q,provider=p) for p,q in self.live.items()]}}
-        for current, neon, astra, expected in (("opus",1,19,"astra"), ("neon",20,50,"astra"),
-                ("astra",25,50,"astra"), ("astra",25.1,19,"neon"), ("neon",1,5,"astra")):
+        for current, neon, opus, astra, expected in (
+                ("neon", 20, 11, 50, "opus"), ("opus", 25, 11, 50, "opus"),
+                ("opus", 1, 10, 19, "astra"), ("astra", 25, 15, 50, "astra"),
+                ("astra", 25, 15.1, 50, "opus"), ("astra", 25.1, 80, 19, "neon"),
+                ("neon", 1, 10, 5, "astra")):
             request.update(currentScheduler=current)
             for row in request["observations"]["quotas"]:
-                row["remainingPercent"] = {"codex":astra,"antigravity":neon}.get(row["provider"], 80)
+                row["remainingPercent"] = {"codex":astra,"antigravity":neon,"claude":opus}.get(row["provider"], 80)
             result = sched.resolve(request)
             self.assertEqual(result["schedulerName"], expected)
             self.assertEqual(result["schedulerExhausted"], astra == 5)
-            self.assertEqual(result["coordinatorPriority"], ["codex"])
+            self.assertEqual(result["coordinatorPriority"], ["claude", "codex"])
+            self.assertEqual(result["coordinatorCandidate"], "claude")
+            if expected == "opus":
+                self.assertEqual(result["scheduler"]["models"], {"claude":"claude-opus-5-6"})
+                self.assertEqual(result["scheduler"]["reasoningEffort"], {"claude":"high"})
         self.override.write_text(json.dumps({"schedulers":[dict(name="other",profile="astra-medium",reserve=0)]}))
         self.assertEqual(sched.resolve(request)["schedulerName"], "other")
         self.assertEqual(sched.config(self.d)["schedulers"][0]["effort"], "medium")

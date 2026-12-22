@@ -44,7 +44,7 @@ test("MCP start, reload, quota changes and continuation", async t => {
   t.after(()=>daemon.stdin.end());
   await new Promise((resolve,reject)=>{daemon.stdout.once("data",resolve); daemon.once("error",reject);daemon.once("exit",reject);});
   const status = (await run("team_status",{instance:"a"})).structuredContent;
-  assert.deepEqual(status.coordinatorPriority,["codex"]);
+  assert.deepEqual(status.coordinatorPriority,["claude","codex"]);
   assert.equal(status.schedulerName,"neon");
   assert.ok(!status.schedulerConfigError);
   await assert.rejects(start("implementation"),/window scheduler/);
@@ -98,7 +98,8 @@ test("MCP start, reload, quota changes and continuation", async t => {
   assert.deepEqual(latest().agents,["claude"]);
   const receipt = JSON.parse(readFileSync(join(dir,"../.owners",id()+".json")));
   assert.equal(receipt.role,"review");
-  assert.equal(receipt.chain[0].reason,"author");
+  assert.equal(receipt.chain.find(row=>row.provider==="codex").reason,"author");
+  assert.equal(latest().models.claude,"claude-opus-5-6");
   const cont = {collaborationId:id(),message:"continue",wakeReason:"real event"};
   await assert.rejects(run("continue_collaboration",cont),/belongs to/);
   writeFileSync(path, "{");
@@ -205,7 +206,7 @@ test("real MCP and pinned broker against an isolated recording Bridge", async t 
   const env={HOME:root,LLM_COLLAB_NODE:process.execPath,LOCAL_WORKER_GPU_LOCK:join(root,"gpu")};
   try {
     await client.connect(new StdioClientTransport({command:join(root,"mcp"),env,cwd:root}));
-    assert.doesNotMatch(client.getInstructions(),/Coordinator priority:|Claude Opus 5.5 high main/);
+    assert.doesNotMatch(client.getInstructions(),/Coordinator priority:|Claude Opus .* high main/);
     const {tools}=await client.listTools();
     const spec=tools.find(t=>t.name==="start_collaboration").inputSchema;
     assert.ok(spec.required.includes("routeRole"));
@@ -218,6 +219,7 @@ test("real MCP and pinned broker against an isolated recording Bridge", async t 
     const first=await start();
     assert.match(first.opts,/worker\.mjs.*standby\.mjs/);
     assert.equal(first.args.writer,"claude");
+    assert.equal(first.args.models.claude,"claude-opus-5-6");
     assert.ok(first.args.task.includes("input"));
     assert.match(first.args.task,/GPU:|Waiting \(/);
     assert.doesNotMatch(first.args.task,/Coordinator priority:|Roles \(2026-12-20\)/);
@@ -232,7 +234,7 @@ test("real MCP and pinned broker against an isolated recording Bridge", async t 
     assert.equal(local.args.writer,"local");
     const quota=JSON.parse(execFileSync(join(root,"mcp"),["--quota"],{env:{...env,PATH:process.env.PATH}}));
     assert.equal(quota.schedulerName,"neon");
-    assert.deepEqual(quota.coordinatorPriority,["codex"]);
+    assert.deepEqual(quota.coordinatorPriority,["claude","codex"]);
   } finally {
     await client.close();
   }

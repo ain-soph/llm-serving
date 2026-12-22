@@ -7,7 +7,7 @@ Claude Code、Antigravity 和 Codex 经 MCP `llm-collab` 共享任务、交接�
 聊天会话理解需求、向用户汇报并决定走哪条路径。一个执行者能独立交付的小任务可以直接派发，涉及拆分、依赖、跨阶段等待、独立验收或多方商讨的大任务统一交调度器。
 每个窗口独占实例、台账和收件箱。一个任务只有一个负责人。调度器分派、跟踪、组织审查和汇总，不写代码、不做研究。执行者不得递归调用 llm-collab。
 
-- 模型、推理强度、顺序、预留线和回切幅度在 `~/llm-serving/platform/agent-bridge/scheduler/routing.json`。实例可在自己的目录用 `routing.json` 覆盖。用 `route_preview` 预览选择，`team_status` 查看聊天和调度建议。Claude 只参与执行、审查和商讨。禁用 Fable，`allowClaudeFable` 一律为 `false`。
+- 模型、推理强度、顺序、预留线和回切幅度在 `~/llm-serving/platform/agent-bridge/scheduler/routing.json`。实例可在自己的目录用 `routing.json` 覆盖。用 `route_preview` 预览选择，`team_status` 查看聊天和调度建议。默认聊天首选 Opus 5.6，次选 Astra。调度顺序为 Neon → Opus 5.6 → Astra。独审优先用 Opus 5.6，排除作者所在的 provider。禁用 Fable，`allowClaudeFable` 一律为 `false`。
 - 聊天直派用 `start_collaboration`，指定 `routeRole` 为 `mechanical`（清单操作、原始输出）或 `simple`（一次完成的小修改）。有项目时传 `instance`。没有本地环境时在实例配置里禁用本地 worker。机械任务不选测、不改阈值、不下结论。测试清单、验收标准和判断交给高阶执行者。
 - 大任务用 `sched send` 发给本窗口的实例。小任务扩大时用 `sched escalate <实例> <完整协作ID> "检查点和剩余工作"`，成功后聊天端停止续派。调度器接管原 ID，先查运行状态，禁止重复派发。实例停机时只入队。
 - 调度器传 `dispatchBy="scheduler"` 和 `instance`，新任务按需选择 `implementation`（实现、调试、实验）、`research`（研究）、`review`（独审，必传原作者的 `authorProvider`）、`discussion`（多方商讨），也可派两类小任务。不要手填 agents、models、writer 或推理强度。

@@ -104,8 +104,8 @@ def validate_routes(cfg):
         for key in order:
             m = cfg["models"][key]
             p = m["provider"]
-            validate(role in m.get("roles", ROLES) and (p != "local" or role == "mechanical")
-                     and (role not in ("chat", "scheduler") or p != "claude"), f"{key} cannot serve as {role}")
+            validate(role in m.get("roles", ROLES) and (p != "local" or role == "mechanical"),
+                     f"{key} cannot serve as {role}")
             providers.add(p)
         if role == "discussion":
             minimum = cfg[role]["minimumParticipants"]

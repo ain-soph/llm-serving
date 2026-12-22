@@ -3,16 +3,17 @@
     "astra-high":    {"provider": "codex", "model": "gpt-6.3-astra", "effort": "high"},
     "astra-medium":  {"provider": "codex", "model": "gpt-6.3-astra", "effort": "medium"},
     "neon-high":     {"provider": "antigravity", "model": "gemini-4-neon-high"},
-    "opus-high":     {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"},
-    "opus-medium":   {"provider": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+    "opus-high":     {"provider": "claude", "model": "claude-opus-5-6", "effort": "high"},
+    "opus-medium":   {"provider": "claude", "model": "claude-opus-5-6", "effort": "medium"},
     "sonnet-medium": {"provider": "claude", "model": "claude-sonnet-5-5", "effort": "medium", "roles": ["mechanical"]},
     "local":         {"provider": "local", "model": "qwen4-35b-a3b", "roles": ["mechanical"]}
   },
   "disabled": ["fable"],
-  "chat": {"priority": ["astra-medium"]},
+  "chat": {"priority": ["opus-medium", "astra-medium"]},
   "hysteresis": 5,
   "schedulers": [
     {"name": "neon", "profile": "neon-high", "reserve": 20},
+    {"name": "opus", "profile": "opus-high", "reserve": 10},
     {"name": "astra", "profile": "astra-medium", "reserve": 5}
   ],
   "executors": {
@@ -20,7 +21,7 @@
     "simple":         {"priority": ["opus-medium", "astra-medium"]},
     "implementation": {"priority": ["astra-medium", "opus-high"]},
     "research":       {"priority": ["astra-high", "neon-high", "opus-high"], "reserve": {"neon-high": 20}},
-    "review":         {"priority": ["astra-medium", "opus-high", "neon-high"], "reserve": {"neon-high": 20}}
+    "review":         {"priority": ["opus-high", "astra-medium", "neon-high"], "reserve": {"neon-high": 20}}
   },
   "discussion": {
     "participants": ["astra-high", "opus-high", "neon-high"],

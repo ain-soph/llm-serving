@@ -80,6 +80,37 @@
         "turns": 25,
         "cached": 3000000
       }
+    },
+    "claude": {
+      "command": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "{model}",
+        "--effort",
+        "{effort}",
+        "--output-format",
+        "json",
+        "--dangerously-skip-permissions",
+        "{resume}"
+      ],
+      "resume": [
+        "--resume",
+        "{session}"
+      ],
+      "output": "json",
+      "fields": {
+        "reply": "result",
+        "session": "session_id",
+        "cached": "usage.cache_read_input_tokens",
+        "error": "is_error"
+      },
+      "cached": "turn",
+      "rotate": {
+        "turns": 25,
+        "cached": 1000000
+      }
     }
   },
   "chat_launchers": {
@@ -94,6 +125,13 @@
       "agy",
       "--model",
       "{model}"
+    ],
+    "claude": [
+      "claude",
+      "--model",
+      "{model}",
+      "--effort",
+      "{effort}"
     ]
   }
 }

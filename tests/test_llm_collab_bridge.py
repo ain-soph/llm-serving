@@ -241,7 +241,7 @@ class TemplateTests(unittest.TestCase):
             self.assertRegex(pin["commit"], r"^[0-9a-f]{40}$")
             self.assertTrue(pin["url"].startswith("https://github.com/ain-soph/"))
 
-    def test_role_defaults_user_decisions_20261219(self):
+    def test_role_defaults(self):
         env = (bridge_mod.TEMPLATES / "llm-collab.env").read_text()
         self.assertIn("BRIDGE_CODEX_MODEL='gpt-6.3-astra'", env)
         self.assertIn("BRIDGE_CODEX_REASONING_EFFORT='medium'", env)
@@ -251,7 +251,7 @@ class TemplateTests(unittest.TestCase):
         self.assertNotIn("gpt-6.2-sol'", env)
         config = json.loads((bridge_mod.TEMPLATES / "llm-collab.json").read_text())
         self.assertNotIn("claudeFable", config)
-        self.assertIn("ANTHROPIC_MODEL='claude-opus-5-5'", env)
+        self.assertIn("ANTHROPIC_MODEL='claude-opus-5-6'", env)
         rules = (bridge_mod.TEMPLATES / "global-CLAUDE.md").read_text()
         for policy in (rules, (ROOT / "docs/multi-agent.md").read_text(), (bridge_mod.TEMPLATES / "README.md").read_text()):
             for phrase in ("routeRole", "routing.json", "route_preview", "authorProvider", "sched escalate"):
@@ -260,13 +260,13 @@ class TemplateTests(unittest.TestCase):
                 self.assertNotIn(retired, policy)
         self.assertNotIn("scheduler", config)  # routing is owned by the launcher
         chain = json.loads((bridge_mod.TEMPLATES / "scheduler/routing.json").read_text())
-        self.assertEqual([(e["name"], e["reserve"]) for e in chain["schedulers"]], [("neon", 20), ("astra", 5)])
+        self.assertEqual([(e["name"], e["reserve"]) for e in chain["schedulers"]], [("neon", 20), ("opus", 10), ("astra", 5)])
         self.assertEqual(chain["hysteresis"], 5)
-        self.assertEqual(chain["chat"]["priority"], ["astra-medium"])
+        self.assertEqual(chain["chat"]["priority"], ["opus-medium", "astra-medium"])
         self.assertIn("fable", chain["disabled"])
         self.assertEqual(chain["discussion"]["minimumParticipants"], 2)
         launchers = json.loads((bridge_mod.TEMPLATES / "scheduler/config.json").read_text())["launchers"]
-        self.assertEqual(set(launchers), {"codex", "antigravity"})
+        self.assertEqual(set(launchers), {"codex", "antigravity", "claude"})
         for entry in launchers.values():
             self.assertLessEqual({"command", "resume", "output", "fields", "cached", "rotate"}, set(entry))
             self.assertIn("{model}", entry["command"])

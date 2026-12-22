@@ -248,6 +248,8 @@ def invoke(d, entry, session, prompt):
             cmd.append(expand(item, values))
     cmd.extend(resume)
     env = dict(os.environ, LLM_SCHEDULER_INSTANCE=d.name)
+    # A daemon started from sched chat must not inherit the chat-only gateway restriction.
+    env.pop("LLM_CHAT_INSTANCE", None)
     for key, value in (entry.get("env") or {}).items():
         optional = value.endswith("?")
         value = expand(value.rstrip("?"), values)
